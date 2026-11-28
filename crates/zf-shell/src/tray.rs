@@ -163,6 +163,26 @@ mod platform {
     const WM_APP_QUIT: u32 = WM_APP + 2; // Drop -> thread
     const WM_APP_TOOLTIP: u32 = WM_APP + 3; // set_tooltip -> thread
 
+    /// The live icon registration, kept as plain integers so it can sit in a
+    /// `static`. The exit watchdog deletes the icon from its own thread when
+    /// the tray message loop never gets to run its teardown; without it a hard
+    /// exit leaves a ghost icon in the notification area until Explorer is
+    /// hovered.
+    static LIVE_ICON: std::sync::Mutex<Option<(isize, u32)>> = std::sync::Mutex::new(None);
+
+    /// Best-effort icon removal from any thread.
+    pub fn remove_icon_now() {
+        let Ok(guard) = LIVE_ICON.lock() else { return };
+        let Some((hwnd, uid)) = *guard else { return };
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd as HWND;
+            nid.uID = uid;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
     /// Gives each concurrent tray instance a unique window class name so that
     /// `RegisterClassW` never collides with an already-registered class.
     static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -502,27 +522,46 @@ mod platform {
         }
     }
 
+    /// Resource id of the icon compiled into `ZenFile.exe`
+    /// (`assets/zenfile.rc` declares `1 ICON "assets\\zenfile.ico"`).
+    const ICON_RESOURCE_ID: usize = 1;
+
+    /// Resolve the notification-area icon. The embedded resource is the primary
+    /// source: it survives a user who moved the loose `assets/` folder. A
+    /// `MAKEINTRESOURCE` id is a pointer whose low word *is* the id, so the id
+    /// has to be built from the real constant — a dangling pointer to some other
+    /// integer silently asks for a resource that does not exist.
     fn load_icon(path: &Path) -> (HICON, bool) {
-        let wp = wide(&path.to_string_lossy());
+        let candidates: [&Path; 2] = [path, Path::new("zenfile.ico")];
         unsafe {
-            // Prefer the icon compiled into the executable: it exists even if
-            // the loose assets folder has been moved or is missing a file.
             let hinst = GetModuleHandleW(std::ptr::null());
-            let res = LoadImageW(hinst, std::ptr::dangling::<u16>(), IMAGE_ICON, 16, 16, 0);
-            if !res.is_null() {
-                return (res, false); // resource icon, no DestroyIcon needed
+            for (w, h) in [(32, 32), (16, 16)] {
+                let res = LoadImageW(
+                    hinst,
+                    ICON_RESOURCE_ID as *const u16,
+                    IMAGE_ICON,
+                    w,
+                    h,
+                    0,
+                );
+                if !res.is_null() {
+                    return (res, true);
+                }
             }
             // HANDLE and HICON are both `*mut c_void` in windows-sys 0.59.
-            let h = LoadImageW(
-                std::ptr::null_mut(),
-                wp.as_ptr(),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_LOADFROMFILE,
-            );
-            if !h.is_null() {
-                return (h, true);
+            for candidate in candidates {
+                let wp = wide(&candidate.to_string_lossy());
+                let h = LoadImageW(
+                    std::ptr::null_mut(),
+                    wp.as_ptr(),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE,
+                );
+                if !h.is_null() {
+                    return (h, true);
+                }
             }
             let stock = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
             if !stock.is_null() {
@@ -1510,21 +1549,20 @@ mod platform {
         }
     }
 
-    /// Hide the shell root and every top-level window it owns, synchronously,
-    /// immediately before a real exit. The final state save in `on_exit` (up to
-    /// `EXIT_SAVE_WAIT`) then runs with nothing on screen: the window is gone
-    /// within this frame and only the process lingers briefly in Task Manager.
+    /// Hide every top-level popup the shell root owns (Properties / transfer
+    /// window / themed tray menu). Hiding an owner does not hide its owned
+    /// windows, so these have to be hidden one by one before a real exit.
     ///
-    /// `SW_HIDE` on the root alone leaves owned popups (Properties / operations
-    /// / tray menu) visible, because hiding an owner does not hide its owned
-    /// windows — so those are hidden first, then the root.
-    pub fn hide_shell_tree(hwnd: isize) {
+    /// The root itself is deliberately left alone: `SW_HIDE` on it stops winit
+    /// from dispatching events, which strands the pending `Close` command and
+    /// leaves a headless process behind. Callers hide the root through the
+    /// viewport command instead.
+    pub fn hide_shell_popups(hwnd: isize) {
         unsafe {
             if hwnd == 0 || IsWindow(hwnd as HWND) == 0 { return; }
             let root = hwnd as HWND;
             let mut st: (HWND, u32) = (root, GetCurrentProcessId());
             EnumWindows(Some(hide_owned_windows), &mut st as *mut _ as LPARAM);
-            ShowWindow(root, SW_HIDE);
         }
     }
 
@@ -1697,7 +1735,14 @@ mod platform {
 
             // Explorer restarts recreate the taskbar; re-add our icon.
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                Shell_NotifyIconW(NIM_ADD, &state.nid);
+                // Explorer restarted: the icon handle was dropped with it, so
+                // the registration has to be repeated and re-armed for the
+                // exit watchdog.
+                if Shell_NotifyIconW(NIM_ADD, &state.nid) != 0 {
+                    if let Ok(mut live) = LIVE_ICON.lock() {
+                        *live = Some((state.nid.hWnd as isize, state.nid.uID));
+                    }
+                }
                 return 0;
             }
 
@@ -1776,8 +1821,21 @@ mod platform {
             nid.hIcon = hicon;
             nid.szTip = make_tip(&tip);
             // A failed NIM_ADD is not fatal (Explorer may not be ready yet);
-            // the TaskbarCreated handler re-adds the icon later.
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            // the TaskbarCreated handler re-adds the icon later. One immediate
+            // retry covers the common "shell busy right after logon" case.
+            for attempt in 0..2 {
+                if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                    if let Ok(mut live) = LIVE_ICON.lock() {
+                        *live = Some((hwnd as isize, TRAY_UID));
+                    }
+                    break;
+                }
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                } else {
+                    eprintln!("ZenFile: Shell_NotifyIconW(NIM_ADD) failed; icon will be retried on TaskbarCreated");
+                }
+            }
 
             let tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
             if tid == 0 {
@@ -1834,6 +1892,9 @@ mod platform {
 
             // Teardown: remove the icon, free owned resources and the window.
             Shell_NotifyIconW(NIM_DELETE, &state.nid);
+            if let Ok(mut live) = LIVE_ICON.lock() {
+                *live = None;
+            }
             if owns_icon && !hicon.is_null() {
                 DestroyIcon(hicon);
             }
@@ -2312,7 +2373,9 @@ mod platform {
 
     pub fn hide_shell_hwnd(_: isize) -> bool { true }
 
-    pub fn hide_shell_tree(_: isize) {}
+    pub fn hide_shell_popups(_: isize) {}
+
+    pub fn remove_icon_now() {}
 
     pub struct HiddenWindowGuard;
 
@@ -2413,7 +2476,7 @@ pub use platform::{
     set_window_rect_async,
     window_alive, rect_of, is_window_zoomed, round_corners_dwm,
     show_all_windows, unpark_shell, park_shell_hwnd, enforce_transparent_hwnd,
-    show_transparent_hwnd, hide_shell_hwnd, hide_shell_tree, unpark_shell_hwnd, HiddenWindowGuard,
+    show_transparent_hwnd, hide_shell_hwnd, hide_shell_popups, remove_icon_now, unpark_shell_hwnd, HiddenWindowGuard,
     focus_root, is_foreground, is_zoomed, normal_window_rect, pointer_over_root,
     restore_at, window_rect, work_area, Tray,
 };

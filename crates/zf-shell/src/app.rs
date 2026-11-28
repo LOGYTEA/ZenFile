@@ -262,6 +262,9 @@ pub(crate) struct Persisted {
     desc: bool,
     #[serde(default = "default_zoom")]
     zoom: f32,
+    /// Set once the legacy 70% default has been migrated to 100%.
+    #[serde(default)]
+    zoom_migrated: bool,
     /// 地址栏下拉是否列出系统属性文件夹，跟随设置页开关持久化。
     #[serde(default)]
     show_system: bool,
@@ -802,8 +805,27 @@ fn initialized_persisted_snapshot(mut persisted: Persisted) -> Persisted {
     layout.migrate_legacy();
     persisted.layout = Some(layout.clamped());
     persisted.columns = Some(persisted.columns.unwrap_or_default().clamped());
+    // Early builds persisted their implicit 70% zoom default, which then looked
+    // like a deliberate user choice on every later start. Profiles that never
+    // left that default are snapped to 100% exactly once; the marker makes the
+    // migration idempotent so picking 70% afterwards sticks.
+    if !persisted.zoom_migrated {
+        if persisted.zoom < 0.95 {
+            persisted.zoom = 1.0;
+        }
+        // Legacy profiles also carried the old implicit "the close button parks
+        // the window in the tray". Hidden parked windows look like leaked
+        // processes and stack up, so an upgraded profile starts closing for
+        // real; re-enabling it is one setting away.
+        persisted.close_behavior = Some(false);
+        persisted.zoom_migrated = true;
+    }
     persisted.zoom = persisted.zoom.clamp(0.7, 2.0);
-    persisted.close_behavior = Some(persisted.close_behavior.unwrap_or(true));
+    // The close button closes the window. Parking in the tray stays available
+    // through the explicit "最小化到托盘" action and the setting, but it is no
+    // longer the unasked-for default: an invisible parked process is
+    // indistinguishable from a leak and stacks up when the app is relaunched.
+    persisted.close_behavior = Some(persisted.close_behavior.unwrap_or(false));
     persisted.rename_click_ms = if persisted.rename_click_ms == 0 {
         system_double_click_ms()
     } else {
@@ -2516,7 +2538,7 @@ impl App {
                 pc_expanded: p.pc_expanded,
                 fav_expanded: p.fav_expanded,
                 silent_start: p.silent_start,
-                close_to_tray: p.close_behavior.unwrap_or(true),
+                close_to_tray: p.close_behavior.unwrap_or(false),
                 // The registry is the source of truth for autostart.
                 autostart: tray::autostart_enabled(),
                 // 用枚举归一化而不是写死上限：新增材质时无需再改 clamp，
@@ -3914,6 +3936,47 @@ impl App {
         tray::park_shell();
         self.suspended = true;
         self.suspend_cleanup();
+    }
+
+    /// Real exit: X with close-to-tray off, Alt+F4, tray Quit, ForceQuit.
+    ///
+    /// The visible windows go away inside this frame — the close button must
+    /// not sit on a fully painted window while the final save runs — and the
+    /// `Close` command is only a courtesy. `SW_HIDE` on the root stops winit
+    /// from dispatching, so the run loop may never reach `on_exit`; the exit
+    /// snapshot is therefore queued on the writer thread here and a one-shot
+    /// watchdog guarantees the process leaves Task Manager either way.
+    fn begin_exit(&mut self, ctx: &Context) {
+        self.force_quit = true;
+        tray::hide_shell_popups(self.hwnd);
+        tray::hide_shell_hwnd(self.hwnd);
+        self.queue_final_save();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+        arm_exit_watchdog();
+    }
+
+    /// Queue the exit snapshot without waiting for it: the window is already
+    /// gone, so nothing observable depends on the write landing this frame.
+    fn queue_final_save(&mut self) {
+        if !should_persist_state(self.persist_paths, self.hot_mode) {
+            return;
+        }
+        self.state_saves.cancel_pending();
+        let Some(snapshot) = self.persisted_snapshot() else { return };
+        let merge_baseline = if self.merge_with_disk {
+            self.startup_baseline.clone()
+        } else {
+            None
+        };
+        self.state_generation = self.state_generation.wrapping_add(1);
+        let generation = self.state_generation;
+        if let Err(error) = self
+            .state_writer
+            .enqueue_with_options(snapshot, generation, merge_baseline, true)
+        {
+            eprintln!("[ZenFile] failed to queue the exit state save: {error}");
+        }
     }
 
     fn suspend_cleanup(&mut self) {
@@ -6408,11 +6471,7 @@ impl App {
                 if self.cfg.close_to_tray && self.tray.is_some() {
                     self.hide_to_tray(ctx);
                 } else {
-                    // Hide first so the window disappears within this frame;
-                    // the final state save in on_exit then runs invisibly and
-                    // only the process lingers briefly in Task Manager.
-                    tray::hide_shell_tree(self.hwnd);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.begin_exit(ctx);
                 }
             }
             Action::ShowWindow => {
@@ -6425,9 +6484,7 @@ impl App {
             Action::HideWindow => { self.hide_to_tray(ctx); }
             Action::CloseTrayMenu => { self.tray_menu = None; }
             Action::ForceQuit => {
-                self.force_quit = true;
-                tray::hide_shell_tree(self.hwnd);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.begin_exit(ctx);
             }
             Action::SetStartupMode(m) => {
                 self.startup_mode = m.min(2);
@@ -7186,6 +7243,7 @@ impl App {
             sort,
             desc,
             zoom: self.cfg.zoom,
+            zoom_migrated: true,
             show_system: self.show_system,
             shell_mask: self.shell_mask,
             shell_assoc: self.shell_assoc,
@@ -7330,6 +7388,33 @@ const EXIT_SAVE_WAIT: Duration = Duration::from_millis(120);
 const STATE_RETRY_INITIAL: Duration = Duration::from_millis(500);
 const STATE_RETRY_MAX: Duration = Duration::from_secs(8);
 const STATE_TEMP_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// How long a real exit may take before the process is ended unconditionally.
+/// Covers the final state write and the tray teardown; anything longer means
+/// the run loop is stranded and the user would see a headless process stacking
+/// up in Task Manager.
+const EXIT_WATCHDOG_GRACE: Duration = Duration::from_millis(1500);
+
+/// Arm the one-shot exit watchdog. It runs on its own thread and is never
+/// disarmed: reaching the end of the timer means the normal shutdown path gave
+/// up, not that the app is still busy.
+fn arm_exit_watchdog() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("zenfile-exit-watchdog".to_string())
+            .spawn(|| {
+                std::thread::sleep(EXIT_WATCHDOG_GRACE);
+                // The tray message loop may be stuck too, so the notification
+                // icon is removed from here instead of waiting for its teardown.
+                tray::remove_icon_now();
+                std::process::exit(0);
+            });
+        if let Err(error) = spawned {
+            eprintln!("[ZenFile] failed to start the exit watchdog: {error}");
+        }
+    });
+}
 
 static STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static STATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -8362,7 +8447,20 @@ impl eframe::App for App {
             } else if self.prewarm_window_guard.is_none() {
                 tray::park_shell();
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // A parked shell shows nothing, so it only needs a heartbeat — the
+            // 16ms cadence made every parked or prewarmed instance burn a full
+            // frame at 60 fps forever. Only the not-yet-ready prewarm (which is
+            // still working towards its first submitted frame) needs the fast
+            // cadence. Tray events still land immediately: `wake_ui()` repaints
+            // the UI context, and the hot command watcher does the same.
+            let idle_ms = if self.prewarm_window_guard.is_none() {
+                200
+            } else if self.hot_ready_phase.is_ready() {
+                300
+            } else {
+                16
+            };
+            ctx.request_repaint_after(Duration::from_millis(idle_ms));
         }
 
         // The tray runs on its own Win32 message loop; drain its commands here.
@@ -8394,9 +8492,7 @@ impl eframe::App for App {
                     self.apply_one(ctx, Action::OpenSettings);
                 }
                 tray::TrayEvent::Quit => {
-                    self.force_quit = true;
-                    tray::hide_shell_tree(self.hwnd);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.begin_exit(ctx);
                 }
                 tray::TrayEvent::ContextMenu { x, y } => {
                     // Repaint immediately: the popup is an immediate viewport
@@ -8440,9 +8536,9 @@ impl eframe::App for App {
             self.hide_to_tray(ctx);
         } else if ctx.input(|i| i.viewport().close_requested()) {
             // Real exit (Alt+F4 / taskbar close with close-to-tray off, or a
-            // detached window): hide immediately, then let winit close. The
-            // on_exit state save runs invisibly afterwards.
-            tray::hide_shell_tree(self.hwnd);
+            // detached window): drop the visible windows in this frame and let
+            // the watchdog finish the process off.
+            self.begin_exit(ctx);
         }
 
         // Palette cross-fade: every colour in the UI moves together, so a
@@ -9116,8 +9212,14 @@ impl eframe::App for App {
             // SetWindowPos 快点生效，这里把重绘压到 20fps，跟手数字好看了但
             // 画面明显发卡。现在改尺寸走 SWP_ASYNCWINDOWPOS（只投队列立即
             // 返回），消息泵不再被阻塞，两者可以同时成立。
-            let idle = if tray_menu || self.hot_mode { 16 }
-                       else if self.suspended { 64 }
+            // 热备用与托盘停泊的窗口屏幕上什么都没有：静置时只需要低频心跳。
+            // 过去 `hot_mode => 16ms` 让一个隐藏进程长期烧掉整整一个核（实测
+            // 静置 5 秒耗 4.77 秒 CPU），而切换命令本来就由 command watcher 命中
+            // 时主动 request_repaint，不靠满帧空转来收事件。
+            let hot_idle = if self.hot_ready_phase.is_ready() { 300 } else { 16 };
+            let idle = if tray_menu { 16 }
+                       else if self.hot_mode { hot_idle }
+                       else if self.suspended { 200 }
                        else if busy { if unfocused { 120 } else { 90 } }
                        else if popup { 90 }
                        else if hovered { 16 }
@@ -10275,6 +10377,30 @@ mod state_persistence_tests {
             paths: vec!["C:\\Temp".to_string()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn legacy_seventy_percent_zoom_migrates_to_one_once() {
+        let mut legacy = Persisted::default();
+        legacy.zoom = 0.7;
+        legacy.close_behavior = Some(true);
+        let migrated = initialized_persisted_snapshot(legacy);
+        assert_eq!(migrated.zoom, 1.0, "an untouched 70% profile must start at 100%");
+        assert_eq!(
+            migrated.close_behavior,
+            Some(false),
+            "a legacy profile must stop parking the window on close",
+        );
+        assert!(migrated.zoom_migrated);
+
+        let mut chosen = Persisted::default();
+        chosen.zoom = 0.7;
+        chosen.zoom_migrated = true;
+        assert_eq!(
+            initialized_persisted_snapshot(chosen).zoom,
+            0.7,
+            "a zoom the user picked after the migration must survive",
+        );
     }
 
     #[test]

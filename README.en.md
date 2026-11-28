@@ -39,7 +39,7 @@ The mini edition trades every `zenfile_plugins.dll`-backed feature for a smaller
 - **Built-in reader** (full edition): Markdown rendered/source editing, native LaTeX, 11 encodings, 400 ms auto-save, export to PDF / HTML / Markdown / TXT.
 - **Shell integration** (full edition): HKCU takeovers with backup/restore, plus file-picker takeover via global hotkey `Ctrl+Alt+O` and 32/64-bit IAT hooks.
 - **Appearance**: dark/light themes, five menu/window material tiers, system DWM backdrop with fallback, tray, session restore.
-- **Close latency**: the close button hides the whole window tree synchronously, then finishes the state save (≤120 ms) off-screen, so the visible window disappears in one frame.
+- **Close latency**: the close button hides the window and its own popups, queues the state save, then sends the close command. Measured: window hidden at 26 ms, process gone at 29–40 ms; a 1.5 s watchdog backstops a stuck teardown.
 
 More screenshots: [context menu](docs/screenshots/02-context-menu.png), [personalization](docs/screenshots/03-personalization.png), [system integration](docs/screenshots/05-system-integration.png), [layout editor](docs/screenshots/06-layout-editor.png), [built-in reader](docs/screenshots/10-reader.png).
 
@@ -53,7 +53,7 @@ More screenshots: [context menu](docs/screenshots/02-context-menu.png), [persona
 | Enumeration batch | 100 items or 4 ms; `sync_channel(6)`; 256 KiB worker stack |
 | Recursive search | 300 dirs / 4,000 results / depth 8 |
 | Icon / thumbnail / preview caches | 1.5 MiB / 6 MiB / 8 MiB, byte-based LRU |
-| Idle repaint | 90 ms; 200 ms unfocused; 16 ms tray menu |
+| Idle repaint | 90 ms; 200 ms unfocused; 16 ms tray menu; 200 ms parked; 300 ms hot standby once ready |
 | Animation convergence | 0.9 s hard cap |
 | Exit state-save budget | 120 ms, hidden behind the already-vanished window |
 

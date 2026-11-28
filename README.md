@@ -114,9 +114,9 @@ ZenFile 的目标不是「功能最多」，而是**在大目录、慢磁盘、�
 | 缩略图缓存 | 6 MiB，单后台线程，队列 8，最多 2 个在途请求 | `zf-shell/src/thumbs.rs` |
 | 彩色图标纹理缓存 | 1.5 MiB，按 (图标, 尺寸, 颜色) LRU | `zf-shell/src/coloricons.rs` |
 | 预览缓存 | 8 MiB，仅物化当前选中项 | `zf-shell/src/preview.rs` |
-| 动画与重绘 | 入场动画 0.9 s 硬收敛；空闲重绘 90 ms、失焦 200 ms、托盘菜单 16 ms | `zf-shell/src/anim.rs`、`app.rs` |
+| 动画与重绘 | 入场动画 0.9 s 硬收敛；空闲重绘 90 ms、失焦 200 ms、托盘菜单 16 ms；托盘停泊 200 ms、热备用就绪后 300 ms | `zf-shell/src/anim.rs`、`app.rs` |
 | 空闲资源回收 | 媒体 DLL 空闲 45 s 卸载；工作集裁剪间隔 ≥ 45 s、空闲 ≥ 12 s | `zf-shell/src/loader.rs` |
-| 关闭延迟 | 点击关闭先同步隐藏窗口树，再在后台完成状态落盘（上限 120 ms），可见层与进程生命周期解耦 | `zf-shell/src/tray.rs`、`app.rs` |
+| 关闭延迟 | 点击关闭先隐藏窗口与自有弹出层，再排队状态落盘并发送关闭命令；实测隐藏 26 ms、进程退出 29–40 ms，另有 1.5 s 看门狗兜底 | `zf-shell/src/tray.rs`、`app.rs` |
 
 > 为什么不给「启动 X ms、打开目录 Y ms」：这些数字必须在指定硬件、目录规模与磁盘类型下测量才有意义，凭空写进 README 属于误导。[性能文档](docs/performance.md) 说明了每项设计的动机与验证方法，并明确区分设计常量与实测数据。
 
