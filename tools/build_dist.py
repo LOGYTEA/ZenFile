@@ -236,6 +236,21 @@ def main() -> int:
             print("     (mini: cargo build -p zf-shell --release --features mini)")
         return 1
 
+    # 版次自检：feature 会改变 zenfile_shell.dll 的内容，而 target 目录里只留
+    # 最后一次编译的产物。两个版次交错发版时（先 mini 再 full）很容易把迷你版
+    # 的外壳当成完整版拷进 dist——体积会凭空小 3 MiB，而且没有任何报错。
+    # 迷你版的外壳里不含插件 DLL 名，用它判定版次是常量成本且无法绕过。
+    carries_plugins = b"zenfile_plugins.dll" in (BUILD / "zenfile_shell.dll").read_bytes()
+    if IS_MINI == carries_plugins:
+        found = "mini" if not carries_plugins else "full"
+        print(f"build_dist: zenfile_shell.dll in the target dir is the {found} edition, not {EDITION}")
+        print(
+            "            run: cargo build -p zf-shell --release --features mini"
+            if IS_MINI
+            else "            run: cargo build --workspace --release"
+        )
+        return 1
+
     # Explorer / indexer occasionally keeps a handle on the directory itself.
     # Whole-tree deletion then fails even though every file is writable, so fall
     # back to in-place overwriting instead of aborting the whole build.

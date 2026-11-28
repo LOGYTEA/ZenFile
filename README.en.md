@@ -18,8 +18,8 @@ One source tree, two builds. They can be installed side by side: install directo
 
 | | ZenFile (full) | ZenFile Mini |
 | --- | --- | --- |
-| Installer | `ZenFileSetup.exe` (9.6 MiB) | `ZenFileMiniSetup.exe` (8.9 MiB) |
-| Product tree | ~11.1 MiB | ~9.8 MiB |
+| Installer | `ZenFileSetup.exe` (10.8 MiB) | `ZenFileMiniSetup.exe` (8.9 MiB) |
+| Product tree | ~14.0 MiB | ~9.8 MiB |
 | Components | `ZenFile.exe` + shell / core / media / plugins + 64/32-bit hook DLLs | `ZenFile.exe` + shell / core / media only (no `zenfile_plugins.dll`, no hooks) |
 | Plugin capabilities | archive browsing, document reader, whole-disk index, Office preview, task manager, AI assistant | all absent (not even a load attempt) |
 | Shell integration | folder / This PC / Libraries / archive / recycle-bin takeover, file-picker takeover, icon & open-with registration | absent |

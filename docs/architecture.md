@@ -153,10 +153,10 @@ u32 LE 文件数
 
 `dist/ZenFile/manifest.json` 记录产品名 / 版本 / profile / 入口 / 组件 + **逐文件相对路径、字节数、SHA-256** 与汇总：
 
-- 完整版：`total_files = 207`，`total_bytes = 11,577,315`（约 11.04 MiB）
-- 迷你版：`total_files ≈ 204`，不含 `zenfile_plugins.dll` 与两个 hook DLL（`edition = "mini"`）
+- 完整版：`total_files = 207`，`total_bytes = 14,674,403`（约 13.99 MiB）
+- 迷你版：`total_files = 204`，`total_bytes = 10,248,206`（约 9.77 MiB），不含 `zenfile_plugins.dll` 与两个 hook DLL（`edition = "mini"`）
 - `components`（完整版 6 项）：`zenfile_shell.dll`、`zenfile_core.dll`、`zenfile_media.dll`、`zenfile_plugins.dll`、`zenfile_hook64.dll`、`zenfile_hook32.dll`；迷你版只剩前 3 项
-- 主要二进制：`ZenFile.exe` 157,696 B、`zenfile_shell.dll` 5,509,120 B、`zenfile_media.dll` 1,446,400 B、`zenfile_plugins.dll` 753,152 B、`zenfile_core.dll` 236,032 B
+- 主要二进制：`ZenFile.exe` 157,696 B、`zenfile_shell.dll` 8,606,208 B、`zenfile_media.dll` 1,446,400 B、`zenfile_plugins.dll` 753,152 B、`zenfile_core.dll` 236,032 B
 
 `build_dist.py` 以 1 MiB 分块计算 SHA-256；遇到已被进程映射的钩子 DLL 时先按字节比对，一致则跳过，变化则 `os.replace` 挪成 `.stale.<ms>` 再写入，避免 Windows 拒绝覆写。
 
