@@ -20,7 +20,7 @@ flowchart TB
     PICK["ZenFile.exe --pick<br/>独立文件选择器"]
     DETACH["ZenFile.exe --detached<br/>拖出的独立窗口"]
   end
-  SETUP["ZenFileSetup.exe<br/>编译期内嵌整个 dist/ZenFile"]
+  SETUP["ZenFile-Max / ZenFile-Mini Setup<br/>编译期内嵌整个 dist/ZenFile"]
 
   EXE -->|libloading, 常驻| SHELL
   SHELL -->|OnceLock, 常驻| CORE
@@ -36,7 +36,7 @@ flowchart TB
 
 ## 2. Workspace 与 crate 职责
 
-`Cargo.toml` 声明 6 个成员，统一 `version = 0.1.0`、`edition = 2021`、`rust-version = 1.80`、`license = MIT`。
+`Cargo.toml` 声明 6 个成员，统一 `version = 0.1.1`、`edition = 2021`、`rust-version = 1.80`、`license = MIT`。
 
 | crate | 产物 | 类型 | 职责 |
 | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ flowchart TB
 | `crates/zf-plugins` | `zenfile_plugins.dll` | `cdylib` | 压缩包、阅读器编解码/导出、全盘索引、打开方式、HKCU 系统集成；C ABI 共 37 个导出 |
 | `crates/zf-shell` | `ZenFile.exe` + `zenfile_shell.dll` | `bin + cdylib + rlib` | 全部 egui 绘制、Action reducer、快捷键、动画、材质、托盘、拖放、对话框、pick agent |
 | `crates/zf-hook` | `zenfile_hook64/32.dll` | `cdylib` | 零依赖、自包含的全局 `WH_GETMESSAGE` 钩子 + IAT 重定向 |
-| `crates/zf-setup` | `ZenFileSetup.exe` | `bin` | 单文件安装器，自绘 Porcelain 风格 UI |
+| `crates/zf-setup` | `ZenFile-Max-0.1.1-setup.exe` | `bin` | 单文件安装器，自绘 Porcelain 风格 UI |
 
 Release profile：`opt-level = "z"`、`lto = true`、`codegen-units = 1`、`strip = true`、`panic = "abort"`，以体积优先。
 

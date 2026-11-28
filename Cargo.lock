@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "zf-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -4180,11 +4180,11 @@ dependencies = [
 
 [[package]]
 name = "zf-hook"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "zf-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "memmap2",
@@ -4196,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "zf-plugins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "encoding_rs",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "zf-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui",
@@ -4221,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "zf-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "chrono",

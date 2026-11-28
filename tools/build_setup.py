@@ -22,13 +22,15 @@ WORKSPACE_TARGET = ROOT / "target"
 DIST = ROOT / "dist" / "ZenFile"
 CARGO_TARGET = pathlib.Path("C:/Users/Administrator/AppData/Local/ZenFile/cargo-target")
 
-# 版次：full 出 installer/ZenFileSetup.exe，mini 出 installer/ZenFileMiniSetup.exe。
-# 两个安装器互不覆盖，安装后的目录与卸载项也彼此独立。
-EDITION = sys.argv[1] if len(sys.argv) > 1 else "full"
-if EDITION not in ("full", "mini"):
-    raise SystemExit(f"build_setup: unknown edition {EDITION!r} (expected full|mini)")
+# 版次：max 出 installer/ZenFile-Max-<版本>-setup.exe，mini 出 installer/ZenFile-Mini-<版本>-setup.exe。
+# 两个安装器互不覆盖，安装后的目录与卸载项也彼此独立。历史参数 full 等价于 max，保留兼容。
+EDITION = (sys.argv[1] if len(sys.argv) > 1 else "max").strip().lower()
+if EDITION == "full":
+    EDITION = "max"
+if EDITION not in ("max", "mini"):
+    raise SystemExit(f"build_setup: unknown edition {EDITION!r} (expected max|mini)")
 IS_MINI = EDITION == "mini"
-OUT = ROOT / "installer" / ("ZenFileMiniSetup.exe" if IS_MINI else "ZenFileSetup.exe")
+LABEL = "Mini" if IS_MINI else "Max"
 
 
 def fail(msg: str) -> int:
@@ -84,8 +86,13 @@ def main() -> int:
     print(f"payload : {manifest['total_files']} listed files / "
           f"{manifest['total_bytes'] / 1048576:.2f} MiB")
 
+    version = str(manifest.get("version") or "0.0.0")
+    out = ROOT / "installer" / f"ZenFile-{LABEL}-{version}-setup.exe"
+
     # 闸门：登错版次的 dist 不许打包，否则会把完整版 payload 塞进精简安装器。
-    listed = manifest.get("edition", "full")
+    listed = str(manifest.get("edition", "max")).strip().lower()
+    if listed == "full":
+        listed = "max"
     if listed != EDITION:
         return fail(f"dist/ZenFile holds the {listed!r} edition; "
                     f"rebuild it with tools/build_dist.py release {EDITION}")
@@ -118,10 +125,10 @@ def main() -> int:
     if bad:
         return fail(f"installer imports {bad} - crt-static did not take effect")
 
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, OUT)
-    size = OUT.stat().st_size
-    print(f"setup   : {OUT}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, out)
+    size = out.stat().st_size
+    print(f"setup   : {out}")
     print(f"size    : {size / 1048576:.2f} MiB (single file, payload embedded)")
 
     if WORKSPACE_TARGET.exists():

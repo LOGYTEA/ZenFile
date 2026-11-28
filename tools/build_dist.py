@@ -19,13 +19,31 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE = sys.argv[1] if len(sys.argv) > 1 else "release"
 
-# 发行版次：full = 完整版（默认），mini = 精简版。
-#   full → 插件宿主 + 系统集成钩子 + 插件分区 + 菜单模糊 + 自定义背景
+
+def workspace_version() -> str:
+    """单一版本源：Cargo.toml 的 [workspace.package] version。
+
+    清单里的 version 曾被写死成字面量，改了 Cargo.toml 之后会静默不同步，
+    安装器文件名、卸载项的 DisplayVersion 与程序内「关于」页随之打架。
+    """
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+    if m is None:
+        raise SystemExit("build_dist: [workspace.package] version is missing from Cargo.toml")
+    return m.group(1)
+
+
+VERSION = workspace_version()
+
+# 发行版次：max = 完整版（默认），mini = 精简版。
+#   max  → 插件宿主 + 系统集成钩子 + 插件分区 + 菜单模糊 + 自定义背景
 #   mini → 以上全部不存在：随包少 3 个 DLL，设置里少 2 个分区，个性化里
 #          少「模糊引擎」与「自定义背景」两组入口
-EDITION = sys.argv[2] if len(sys.argv) > 2 else "full"
-if EDITION not in ("full", "mini"):
-    raise SystemExit(f"build_dist: unknown edition {EDITION!r} (expected full|mini)")
+EDITION = (sys.argv[2] if len(sys.argv) > 2 else "max").strip().lower()
+if EDITION == "full":
+    EDITION = "max"
+if EDITION not in ("max", "mini"):
+    raise SystemExit(f"build_dist: unknown edition {EDITION!r} (expected max|mini)")
 IS_MINI = EDITION == "mini"
 
 # ---------------------------------------------------------------------------
@@ -237,12 +255,12 @@ def main() -> int:
         return 1
 
     # 版次自检：feature 会改变 zenfile_shell.dll 的内容，而 target 目录里只留
-    # 最后一次编译的产物。两个版次交错发版时（先 mini 再 full）很容易把迷你版
+    # 最后一次编译的产物。两个版次交错发版时（先 mini 再 max）很容易把迷你版
     # 的外壳当成完整版拷进 dist——体积会凭空小 3 MiB，而且没有任何报错。
     # 迷你版的外壳里不含插件 DLL 名，用它判定版次是常量成本且无法绕过。
     carries_plugins = b"zenfile_plugins.dll" in (BUILD / "zenfile_shell.dll").read_bytes()
     if IS_MINI == carries_plugins:
-        found = "mini" if not carries_plugins else "full"
+        found = "mini" if not carries_plugins else "max"
         print(f"build_dist: zenfile_shell.dll in the target dir is the {found} edition, not {EDITION}")
         print(
             "            run: cargo build -p zf-shell --release --features mini"
@@ -352,7 +370,7 @@ def main() -> int:
     manifest = {
         "product": PRODUCT,
         "edition": EDITION,
-        "version": "0.1.0",
+        "version": VERSION,
         "profile": PROFILE,
         "entry": "ZenFile.exe",
         "components": BINARIES[1:],
@@ -364,6 +382,7 @@ def main() -> int:
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"dist ready: {DIST}")
+    print(f"  product {PRODUCT} / edition {EDITION} / version {VERSION}")
     print(f"  {len(files)} files, {manifest['total_bytes'] / 1048576:.2f} MiB")
     for b in BINARIES:
         print(f"  {b:24s} {(DIST / b).stat().st_size / 1048576:6.2f} MiB")

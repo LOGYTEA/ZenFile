@@ -9,7 +9,7 @@
 | [features.md](features.md) | 使用者 / 评审者 | 按功能域逐项说明能力、实现路径、性能设计与对应截图 |
 | [architecture.md](architecture.md) | 开发者 | crate 划分、DLL 加载策略、C ABI 边界、状态持久化、数据流 |
 | [performance.md](performance.md) | 开发者 / 评审者 | 全部设计常量、并发模型、缓存淘汰、重绘节流、无基准数据的边界 |
-| [build.md](build.md) | 发版者 | 构建命令顺序、两个版次（full / mini）、目录红线、脚本职责、外部依赖、自检清单 |
+| [build.md](build.md) | 发版者 | 构建命令顺序、两个版次（max / mini）、目录红线、脚本职责、外部依赖、自检清单 |
 | [takeover.md](takeover.md) | 使用者 / 开发者 | 文件选择接管的两套机制、覆盖范围与技术边界、配置与注册表 |
 | [limitations.md](limitations.md) | 所有人 | 占位功能、材质降级、插件运行时现状、字体与第三方合规 |
 
@@ -17,9 +17,9 @@
 
 同一棵源码树产出两个安装包，可同时安装、互不干扰：
 
-| | 完整版 `full` | 迷你版 `mini` |
+| | 完整版 `ZenFile Max`（`max`） | 迷你版 `ZenFile Mini`（`mini`） |
 | --- | --- | --- |
-| 安装器 | `ZenFileSetup.exe`（10.8 MiB） | `ZenFileMiniSetup.exe`（8.9 MiB） |
+| 安装器 | `ZenFile-Max-0.1.1-setup.exe`（10.8 MiB） | `ZenFile-Mini-0.1.1-setup.exe`（8.9 MiB） |
 | 二进制 | `ZenFile.exe` + shell / core / media / plugins + 两个 hook DLL | `ZenFile.exe` + shell / core / media |
 | 插件能力 | 压缩包 / 文档阅读器 / 全盘索引 / Office 预览 / 任务管理器 / AI 助手 | 全部没有（连加载尝试都不存在） |
 | 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管 | 没有 |

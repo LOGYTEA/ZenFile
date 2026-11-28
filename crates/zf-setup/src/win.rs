@@ -136,7 +136,7 @@ pub fn register_uninstall(dir: &Path, bytes: u64) -> Result<(), String> {
     let icon = dir.join("zenfile.ico");
     let cmd = format!("\"{}\" --uninstall", uninstaller.to_string_lossy());
     let ok = set_sz(h, "DisplayName", crate::identity::PRODUCT)
-        & set_sz(h, "DisplayVersion", "0.1.0")
+        & set_sz(h, "DisplayVersion", crate::VERSION)
         & set_sz(h, "Publisher", "ZenFile")
         & set_sz(h, "InstallLocation", &dir.to_string_lossy())
         & set_sz(h, "DisplayIcon", &icon.to_string_lossy())

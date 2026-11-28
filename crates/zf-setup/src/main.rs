@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The ZenFile Setup mark (yellow folder + blue install badge), embedded at
 /// compile time. It is NOT part of the installed payload: only the installer

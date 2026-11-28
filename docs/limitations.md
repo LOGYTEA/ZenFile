@@ -1,6 +1,6 @@
 # 已知限制与合规说明
 
-本文如实列出当前 0.1.0 的能力边界。公开说明这些边界，是为了避免把「占位」「降级」「预留」误当成已交付能力。
+本文如实列出当前 0.1.1 的能力边界。公开说明这些边界，是为了避免把「占位」「降级」「预留」误当成已交付能力。
 
 ## 0. 两个版次的差异
 
@@ -66,7 +66,7 @@ IAT Hook 只能替换旧式 `comdlg32` 的 `GetOpenFileName*` / `GetSaveFileName
 | 图标 | Fluent UI System Icons（Color / Mono），MIT，Copyright (c) 2020 Microsoft Corporation；许可全文与 `SOURCES.txt` 必须随源码保留 |
 | Rust 依赖 | 各 crate 按其声明的 MIT / Apache-2.0 / Zlib / OFL 许可，见 `Cargo.lock` |
 | 7-Zip / Bandizip | 可选外部后端，二进制不随本项目分发；7-Zip 为 LGPL / 部分 GPL |
-| 发布物 | `dist/ZenFile` 与 `installer/ZenFileSetup.exe` 属于构建产物，建议作为 GitHub Release 附件，不提交进仓库 |
+| 发布物 | `dist/ZenFile` 与 `installer/ZenFile-Max-0.1.1-setup.exe` 属于构建产物，建议作为 GitHub Release 附件，不提交进仓库 |
 | 安装器 `HelpLink` | 当前是占位地址 `https://zenfile.local`，正式发布前需替换 |
 
 ## 7. 其它已知不一致

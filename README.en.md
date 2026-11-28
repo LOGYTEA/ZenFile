@@ -6,8 +6,8 @@ A Windows file manager built in Rust with egui/eframe, designed around one rule:
 
 | | |
 | --- | --- |
-| Platform | Windows 10 1809 (build 17763)+, x64 (full edition's 32-bit hook needs the i686 target) |
-| Version / toolchain | 0.1.0 / Rust 1.80+, Cargo, Python 3 |
+| Platform | Windows 10 1809 (build 17763)+, x64 (Max edition's 32-bit hook needs the i686 target) |
+| Version / toolchain | 0.1.1 / Rust 1.80+, Cargo, Python 3 |
 | License | MIT — third-party assets and fonts have separate terms, see below |
 
 ![ZenFile main window](docs/screenshots/01-main-window.png)
@@ -16,9 +16,9 @@ A Windows file manager built in Rust with egui/eframe, designed around one rule:
 
 One source tree, two builds. They can be installed side by side: install directory, uninstall key, shortcuts, window titles, single-instance slot, config directory, and the prewarmed-hot-window channel are all scoped per edition.
 
-| | ZenFile (full) | ZenFile Mini |
+| | ZenFile Max (`max`) | ZenFile Mini (`mini`) |
 | --- | --- | --- |
-| Installer | `ZenFileSetup.exe` (10.8 MiB) | `ZenFileMiniSetup.exe` (8.9 MiB) |
+| Installer | `ZenFile-Max-0.1.1-setup.exe` (10.8 MiB) | `ZenFile-Mini-0.1.1-setup.exe` (8.9 MiB) |
 | Product tree | ~14.0 MiB | ~9.8 MiB |
 | Components | `ZenFile.exe` + shell / core / media / plugins + 64/32-bit hook DLLs | `ZenFile.exe` + shell / core / media only (no `zenfile_plugins.dll`, no hooks) |
 | Plugin capabilities | archive browsing, document reader, whole-disk index, Office preview, task manager, AI assistant | all absent (not even a load attempt) |
@@ -36,8 +36,8 @@ The mini edition trades every `zenfile_plugins.dll`-backed feature for a smaller
 - **Tabs & layout**: multi-tab, split panes, drag a tab into its own OS window, WYSIWYG layout blueprint editor, 36 remappable shortcuts.
 - **Preview**: Fluent Color glyphs + per-format color icons, byte-budgeted LRU caches (1.5 MiB icons / 6 MiB thumbnails / 8 MiB previews), Shell thumbnail provider for video posters and exe icons.
 - **Operations**: chunked streaming copy with pause/cancel/progress windows, 2/4/8-way concurrency, OLE drag-out, recycle bin, MD5/SHA-1/SHA-256, NTFS/WOF compression, TreeMap disk usage.
-- **Built-in reader** (full edition): Markdown rendered/source editing, native LaTeX, 11 encodings, 400 ms auto-save, export to PDF / HTML / Markdown / TXT.
-- **Shell integration** (full edition): HKCU takeovers with backup/restore, plus file-picker takeover via global hotkey `Ctrl+Alt+O` and 32/64-bit IAT hooks.
+- **Built-in reader** (Max edition): Markdown rendered/source editing, native LaTeX, 11 encodings, 400 ms auto-save, export to PDF / HTML / Markdown / TXT.
+- **Shell integration** (Max edition): HKCU takeovers with backup/restore, plus file-picker takeover via global hotkey `Ctrl+Alt+O` and 32/64-bit IAT hooks.
 - **Appearance**: dark/light themes, five menu/window material tiers, system DWM backdrop with fallback, tray, session restore.
 - **Close latency**: the close button hides the window and its own popups, queues the state save, then sends the close command. Measured: window hidden at 26 ms, process gone at 29–40 ms; a 1.5 s watchdog backstops a stuck teardown.
 
@@ -62,7 +62,7 @@ See [docs/performance.md](docs/performance.md) for the full table and the ration
 ## Build
 
 ```bash
-# full edition
+# Max edition
 cargo build --workspace --release
 python tools/build_dist.py release
 python tools/build_setup.py
@@ -74,6 +74,10 @@ python tools/build_setup.py mini
 ```
 
 `dist/ZenFile` is the **only** publishable build directory. `<workspace>/target` must never exist: Cargo intermediates go to the absolute, out-of-workspace path defined in `.cargo/config.toml`. Build scripts abort if `target/` appears. `build_setup.py` refuses a payload whose `manifest.json` `edition` differs from the requested one. See [docs/build.md](docs/build.md).
+
+Release assets follow one pattern, `ZenFile-<edition>-<version>-setup.exe` with
+`Max` or `Mini` as the edition, and are byte-identical to the files the build
+scripts write into `installer/`.
 
 ## Documentation
 

@@ -9642,8 +9642,8 @@ fn settings_groups_full(
             ]),
             SetGroup::new("关于 ZenFile", "版本、路径与许可", I::Info, vec![
                 SetRow::Action { icon: I::Info, label: "版本",
-                    desc: "Rust / eframe + egui".into(), value: "复制 0.1.0".into(),
-                    action: Action::CopyText("ZenFile 0.1.0 (Rust / eframe + egui)".into()) },
+                    desc: "Rust / eframe + egui".into(), value: concat!("复制 ", env!("CARGO_PKG_VERSION")).into(),
+                    action: Action::CopyText(concat!("ZenFile ", env!("CARGO_PKG_VERSION"), " (Rust / eframe + egui)").into()) },
                 SetRow::Action { icon: I::Apps, label: "组件",
                     desc: "exe + 3 个动态库".into(), value: "复制清单".into(),
                     action: Action::CopyText(component_list().into()) },
@@ -10273,7 +10273,7 @@ fn draw_settings_page(
             CornerRadius::ZERO, t.accent);
     }
     text(p, egui::pos2(rail.left() + 20.0, rail.bottom() - 20.0), Align2::LEFT_CENTER,
-         "ZenFile 0.1.0  ·  MIT", 10.0, t.text_faint);
+         concat!("ZenFile ", env!("CARGO_PKG_VERSION"), "  ·  MIT"), 10.0, t.text_faint);
 
     // ---- 固定标题 -------------------------------------------------------
     let cx = content.left() + 32.0;
@@ -14310,12 +14310,12 @@ fn draw_status(d: &mut Draw, ui: &Ui, tree: &Node) {
     // The status bar drops explorer counters and view controls on settings.
     if tab.map(|x| is_settings(&x.path)).unwrap_or(false) {
         text(p, egui::pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER,
-             "设置  ·  ZenFile 0.1.0", 11.5, t.text_sub);
+             concat!("设置  ·  ZenFile ", env!("CARGO_PKG_VERSION")), 11.5, t.text_sub);
         text(p, egui::pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER,
              "有界流式数据层 · 4 个组件", 10.5, t.text_faint);
         let right_label = "有界流式数据层 · 4 个组件";
         draw_status_notification(d, ui, rect,
-            rect.left() + 14.0 + width(p, "设置  ·  ZenFile 0.1.0", 11.5) + 12.0,
+            rect.left() + 14.0 + width(p, concat!("设置  ·  ZenFile ", env!("CARGO_PKG_VERSION")), 11.5) + 12.0,
             rect.right() - 14.0 - width(p, right_label, 10.5) - 12.0);
         return;
     }
