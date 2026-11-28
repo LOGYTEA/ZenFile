@@ -52,8 +52,8 @@ python tools/build_setup.py mini              # 输出 installer/ZenFileMiniSetu
 
 | 版次 | 二进制数量 | 产品树 | 安装器 | 特点 |
 | --- | --- | --- | --- | --- |
-| `full` | 7（含 `zenfile_plugins.dll` 与两个 hook DLL） | 约 207 文件 / 14.0 MiB | `ZenFileSetup.exe` ≈ 10.8 MiB | 全功能 |
-| `mini` | 4（`ZenFile.exe` + shell / core / media） | 约 204 文件 / 9.7 MiB | `ZenFileMiniSetup.exe` ≈ 8.9 MiB | 无插件宿主、无系统集成、无菜单模糊与自定义背景 |
+| `full` | 7（含 `zenfile_plugins.dll` 与两个 hook DLL） | 约 208 文件 / 11.1 MiB | `ZenFileSetup.exe` ≈ 9.6 MiB | 全功能 |
+| `mini` | 4（`ZenFile.exe` + shell / core / media） | 约 205 文件 / 9.8 MiB | `ZenFileMiniSetup.exe` ≈ 8.9 MiB | 无插件宿主、无系统集成、无菜单模糊与自定义背景 |
 
 顺序不可颠倒：
 
@@ -113,7 +113,7 @@ dist/ZenFile/
 └── licenses/                   # FLUENT-ICONS-LICENSE.txt / FONTS.txt / THIRD-PARTY.txt
 ```
 
-`manifest.json` 字段：`product`（`ZenFile` / `ZenFile Mini`）、`edition`（`full` / `mini`）、`version`、`profile`、`entry`、`components`、`files[{path,size,sha256}]`、`total_files`、`total_bytes`。**无时间戳、无签名、无依赖版本表**。当前值：完整版约 207 文件 / 13.99 MiB，迷你版约 204 文件 / 9.74 MiB。注意清单把自身也列进了 `files`。
+`manifest.json` 字段：`product`（`ZenFile` / `ZenFile Mini`）、`edition`（`full` / `mini`）、`version`、`profile`、`entry`、`components`、`files[{path,size,sha256}]`、`total_files`、`total_bytes`。**无时间戳、无签名、无依赖版本表**。当前值：完整版 207 文件 / 11,577,315 B（约 11.04 MiB），迷你版 204 文件 / 10,210,748 B（约 9.74 MiB）。注意清单把自身也列进了 `files`。
 
 迷你版的 `dist/ZenFile` 里没有 `zenfile_plugins.dll`、`zenfile_hook64.dll`、`zenfile_hook32.dll`，`components` 只剩 shell / core / media，`config/defaults.json` 的 `components` 也只有 core / media。
 

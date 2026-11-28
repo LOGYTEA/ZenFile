@@ -20,8 +20,8 @@
 
 | 对比项 | 完整版 | 迷你版（`--features mini`） |
 | --- | --- | --- |
-| 安装器 | `ZenFileSetup.exe`（10.8 MiB） | `ZenFileMiniSetup.exe`（8.9 MiB） |
-| 产品树 | 约 14.0 MiB | 约 9.7 MiB |
+| 安装器 | `ZenFileSetup.exe`（9.6 MiB） | `ZenFileMiniSetup.exe`（8.9 MiB） |
+| 产品树 | 约 11.1 MiB | 约 9.8 MiB |
 | 组件 | `ZenFile.exe` + shell / core / media / plugins + 64/32 位钩子 DLL | `ZenFile.exe` + shell / core / media（**不含** `zenfile_plugins.dll`，也不含钩子） |
 | 插件能力 | 压缩包、文档阅读器、全盘索引、Office 预览、任务管理器、AI 助手 | 全部不提供（连加载尝试都不做） |
 | 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管、图标与打开方式接管 | 不提供 |
