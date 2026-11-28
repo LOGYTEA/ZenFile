@@ -1,34 +1,55 @@
-# 编译产物
+# ---------------------------------------------------------------------------
+# ZenFile — GitHub publishing rules
+# ---------------------------------------------------------------------------
+
+# Cargo intermediates MUST live outside the workspace (.cargo/config.toml).
+# This directory is forbidden by AGENTS.md and build_dist.py / rebuild_dist.ps1.
 /target/
-*.bmp
+**/target/
 
-# 发布构建产物（二进制与安装包，由 dev_scripts/make_release.py 生成）
+# Build outputs. dist/ZenFile is the only publishable build tree, but binaries
+# belong to GitHub Releases, not to the source repository.
 /dist/
+/installer/*.exe
+*.dll
+*.pdb
+*.exp
+*.lib
+*.res
 
-# 会话级工程数据（记忆、索引），不进版本库
-.workbuddy/
+# Font subsets derived from locally installed Microsoft fonts are NOT
+# redistributable (see dist/ZenFile/licenses/FONTS.txt). Regenerate with
+# python tools/build_fonts.py on a licensed Windows machine.
+/assets/fonts/*.ttf
+/assets/fonts/*.ttc
+/assets/fonts/*.otf
 
-# 本机构建环境：crates.io 直连不可达，配的是清华 sparse 索引，换机器不该带走
-/.cargo/
+# Optional external archive backend; never bundle third-party binaries.
+/dist/ZenFile/7za.exe
+/dist/ZenFile/7z.exe
 
-# 开发脚本目录：探针 / 验收 / 基准工具，本地自用，不随仓库分发
-/dev_scripts/
+# Local working data / editor state (kept on disk, never published).
+/.workbuddy/
+.vscode/
+.idea/
+*.swp
 
-# 官网构建产物与依赖
-/site/node_modules/
-/site/.vitepress/dist/
-/site/.vitepress/cache/
-
-# 截图与编译中间产物
+# Python / logs / OS noise
 __pycache__/
-shot*.png
+*.py[cod]
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
 
-# 构建日志与基准素材生成物（可由脚本重新生成，不入库）
-build.log
-%TEMP%/
-probe_out*/
-matrix_results.json
-*.bin
+# Local scratch files (backups of the persisted UI state, probe helpers)
+state.json.bak_*
+probe_resize.py
 
-# 误放进本仓库的其它项目笔记（非 ZenFile 内容），本地留档、不随仓库分发
-docs/_README_串台备份_机器学习实验记录.md
+# Historical source snapshots kept on disk only — never published.
+/_backup/
+*.obj
+
+# Keep: .cargo/config.toml, assets/**/*.svg, assets/themes/*.json,
+#       assets/fluent-color/LICENSE.txt, assets/**/SOURCES.txt, tools/, docs/,
+#       crates/, Cargo.toml, Cargo.lock, AGENTS.md, LICENSE, README*.md

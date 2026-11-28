@@ -1,0 +1,43 @@
+Fluent UI colour icons - provenance
+===================================
+
+Every icon in this directory - and every icon used anywhere in ZenFile
+(shell chrome, navigation pane, file types, folder previews) - comes from
+ONE source:
+
+  Set     : Microsoft Fluent UI System Icons, Color variant
+  Source  : https://github.com/microsoft/fluentui-system-icons
+  License : MIT - Copyright (c) 2020 Microsoft Corporation
+            (full text in LICENSE.txt, also shipped as
+             licenses/FLUENT-ICONS-LICENSE.txt)
+
+The SVGs are vendored verbatim (folder.svg, document.svg, pdf.svg,
+archive.svg, code.svg, table.svg, app.svg, ...). A few were recoloured
+for ZenFile's palette; those files carry an inline comment naming the
+original glyph.
+
+There is no second icon source. No product-specific artwork and no
+external icon package is bundled, downloaded or referenced at runtime.
+
+Extension classification
+=========================
+crates/zf-shell/src/filetype_map.rs holds a locally maintained,
+alphabetically sorted list of file extensions grouped into categories
+(SHORT), plus a KEYS array mapping each category to one of the glyph
+names above. This is plain data: it never loads or emits artwork.
+
+coloricons.rs::for_extension() first consults a small curated table of
+families ZenFile handles explicitly, then falls back to that
+classification. The same selector is shared by the file list, grid,
+properties dialog and folder-fan preview, so they can never disagree.
+
+All icon assets in this directory are covered by the MIT license above.
+
+Addendum - second icon source
+----------------------------
+ZenFile now also ships a dedicated per-format set in assets/filetypes/
+(ft-*.svg, Fluent Color style, supplied for this product). Those are NOT
+Microsoft Fluent UI assets and are NOT covered by the MIT notice above;
+see assets/filetypes/SOURCES.txt. The general glyphs in THIS directory
+remain the single source for shell chrome, navigation, folders, drives and
+file families without a dedicated per-format glyph.

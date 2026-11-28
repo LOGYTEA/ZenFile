@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+    <linearGradient id="db-body" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="20" y2="21">
+      <stop offset="0" stop-color="#36dff1"/>
+      <stop offset="1" stop-color="#2764e7"/>
+    </linearGradient>
+    <radialGradient id="db-body-shade" gradientUnits="userSpaceOnUse" cx="4" cy="21" r="18">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="db-bands" gradientUnits="userSpaceOnUse" x1="4" y1="10.2" x2="20" y2="18.8">
+      <stop offset="0" stop-color="#6ce0ff"/>
+      <stop offset="1" stop-color="#4894fe"/>
+    </linearGradient>
+    <linearGradient id="db-top" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="20" y2="9">
+      <stop offset="0" stop-color="#9ff0f9"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="db-hi" gradientUnits="userSpaceOnUse" x1="5.4" y1="8.4" x2="6.7" y2="15.6">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+  </defs>
+  <path d="M4 6A8 3 0 0 1 20 6V18A8 3 0 0 1 4 18Z" fill="url(#db-body)"/>
+  <path d="M4 6A8 3 0 0 1 20 6V18A8 3 0 0 1 4 18Z" fill="url(#db-body-shade)" fill-opacity=".4"/>
+  <path d="M4 10.2A8 3 0 0 0 20 10.2V11.4A8 3 0 0 1 4 11.4ZM4 14.6A8 3 0 0 0 20 14.6V15.8A8 3 0 0 1 4 15.8Z" fill="url(#db-bands)"/>
+  <path d="M4 6A8 3 0 1 1 20 6A8 3 0 1 1 4 6Z" fill="url(#db-top)"/>
+  <path d="M6.05 8.4H6.05A0.65 0.65 0 0 1 6.7 9.05V14.95A0.65 0.65 0 0 1 6.05 15.6H6.05A0.65 0.65 0 0 1 5.4 14.95V9.05A0.65 0.65 0 0 1 6.05 8.4Z" fill="url(#db-hi)"/>
+</svg>

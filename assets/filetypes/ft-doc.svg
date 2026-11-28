@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+      <linearGradient id="doc-body" gradientUnits="userSpaceOnUse" x1="5" y1="2" x2="19" y2="22">
+        <stop offset="0" stop-color="#36dff1"/>
+        <stop offset="1" stop-color="#2764e7"/>
+      </linearGradient>
+      <radialGradient id="doc-shade" gradientUnits="userSpaceOnUse" cx="5" cy="22" r="16">
+        <stop offset="0" stop-color="#4a43cb"/>
+        <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="doc-fold" gradientUnits="userSpaceOnUse" x1="14" y1="2" x2="19" y2="7">
+        <stop offset="0" stop-color="#9ff0f9"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="doc-line1" gradientUnits="userSpaceOnUse" x1="8" y1="11" x2="16" y2="12.5">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="doc-line2" gradientUnits="userSpaceOnUse" x1="8" y1="14.5" x2="16" y2="16">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="doc-line3" gradientUnits="userSpaceOnUse" x1="8" y1="18" x2="13" y2="19.5">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+    </defs>
+  <path d="M7 2H14L19 7V20A2 2 0 0 1 17 22H7A2 2 0 0 1 5 20V4A2 2 0 0 1 7 2Z" fill="url(#doc-body)"/>
+      <path d="M7 2H14L19 7V20A2 2 0 0 1 17 22H7A2 2 0 0 1 5 20V4A2 2 0 0 1 7 2Z" fill="url(#doc-shade)" fill-opacity=".4"/>
+      <path d="M14 2L19 7H16A2 2 0 0 1 14 5V2Z" fill="url(#doc-fold)"/>
+      <rect x="8" y="11" width="8" height="1.5" rx=".75" fill="url(#doc-line1)"/>
+      <rect x="8" y="14.5" width="8" height="1.5" rx=".75" fill="url(#doc-line2)"/>
+      <rect x="8" y="18" width="5" height="1.5" rx=".75" fill="url(#doc-line3)"/>
+</svg>

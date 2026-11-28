@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="font0" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#ffc205"/>
+<stop offset="1" stop-color="#fb5937"/>
+</linearGradient>
+<radialGradient id="font0s" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="font1" gradientUnits="userSpaceOnUse" x1="4.5" y1="5" x2="19.5" y2="19">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+<linearGradient id="font2" gradientUnits="userSpaceOnUse" x1="7" y1="6.5" x2="17" y2="17.25">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#font0)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#font0s)" fill-opacity="0.4"/>
+<path d="M5 5H19A0.5 0.5 0 0 1 19.5 5.5V5.5A0.5 0.5 0 0 1 19 6H5A0.5 0.5 0 0 1 4.5 5.5V5.5A0.5 0.5 0 0 1 5 5ZM5 18H19A0.5 0.5 0 0 1 19.5 18.5V18.5A0.5 0.5 0 0 1 19 19H5A0.5 0.5 0 0 1 4.5 18.5V18.5A0.5 0.5 0 0 1 5 18Z" fill="url(#font1)" fill-opacity="0.55"/>
+<path d="M11 6.5H13L17 17.25H15.2L14.4 14.75H9.6L8.8 17.25H7ZM12 9.75L10.4 13.25H13.6Z" fill="url(#font2)"/>
+</svg>

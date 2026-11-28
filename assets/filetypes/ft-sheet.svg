@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+      <linearGradient id="xl-page" gradientUnits="userSpaceOnUse" x1="7" y1="2" x2="21" y2="22">
+        <stop offset="0" stop-color="#52d17c"/>
+        <stop offset="1" stop-color="#22918b"/>
+      </linearGradient>
+      <radialGradient id="xl-page-shade" gradientUnits="userSpaceOnUse" cx="21" cy="21" r="14">
+        <stop offset="0" stop-color="#4a43cb"/>
+        <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="xl-block" gradientUnits="userSpaceOnUse" x1="2" y1="6" x2="14" y2="18">
+        <stop offset="0" stop-color="#42b870"/>
+        <stop offset="1" stop-color="#1a7f7c"/>
+      </linearGradient>
+      <radialGradient id="xl-block-shade" gradientUnits="userSpaceOnUse" cx="2" cy="6" r="12">
+        <stop offset="0" stop-color="#4a43cb"/>
+        <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="xl-strip" gradientUnits="userSpaceOnUse" x1="16.25" y1="5.5" x2="18.75" y2="16">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="xl-cells" gradientUnits="userSpaceOnUse" x1="4.5" y1="8.5" x2="11.5" y2="15.5">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+    </defs>
+  <path d="M9 2H19A2 2 0 0 1 21 4V20A2 2 0 0 1 19 22H9A2 2 0 0 1 7 20V4A2 2 0 0 1 9 2Z" fill="url(#xl-page)"/>
+      <path d="M9 2H19A2 2 0 0 1 21 4V20A2 2 0 0 1 19 22H9A2 2 0 0 1 7 20V4A2 2 0 0 1 9 2Z" fill="url(#xl-page-shade)" fill-opacity=".3"/>
+      <rect x="2" y="6" width="12" height="12" rx="3.25" fill="url(#xl-block)"/>
+      <rect x="2" y="6" width="12" height="12" rx="3.25" fill="url(#xl-block-shade)" fill-opacity=".4"/>
+      <path d="M17 5.5H18A.75 .75 0 0 1 18.75 6.25V7.25A.75 .75 0 0 1 18 8H17A.75 .75 0 0 1 16.25 7.25V6.25A.75 .75 0 0 1 17 5.5ZM17 9.5H18A.75 .75 0 0 1 18.75 10.25V11.25A.75 .75 0 0 1 18 12H17A.75 .75 0 0 1 16.25 11.25V10.25A.75 .75 0 0 1 17 9.5ZM17 13.5H18A.75 .75 0 0 1 18.75 14.25V15.25A.75 .75 0 0 1 18 16H17A.75 .75 0 0 1 16.25 15.25V14.25A.75 .75 0 0 1 17 13.5Z" fill="url(#xl-strip)"/>
+      <path d="M5.25 8.5H6.75A.75 .75 0 0 1 7.5 9.25V10.75A.75 .75 0 0 1 6.75 11.5H5.25A.75 .75 0 0 1 4.5 10.75V9.25A.75 .75 0 0 1 5.25 8.5ZM9.25 8.5H10.75A.75 .75 0 0 1 11.5 9.25V10.75A.75 .75 0 0 1 10.75 11.5H9.25A.75 .75 0 0 1 8.5 10.75V9.25A.75 .75 0 0 1 9.25 8.5ZM5.25 12.5H6.75A.75 .75 0 0 1 7.5 13.25V14.75A.75 .75 0 0 1 6.75 15.5H5.25A.75 .75 0 0 1 4.5 14.75V13.25A.75 .75 0 0 1 5.25 12.5ZM9.25 12.5H10.75A.75 .75 0 0 1 11.5 13.25V14.75A.75 .75 0 0 1 10.75 15.5H9.25A.75 .75 0 0 1 8.5 14.75V13.25A.75 .75 0 0 1 9.25 12.5Z" fill="url(#xl-cells)"/>
+</svg>

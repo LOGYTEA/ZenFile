@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="lua0" gradientUnits="userSpaceOnUse" x1="2.5" y1="4.5" x2="19.5" y2="21.5">
+<stop offset="0" stop-color="#36dff1"/>
+<stop offset="1" stop-color="#2764e7"/>
+</linearGradient>
+<radialGradient id="lua0s" gradientUnits="userSpaceOnUse" cx="2.5" cy="21.5" r="16">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="lua1" gradientUnits="userSpaceOnUse" x1="6" y1="8" x2="16" y2="18">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+<linearGradient id="lua2" gradientUnits="userSpaceOnUse" x1="15.6" y1="2" x2="22" y2="8.4">
+<stop offset="0" stop-color="#36dff1"/>
+<stop offset="1" stop-color="#2764e7"/>
+</linearGradient>
+<radialGradient id="lua2s" gradientUnits="userSpaceOnUse" cx="15.6" cy="8.4" r="6">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<path d="M18.88 9.8A8.5 8.5 0 1 1 14.2 5.12A4.6 4.6 0 0 0 18.88 9.8Z" fill="url(#lua0)"/>
+<path d="M18.88 9.8A8.5 8.5 0 1 1 14.2 5.12A4.6 4.6 0 0 0 18.88 9.8Z" fill="url(#lua0s)" fill-opacity="0.4"/>
+<path d="M6 13A5 5 0 1 1 16 13A5 5 0 1 1 6 13ZM7.3 13A3.7 3.7 0 1 0 14.7 13A3.7 3.7 0 1 0 7.3 13Z" fill="url(#lua1)"/>
+<path d="M15.6 5.2A3.2 3.2 0 1 1 22 5.2A3.2 3.2 0 1 1 15.6 5.2Z" fill="url(#lua2)"/>
+<path d="M15.6 5.2A3.2 3.2 0 1 1 22 5.2A3.2 3.2 0 1 1 15.6 5.2Z" fill="url(#lua2s)" fill-opacity="0.4"/>
+</svg>

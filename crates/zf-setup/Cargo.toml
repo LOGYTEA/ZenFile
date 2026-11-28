@@ -1,0 +1,49 @@
+[features]
+# mini 版：独立安装身份（ZenFile Mini），且向导里不含插件宿主与系统集成。
+# 身份字面量集中在 src/identity.rs。
+default = []
+mini = []
+
+[package]
+name = "zf-setup"
+version.workspace = true
+edition.workspace = true
+description = "ZenFile single-file installer with a self-drawn animated UI"
+build = "build.rs"
+
+[[bin]]
+name = "ZenFileSetup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu"] }
+# 内嵌 payload 是 deflate 压缩的（14 MiB -> ~5 MiB）。纯 Rust 后端，
+# 与 crt-static 兼容，不引入任何 C 依赖。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+egui = { version = "0.31", default-features = false }
+# eframe 只给 wgpu 开了 metal/webgpu，Windows 上必须显式启用 dx12 后端
+# （缺硬件时由系统 WARP 软件渲染兜底）。版本与 eframe 内的一致。
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
+# GIF 帧解码（已在工作区依赖树里，不新增锁条目）。
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
+# SVG 光栅化：文件夹图标与扇出文件图标。版本与 zf-media 完全一致，
+# 已在 Cargo.lock 里，不新增下载条目。
+resvg = { version = "0.45", default-features = false }
+usvg = { version = "0.45", default-features = false }
+tiny-skia = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+] }
+
+[build-dependencies]
+# build.rs 用同一套 deflate 参数压缩每个 payload 文件。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

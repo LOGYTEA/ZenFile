@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="cmd-win" gradientUnits="userSpaceOnUse" x1="2" y1="4" x2="22" y2="20">
+      <stop offset="0" stop-color="#63686e"/>
+      <stop offset="1" stop-color="#889096"/>
+    </linearGradient>
+    <radialGradient id="cmd-win-shade" gradientUnits="userSpaceOnUse" cx="2" cy="20" r="18">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cmd-bar" gradientUnits="userSpaceOnUse" x1="2" y1="4" x2="22" y2="8">
+      <stop offset="0" stop-color="#889096"/>
+      <stop offset="1" stop-color="#aab3bd"/>
+    </linearGradient>
+    <linearGradient id="cmd-dots" gradientUnits="userSpaceOnUse" x1="4.55" y1="5.3" x2="10.45" y2="6.7">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="cmd-prompt" gradientUnits="userSpaceOnUse" x1="5.5" y1="11.2" x2="17.8" y2="17">
+      <stop offset="0" stop-color="#b0f098"/>
+      <stop offset="1" stop-color="#98f0b0"/>
+    </linearGradient>
+  </defs>
+  <path d="M5.25 4H18.75A3.25 3.25 0 0 1 22 7.25V16.75A3.25 3.25 0 0 1 18.75 20H5.25A3.25 3.25 0 0 1 2 16.75V7.25A3.25 3.25 0 0 1 5.25 4Z" fill="url(#cmd-win)"/>
+  <path d="M5.25 4H18.75A3.25 3.25 0 0 1 22 7.25V16.75A3.25 3.25 0 0 1 18.75 20H5.25A3.25 3.25 0 0 1 2 16.75V7.25A3.25 3.25 0 0 1 5.25 4Z" fill="url(#cmd-win-shade)" fill-opacity=".4"/>
+  <path d="M5.25 4H18.75A3.25 3.25 0 0 1 22 7.25V8H2V7.25A3.25 3.25 0 0 1 5.25 4Z" fill="url(#cmd-bar)"/>
+  <path d="M4.55 6A0.7 0.7 0 1 1 5.95 6A0.7 0.7 0 1 1 4.55 6ZM6.8 6A0.7 0.7 0 1 1 8.2 6A0.7 0.7 0 1 1 6.8 6ZM9.05 6A0.7 0.7 0 1 1 10.45 6A0.7 0.7 0 1 1 9.05 6Z" fill="url(#cmd-dots)"/>
+  <path d="M5.5 11.2L7.2 11.2L10.4 14L7.2 16.8L5.5 16.8L8.7 14ZM12.55 15.5H17.05A0.75 0.75 0 0 1 17.8 16.25V16.25A0.75 0.75 0 0 1 17.05 17H12.55A0.75 0.75 0 0 1 11.8 16.25V16.25A0.75 0.75 0 0 1 12.55 15.5Z" fill="url(#cmd-prompt)"/>
+</svg>

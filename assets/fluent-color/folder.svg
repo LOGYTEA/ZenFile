@@ -1,0 +1,14 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+<!-- Win11-style folder: proportions from microsoft/fluentui-system-icons "Folder" regular (MIT). -->
+<defs>
+  <linearGradient id="zfBack" x1="4" y1="6" x2="44" y2="20" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#F6C65B"/><stop offset="1" stop-color="#D99420"/>
+  </linearGradient>
+  <linearGradient id="zfFront" x1="4" y1="17" x2="44" y2="41" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#FFDE86"/><stop offset="0.55" stop-color="#FFC850"/><stop offset="1" stop-color="#EFA82B"/>
+  </linearGradient>
+</defs>
+<path d="M4 12.25C4 8.79822 6.79822 6 10.25 6H16.7145C17.709 6 18.6629 6.39509 19.3661 7.09835L23.2678 11H37.75C41.2018 11 44 13.7982 44 17.25V34.75C44 38.2018 41.2018 41 37.75 41H10.25C6.79822 41 4 38.2018 4 34.75V12.25Z" fill="url(#zfBack)"/>
+<path d="M4 20.5C4 18.567 5.567 17 7.5 17H40.5C42.433 17 44 18.567 44 20.5V34.75C44 38.2018 41.2018 41 37.75 41H10.25C6.79822 41 4 38.2018 4 34.75V20.5Z" fill="url(#zfFront)" stroke="#C98A18" stroke-width="0.8"/>
+<path d="M6 21.5H42" stroke="#FFE9AE" stroke-width="1" stroke-opacity="0.75"/>
+</svg>

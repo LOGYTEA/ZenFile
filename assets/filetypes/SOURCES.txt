@@ -1,0 +1,41 @@
+ZenFile per-format file icons (Fluent Color style)
+==================================================
+Source: "Fluent Color 文件图标全集.html" supplied by the user (24x24 SVG,
+generated from the in-page vector data). The gallery's dynamic icons compute
+gradient coordinates from getBBox(); the sprite was exported with the icons
+attached to the document so gradient coordinates are real, not zero.
+
+Naming: ft-<gallery key>.svg. Keys kept are those with a distinct file format.
+Per the product decision:
+  * every audio extension uses ft-wav.svg (ft-au/mp3/flac/aac/midi omitted)
+  * every archive extension uses ft-zip.svg (ft-arc/rar/sz/tgz omitted)
+
+These are a second, product-specific icon set. The general shell/navigation
+glyphs remain in assets/fluent-color (Microsoft Fluent UI, MIT).
+
+Later additions (each supplied by the user as a standalone HTML preview and
+exported verbatim, gradients already in userSpaceOnUse form):
+  * ft-jsx.svg / ft-tsx.svg - "JSX 与 TSX 文件图标.html" (React atom on a
+    yellow / blue plate). They replace the shared ft-react.svg for these two
+    extensions; ft-react.svg itself is kept unchanged.
+  * ft-dart.svg - "dart-icon-preview.html".
+
+Later additions (2026-11-23, each supplied by the user as one standalone HTML
+preview; static <symbol> icons exported verbatim with their <defs>):
+  * ft-less.svg    "Less 文件图标预览.html"
+  * ft-props.svg   "Props 文件图标预览.html"        (.properties / .props)
+  * ft-reg.svg     "REG 注册表文件图标预览.html"
+  * ft-rtf.svg     "RTF 文件图标预览.html"
+  * ft-ruby.svg    "Ruby 文件图标预览.html"          (.rb / .ruby / .erb / .rake / .gemspec)
+  * ft-scss.svg    "SCSS 文件图标预览.html"          (.scss / .sass)
+  * ft-sql.svg     "SQL 文件图标预览.html"
+  * ft-svg.svg     "SVG 文件图标预览.html"
+  * ft-toml.svg    "TOML 文件图标预览.html"
+  * ft-tex.svg     "TeX 文件图标预览.html"           (.tex / .latex / .ltx / .sty / .cls)
+  * ft-yaml.svg    "YAML 文件图标预览.html"          (.yml / .yaml)
+  * ft-rst.svg     "reST 文件图标预览.html"          (.rst / .rest)
+  * ft-recycle.svg "回收站图标预览.html" - REPLACES the previous recycle glyph
+  * ft-h.svg / ft-hpp.svg - "H 与 HPP 头文件图标.html". That page builds its
+    SVGs at runtime (getBBox for gradients); the two static files here were
+    generated from its ICONS path data following the same gradient rules.
+    .h -> ft-h; .hh/.hpp/.hxx -> ft-hpp; .c stays ft-c, C++ sources stay ft-cpp.

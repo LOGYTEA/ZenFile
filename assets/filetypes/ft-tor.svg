@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="tor0" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="20" y2="22">
+<stop offset="0" stop-color="#52d17c"/>
+<stop offset="1" stop-color="#22918b"/>
+</linearGradient>
+<radialGradient id="tor0s" gradientUnits="userSpaceOnUse" cx="4" cy="22" r="18">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="tor1" gradientUnits="userSpaceOnUse" x1="15" y1="2" x2="20" y2="7">
+<stop offset="0" stop-color="#b0f098"/>
+<stop offset="1" stop-color="#98f0b0"/>
+</linearGradient>
+<linearGradient id="tor2" gradientUnits="userSpaceOnUse" x1="6.3" y1="9" x2="17.7" y2="20">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#tor0)"/>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#tor0s)" fill-opacity="0.4"/>
+<path d="M15 2L20 7H17A2 2 0 0 1 15 5V2Z" fill="url(#tor1)"/>
+<path d="M8.2 9L9.8 9L9.8 14.2L8.2 14.2ZM6.3 13.8L11.7 13.8L9 17.2ZM14.2 14.8L15.8 14.8L15.8 20L14.2 20ZM15 11.8L17.7 15.2L12.3 15.2Z" fill="url(#tor2)"/>
+</svg>

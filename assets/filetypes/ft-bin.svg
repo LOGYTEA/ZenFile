@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+    <linearGradient id="bin-page" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="20" y2="22">
+      <stop offset="0" stop-color="#63686e"/>
+      <stop offset="1" stop-color="#889096"/>
+    </linearGradient>
+    <radialGradient id="bin-page-shade" gradientUnits="userSpaceOnUse" cx="4" cy="22" r="18">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bin-fold" gradientUnits="userSpaceOnUse" x1="15" y1="2" x2="20" y2="7">
+      <stop offset="0" stop-color="#889096"/>
+      <stop offset="1" stop-color="#aab3bd"/>
+    </linearGradient>
+    <linearGradient id="bin-bits" gradientUnits="userSpaceOnUse" x1="6.8" y1="9.2" x2="17.2" y2="20">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#bin-page)"/>
+  <path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#bin-page-shade)" fill-opacity=".4"/>
+  <path d="M15 2L20 7H17A2 2 0 0 1 15 5V2Z" fill="url(#bin-fold)"/>
+  <path d="M6.8 11.5A1.7 2.3 0 1 1 10.2 11.5A1.7 2.3 0 1 1 6.8 11.5ZM7.9 11.5A0.6 1.15 0 1 0 9.1 11.5A0.6 1.15 0 1 0 7.9 11.5ZM13.8 10.5L15.4 9.2L16.2 9.2L16.2 13.8L14.8 13.8L14.8 10.8ZM6.8 16.7L8.4 15.4L9.2 15.4L9.2 20L7.8 20L7.8 17ZM13.8 17.7A1.7 2.3 0 1 1 17.2 17.7A1.7 2.3 0 1 1 13.8 17.7ZM14.9 17.7A0.6 1.15 0 1 0 16.1 17.7A0.6 1.15 0 1 0 14.9 17.7Z" fill="url(#bin-bits)"/>
+</svg>

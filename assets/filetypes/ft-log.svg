@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="log0" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="20" y2="22">
+<stop offset="0" stop-color="#63686e"/>
+<stop offset="1" stop-color="#889096"/>
+</linearGradient>
+<radialGradient id="log0s" gradientUnits="userSpaceOnUse" cx="4" cy="22" r="18">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="log1" gradientUnits="userSpaceOnUse" x1="15" y1="2" x2="20" y2="7">
+<stop offset="0" stop-color="#889096"/>
+<stop offset="1" stop-color="#aab3bd"/>
+</linearGradient>
+<linearGradient id="log2" gradientUnits="userSpaceOnUse" x1="6.05" y1="8.85" x2="7.95" y2="13.55">
+<stop offset="0" stop-color="#52d17c"/>
+<stop offset="1" stop-color="#22918b"/>
+</linearGradient>
+<linearGradient id="log3" gradientUnits="userSpaceOnUse" x1="6.05" y1="14.45" x2="7.95" y2="16.35">
+<stop offset="0" stop-color="#ffe06b"/>
+<stop offset="1" stop-color="#fab500"/>
+</linearGradient>
+<linearGradient id="log4" gradientUnits="userSpaceOnUse" x1="6.05" y1="17.25" x2="7.95" y2="19.15">
+<stop offset="0" stop-color="#f97dbd"/>
+<stop offset="1" stop-color="#d7257d"/>
+</linearGradient>
+<linearGradient id="log5" gradientUnits="userSpaceOnUse" x1="9.5" y1="9.2" x2="18.5" y2="18.8">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#log0)"/>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#log0s)" fill-opacity="0.4"/>
+<path d="M15 2L20 7H17A2 2 0 0 1 15 5V2Z" fill="url(#log1)"/>
+<path d="M6.05 9.8A0.95 0.95 0 1 1 7.95 9.8A0.95 0.95 0 1 1 6.05 9.8ZM6.05 12.6A0.95 0.95 0 1 1 7.95 12.6A0.95 0.95 0 1 1 6.05 12.6Z" fill="url(#log2)"/>
+<path d="M6.05 15.4A0.95 0.95 0 1 1 7.95 15.4A0.95 0.95 0 1 1 6.05 15.4Z" fill="url(#log3)"/>
+<path d="M6.05 18.2A0.95 0.95 0 1 1 7.95 18.2A0.95 0.95 0 1 1 6.05 18.2Z" fill="url(#log4)"/>
+<path d="M10.1 9.2H17.4A0.6 0.6 0 0 1 18 9.8V9.8A0.6 0.6 0 0 1 17.4 10.4H10.1A0.6 0.6 0 0 1 9.5 9.8V9.8A0.6 0.6 0 0 1 10.1 9.2ZM10.1 12H15.4A0.6 0.6 0 0 1 16 12.6V12.6A0.6 0.6 0 0 1 15.4 13.2H10.1A0.6 0.6 0 0 1 9.5 12.6V12.6A0.6 0.6 0 0 1 10.1 12ZM10.1 14.8H17.9A0.6 0.6 0 0 1 18.5 15.4V15.4A0.6 0.6 0 0 1 17.9 16H10.1A0.6 0.6 0 0 1 9.5 15.4V15.4A0.6 0.6 0 0 1 10.1 14.8ZM10.1 17.6H13.9A0.6 0.6 0 0 1 14.5 18.2V18.2A0.6 0.6 0 0 1 13.9 18.8H10.1A0.6 0.6 0 0 1 9.5 18.2V18.2A0.6 0.6 0 0 1 10.1 17.6Z" fill="url(#log5)"/>
+</svg>

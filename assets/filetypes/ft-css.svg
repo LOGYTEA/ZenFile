@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="css0" gradientUnits="userSpaceOnUse" x1="4.5" y1="2" x2="19.5" y2="22">
+<stop offset="0" stop-color="#36dff1"/>
+<stop offset="1" stop-color="#2764e7"/>
+</linearGradient>
+<radialGradient id="css0s" gradientUnits="userSpaceOnUse" cx="4.5" cy="22" r="18">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="css1" gradientUnits="userSpaceOnUse" x1="9.5" y1="7" x2="15.5" y2="15.5">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M4.5 2H19.5L18 19.5L12 22L6 19.5Z" fill="url(#css0)"/>
+<path d="M4.5 2H19.5L18 19.5L12 22L6 19.5Z" fill="url(#css0s)" fill-opacity="0.4"/>
+<path d="M9.5 7H15.5V8.25H9.5ZM11 10.75H15.5V12H11ZM9.5 14.25H15.5V15.5H9.5ZM14.25 7H15.5V15.5H14.25Z" fill="url(#css1)"/>
+</svg>

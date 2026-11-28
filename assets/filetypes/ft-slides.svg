@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+      <linearGradient id="sl-page" gradientUnits="userSpaceOnUse" x1="7" y1="2" x2="21" y2="22">
+        <stop offset="0" stop-color="#ffe06b"/>
+        <stop offset="1" stop-color="#fab500"/>
+      </linearGradient>
+      <radialGradient id="sl-page-shade" gradientUnits="userSpaceOnUse" cx="21" cy="22" r="14">
+        <stop offset="0" stop-color="#55107a"/>
+        <stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="sl-block" gradientUnits="userSpaceOnUse" x1="2" y1="7.5" x2="17" y2="18.5">
+        <stop offset="0" stop-color="#ffc205"/>
+        <stop offset="1" stop-color="#fb5937"/>
+      </linearGradient>
+      <radialGradient id="sl-block-shade" gradientUnits="userSpaceOnUse" cx="2" cy="18.5" r="12">
+        <stop offset="0" stop-color="#55107a"/>
+        <stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="sl-line1" gradientUnits="userSpaceOnUse" x1="10" y1="3.75" x2="18" y2="5.25">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="sl-line2" gradientUnits="userSpaceOnUse" x1="10" y1="19.75" x2="15" y2="21.25">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+      <linearGradient id="sl-bars" gradientUnits="userSpaceOnUse" x1="5.5" y1="9.5" x2="13.5" y2="17">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+    </defs>
+  <path d="M9 2H19A2 2 0 0 1 21 4V20A2 2 0 0 1 19 22H9A2 2 0 0 1 7 20V4A2 2 0 0 1 9 2Z" fill="url(#sl-page)"/>
+      <path d="M9 2H19A2 2 0 0 1 21 4V20A2 2 0 0 1 19 22H9A2 2 0 0 1 7 20V4A2 2 0 0 1 9 2Z" fill="url(#sl-page-shade)" fill-opacity=".3"/>
+      <rect x="2" y="7.5" width="15" height="11" rx="2.75" fill="url(#sl-block)"/>
+      <rect x="2" y="7.5" width="15" height="11" rx="2.75" fill="url(#sl-block-shade)" fill-opacity=".4"/>
+      <rect x="10" y="3.75" width="8" height="1.5" rx=".75" fill="url(#sl-line1)"/>
+      <rect x="10" y="19.75" width="5" height="1.5" rx=".75" fill="url(#sl-line2)"/>
+      <path d="M6.25 13.5H6.75A.75 .75 0 0 1 7.5 14.25V16.25A.75 .75 0 0 1 6.75 17H6.25A.75 .75 0 0 1 5.5 16.25V14.25A.75 .75 0 0 1 6.25 13.5ZM9.25 11.5H9.75A.75 .75 0 0 1 10.5 12.25V16.25A.75 .75 0 0 1 9.75 17H9.25A.75 .75 0 0 1 8.5 16.25V12.25A.75 .75 0 0 1 9.25 11.5ZM12.25 9.5H12.75A.75 .75 0 0 1 13.5 10.25V16.25A.75 .75 0 0 1 12.75 17H12.25A.75 .75 0 0 1 11.5 16.25V10.25A.75 .75 0 0 1 12.25 9.5Z" fill="url(#sl-bars)"/>
+</svg>

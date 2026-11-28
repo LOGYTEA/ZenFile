@@ -1,264 +1,231 @@
 # ZenFile
 
-> **原生 · 轻量 · 性能 · 拓展 · 个性化**
+**一个以「有界资源」为设计红线的 Windows 文件管理器。** Rust + egui/eframe 实现，Win11 风格界面，业务逻辑拆分为运行时加载的 DLL，目录枚举、缩略图、文件操作、索引、插件能力各走独立的后台通道。
 
-ZenFile 是一款面向 Windows 10/11 x64 的原生文件管理器，界面基于 Win32 与 GDI 完全自绘，
-不依赖 WebView2、Node.js 或 .NET 运行时。主程序为 1.48 MiB 的单文件可执行文件。
-项目受 [LiteLoaderQQNT](https://github.com/LiteLoaderQQNT/LiteLoaderQQNT) 启发，
-其设计取向是：原生程序同样可以兼顾资源占用与界面表现力。
+| 项目 | 值 |
+| --- | --- |
+| 平台 | Windows 10 1809 (build 17763) 及以上，x64；32 位钩子另需 i686 目标 |
+| 版本 | 0.1.0 |
+| 工具链 | Rust 1.80+，Cargo，Python 3（发版脚本） |
+| 许可 | MIT（第三方资源与字体另有约定，见 [许可与合规](#许可与合规)） |
+| 发布物 | 两个单文件安装器：`ZenFileSetup.exe`（完整版）、`ZenFileMiniSetup.exe`（迷你版）；绿色目录 `dist/ZenFile` |
 
-![ZenFile 主界面](docs/screenshots/v8_home.png)
-
----
-
-## 概述
-
-ZenFile 从零实现了 Win32 消息循环与 GDI 渲染流程，具备以下技术特征：
-
-- 不引入 Electron、Qt 或 WebView2 等运行时，空闲状态常驻内存为 **29.5 MB**
-- 右键菜单、属性页、进度窗口等界面元素均为自绘实现，未使用系统控件封装
-- 界面布局、圆角样式、菜单条目与图标主题均可配置，并支持实时预览
-- 插件以独立进程方式运行，插件故障不影响文件管理器主体
-
-![详细视图](docs/screenshots/v8_detail.png)
+> [English (summary)](README.en.md) · [完整文档索引](docs/README.md)
 
 ---
 
-## 获取与安装
+## 两个发行版
 
-项目提供两种分发形态，均位于发布页的 Releases 目录。
+同一套源码编译出两种版次，装在同一台机器上可以并存：目录、注册表卸载项、快捷方式、窗口标题、单实例槽位、配置目录、热启动交接目录全部按版次区分。
 
-### 安装版
+| 对比项 | 完整版 | 迷你版（`--features mini`） |
+| --- | --- | --- |
+| 安装器 | `ZenFileSetup.exe`（10.8 MiB） | `ZenFileMiniSetup.exe`（8.9 MiB） |
+| 产品树 | 约 14.0 MiB | 约 9.7 MiB |
+| 组件 | `ZenFile.exe` + shell / core / media / plugins + 64/32 位钩子 DLL | `ZenFile.exe` + shell / core / media（**不含** `zenfile_plugins.dll`，也不含钩子） |
+| 插件能力 | 压缩包、文档阅读器、全盘索引、Office 预览、任务管理器、AI 助手 | 全部不提供（连加载尝试都不做） |
+| 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管、图标与打开方式接管 | 不提供 |
+| 设置分区 | 9 个：常规 / 个性化 / **插件** / 布局 / 快捷键 / 菜单 / 系统 / **系统集成** / 云盘账号 | 7 个：常规 / 个性化 / 布局 / 快捷键 / 菜单 / 系统 / 云盘账号 |
+| 外观 | 菜单与主窗口各有 5 档材质（含自研模糊、可设图片 / 视频背景） | 材质固定为「无」，菜单不自绘模糊；无自定义背景 |
+| 默认安装目录 | `%LOCALAPPDATA%\Programs\ZenFile` | `%LOCALAPPDATA%\Programs\ZenFile Mini` |
+| 卸载项 / 快捷方式 | `ZenFile` / `ZenFile.lnk` | `ZenFileMini` / `ZenFile Mini.lnk` |
+| 可执行文件名 | `ZenFile.exe` | `ZenFile.exe`（同名，装在不同目录） |
 
-`ZenFile-setup-<版本号>.exe` 为单文件自解压安装包。执行后默认安装至
-`%LOCALAPPDATA%\Programs\ZenFile`，并创建桌面与开始菜单快捷方式。
-可通过命令行参数指定安装路径：
+迷你版的取舍很直接：**去掉一切依赖 `zenfile_plugins.dll` 的能力**，换来更小的包体和更少的外部依赖；浏览、搜索当前目录、文件操作、标签与布局、预览与图形、属性与校验、回收站、云盘账号这些宿主内建能力保持完整。
+
+---
+
+## 界面一览
+
+![ZenFile 主窗口：详细信息视图、彩色文件类型图标、导航窗格、面包屑地址栏与状态栏](docs/screenshots/01-main-window.png)
+
+主窗口由标签条、命令栏、面包屑地址栏、导航窗格、内容区、可选预览窗格与状态栏组成。状态栏直接显示**进程工作集**与**图标/预览缓存实际占用**，而不是估算值。
+
+<details>
+<summary>更多界面截图（点击展开）</summary>
+
+| 页面 | 截图 | 版次 |
+| --- | --- | --- |
+| 此电脑 · 设备与驱动器容量 | [13-this-pc.png](docs/screenshots/13-this-pc.png) | 两版 |
+| 右键菜单（文件上下文） | [02-context-menu.png](docs/screenshots/02-context-menu.png) | 两版 |
+| 设置 · 个性化（材质卡片） | [03-personalization.png](docs/screenshots/03-personalization.png) | 完整版（迷你版无模糊与背景） |
+| 设置 · 系统（资源预算特写） | [04-system-resources.png](docs/screenshots/04-system-resources.png) | 两版 |
+| 设置 · 系统集成（文件选择接管） | [05-system-integration.png](docs/screenshots/05-system-integration.png) | 仅完整版 |
+| 设置 · 布局编辑器 | [06-layout-editor.png](docs/screenshots/06-layout-editor.png) | 两版 |
+| 设置 · 插件 | [07-plugins.png](docs/screenshots/07-plugins.png) | 仅完整版 |
+| 设置 · 快捷键 | [08-shortcuts.png](docs/screenshots/08-shortcuts.png) | 两版 |
+| 设置 · 常规 | [09-general-settings.png](docs/screenshots/09-general-settings.png) | 两版 |
+| 内置阅读器（Markdown） | [10-reader.png](docs/screenshots/10-reader.png) | 仅完整版 |
+| 属性 · NTFS/WOF 透明压缩 | [11-properties-compression.png](docs/screenshots/11-properties-compression.png) | 两版 |
+| 设置 · 系统（资源预算） | [12-settings-system.png](docs/screenshots/12-settings-system.png) | 两版 |
+
+</details>
+
+---
+
+## 设计原则
+
+ZenFile 的目标不是「功能最多」，而是**在大目录、慢磁盘、低内存条件下保持响应**。三条硬性约束贯穿全部模块：
+
+1. **内存有上界。** 每个缓存都有字节预算并按 LRU 淘汰；单目录条目数硬上限 20,000；目录枚举走 `sync_channel(6)`，绝不把 `read_dir` 一次性 `collect` 成 `Vec`。
+2. **UI 线程不做 I/O。** 目录枚举、复制/移动、回收站、哈希、空间扫描、索引重建、图标光栅化、视频解码全部在后台线程或独立 DLL 中完成，结果经有界 channel 回到 UI。
+3. **只画看得见的部分。** 文件列表是 `egui::ScrollArea::show_rows` 虚拟列表，排序只重排 `Vec<usize>` 索引，不克隆条目。
+
+详细的常量、阈值与实现依据见 [性能与资源预算](docs/performance.md)。
+
+---
+
+## 功能概览
+
+「版次」列中 **两版** 表示两种发行版都具备，**完整版** 表示仅完整版具备。
+
+| 域 | 主要能力 | 版次 |
+| --- | --- | --- |
+| 浏览 | 详细信息 / 列表 / 大图标三视图；名称 / 日期 / 类型 / 大小排序（自然排序，数字段按数值比较）；面包屑导航；显示隐藏项与系统文件；缩放 0.7–2.0；导航窗格「快速访问」「已固定」「文件中转站」 | 两版 |
+| 搜索 | 当前目录实时过滤；高级搜索（类型、最小大小、区分大小写、递归子文件夹） | 两版 |
+| 全盘索引 | bigram 倒排索引，默认 500,000 条目上限，可选全局建库 | 完整版 |
+| 选择 | Ctrl / Shift 多选、框选、Ctrl+A、内联重命名、右键菜单、可重映射的 36 条快捷键 | 两版 |
+| 文件操作 | 复制 / 移动 / 删除到回收站 / 新建 / 重命名 / 粘贴；分块流式复制、进度窗口、暂停 / 继续 / 取消、2/4/8 路并发上限；OLE 拖出与跨窗口拖放 | 两版 |
+| 标签与布局 | 多标签、标签拖出为独立窗口、上下左右分栏、跨窗口标签 IPC 投送、WYSIWYG 布局蓝图编辑器 | 两版 |
+| 预览与图形 | Fluent Color 通用图标 + 分格式彩色图标；图片 / 视频 / 文本预览；文件夹照片堆叠缩略图；exe 真实 Shell 图标 | 两版 |
+| 压缩包与文档 | ZIP / GZip 内建，其余格式经 7-Zip / Bandizip / bsdtar；Markdown 阅读器（LaTeX、表格、着色、11 种编码回写、导出 PDF/HTML） | 完整版 |
+| Office 预览 | 无 Office 环境下抽取 pptx / xlsx / docx 文本 | 完整版 |
+| 任务管理器 | 进程列表与结束进程 | 完整版 |
+| AI 助手 | 通过 OpenAI 兼容端点对话，可带操作块 | 完整版 |
+| 属性与系统 | 4 页签属性对话框（常规 / 共享 / 安全 / 个性化）；MD5 / SHA-1 / SHA-256 单遍流式校验；NTFS/WOF 透明压缩；空间占用 TreeMap；文件占用检测（Restart Manager）；格式化向导；回收站枚举 / 还原 / 清空 | 两版 |
+| 云盘账号 | 账号保管（DPAPI 加密）、列表 / 下载 / 上传 | 两版 |
+| 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站打开接管；文件选择接管（全局热键 + 32/64 位钩子）；注册文件打开方式；文件图标接管；HKCU 写入并备份，可一键还原 | 完整版 |
+| 外观 | 明 / 暗双主题与交叉淡入；菜单材质与主窗口材质各 5 档；系统 DWM 背板（可用时）与自研回退；系统托盘、静默启动、会话恢复 | 两版 |
+| 自定义背景 | 图片 / 视频背景（完整版专属）与菜单自绘模糊 | 完整版 |
+
+每项功能的**实现位置、关键路径与性能设计**见 [功能详解](docs/features.md)；**已知占位项与能力边界**见 [已知限制](docs/limitations.md)。
+
+---
+
+## 性能速览
+
+以下均为**代码中的设计阈值**，不是实测基准。仓库内没有基准测试套件，也没有归档的性能实测数据。
+
+| 维度 | 设计值 | 实现位置 |
+| --- | --- | --- |
+| 单目录条目上限 | 20,000，超出标记「截断」 | `zf-core/src/model.rs` |
+| 目录枚举 | 每批 100 项或 4 ms flush；`sync_channel(6)`；worker 栈 256 KiB；每条仅 1 次 metadata 系统调用 | `zf-core/src/fs_stream.rs` |
+| 递归搜索 | BFS 上限 300 目录 / 4,000 结果 / 8 层 | `zf-core/src/model.rs` |
+| 缩略图缓存 | 6 MiB，单后台线程，队列 8，最多 2 个在途请求 | `zf-shell/src/thumbs.rs` |
+| 彩色图标纹理缓存 | 1.5 MiB，按 (图标, 尺寸, 颜色) LRU | `zf-shell/src/coloricons.rs` |
+| 预览缓存 | 8 MiB，仅物化当前选中项 | `zf-shell/src/preview.rs` |
+| 动画与重绘 | 入场动画 0.9 s 硬收敛；空闲重绘 90 ms、失焦 200 ms、托盘菜单 16 ms | `zf-shell/src/anim.rs`、`app.rs` |
+| 空闲资源回收 | 媒体 DLL 空闲 45 s 卸载；工作集裁剪间隔 ≥ 45 s、空闲 ≥ 12 s | `zf-shell/src/loader.rs` |
+| 关闭延迟 | 点击关闭先同步隐藏窗口树，再在后台完成状态落盘（上限 120 ms），可见层与进程生命周期解耦 | `zf-shell/src/tray.rs`、`app.rs` |
+
+> 为什么不给「启动 X ms、打开目录 Y ms」：这些数字必须在指定硬件、目录规模与磁盘类型下测量才有意义，凭空写进 README 属于误导。[性能文档](docs/performance.md) 说明了每项设计的动机与验证方法，并明确区分设计常量与实测数据。
+
+---
+
+## 快速开始
+
+### 方式一：安装器（推荐）
+
+从 [Releases](../../releases/latest) 下载安装器，双击运行：
+
+- `ZenFileSetup.exe` — 完整版，装到 `%LOCALAPPDATA%\Programs\ZenFile`；
+- `ZenFileMiniSetup.exe` — 迷你版，装到 `%LOCALAPPDATA%\Programs\ZenFile Mini`。
+
+安装器为**单文件**：整个产品树在链接期以 `ZFSETUP2` 格式内嵌（逐文件 deflate），无需解压到临时目录、无需 UAC。完整版流程固定 4 步：复制程序文件 → 创建快捷方式 → 登记卸载信息 → 应用系统集成；迷你版没有系统集成这一步，末步为「完成注册」。卸载时先还原系统集成，再删除文件，避免「先删 DLL 导致无法还原」。
+
+### 方式二：从源码构建
+
+前置条件：Rust 1.80+（完整版还需 `i686-pc-windows-msvc` 目标）、Windows SDK 的 `rc.exe`（缺失时仅图标资源降级）、Python 3。
 
 ```bash
-ZenFile-setup-0.3-Beta-Weekly26-10-17.exe "D:\Applications\ZenFile"
+# 完整版
+cargo build --workspace --release
+python tools/build_dist.py release
+python tools/build_setup.py
+
+# 迷你版
+cargo build -p zf-shell --release --features mini
+python tools/build_dist.py release mini
+python tools/build_setup.py mini
 ```
 
-### 便携版
+顺序不可颠倒：`build_dist.py` 组装唯一发布目录 `dist/ZenFile`（完整版缺钩子 DLL 时自动调用 `build_hooks.py`；迷你版跳过钩子），`build_setup.py` 的构建脚本会把整个 `dist/ZenFile` 内嵌进安装器。两个脚本都以 `full` / `mini` 为版次参数，`build_setup.py` 会校验 `dist/ZenFile/manifest.json` 里的 `edition` 与请求一致，防止把完整版 payload 打进迷你版安装器。
 
-`ZenFile-portable-<版本号>.zip` 解压后即可运行，无需安装。程序将配置写入
-`%APPDATA%\ZenFile\`，插件目录位于可执行文件同级的 `plugins/`，
-因此整个解压目录可整体复制或移动。
+> **目录约束（项目硬性约定）**：唯一可发布构建目录是 `dist/ZenFile`；工作区内**不允许存在 `target/`**。Cargo 中间产物由 `.cargo/config.toml` 写死到工作区外的 `C:/Users/Administrator/AppData/Local/ZenFile/cargo-target`。发版脚本在检测到 `<workspace>/target` 时直接报错退出。详见 [构建与发版](docs/build.md)。
 
-### 源码构建
+构建完成后直接运行 `dist/ZenFile/ZenFile.exe`（绿色目录，无需安装）。
 
-```bash
-cargo build --release          # 产出 target/release/ZenFile.exe
-cargo test -p zenfile-core     # 内核单元测试（70 项）
+### 系统要求细节
+
+- 系统背板（模糊 / 亚克力 / 云母）需要 Windows 10 1809+、开启「透明效果」、非高对比度、非远程桌面会话、DWM 合成可用；任一条件不满足时自动回退为不透明底色。迷你版不启用背板。
+- 压缩包完整格式支持依赖外部后端（7-Zip / Bandizip / bsdtar），缺失时回退到内置 ZIP (store/deflate) 与 GZip。迷你版不提供压缩包浏览。
+- 32 位程序的文件选择接管需要 `i686-pc-windows-msvc` 编译的 `zenfile_hook32.dll` 与 `SysWOW64\rundll32.exe`，仅完整版随包。
+
+---
+
+## 架构速览
+
+```mermaid
+flowchart LR
+  EXE["ZenFile.exe<br/>极薄启动器"] -->|libloading| SHELL["zenfile_shell.dll<br/>UI / 状态机 / 调度"]
+  SHELL --> CORE["zenfile_core.dll<br/>文件原语 / 有界模型 / 流式枚举"]
+  SHELL --> MEDIA["zenfile_media.dll<br/>SVG 光栅化 / 预览解码<br/>按需加载 · 空闲 45s 卸载"]
+  SHELL -.完整版.-> PLUGINS["zenfile_plugins.dll<br/>压缩包 / 阅读器 / 索引 / 打开方式 / 系统集成"]
+  SHELL -->|全局热键| PICK["ZenFile.exe --pick<br/>独立文件选择器"]
+  AGENT["ZenFile.exe --agent<br/>常驻热键进程"] -.完整版.-> HOOK["zenfile_hook64/32.dll<br/>WH_GETMESSAGE + IAT Hook"]
+  AGENT --> PICK
+  SETUP["ZenFileSetup.exe / ZenFileMiniSetup.exe<br/>编译期内嵌 dist/ZenFile"] -.-> EXE
 ```
 
-构建要求 Rust 1.85 及以上版本（`rust-toolchain` 指定 stable msvc 目标）。
-
-### 命令行参数
-
-| 参数 | 说明 |
-|---|---|
-| `--selftest` | 执行无界面自检，全部通过时返回 0 |
-| `--version` | 输出版本号与协议版本 |
-| `--tray` | 以托盘模式启动 |
-| `--new-process` | 强制创建新进程，不占用单实例互斥量 |
-| `--plugin <id>` | 以插件进程身份启动，由宿主调用 |
-| `--anim-trace <ms>` | 将帧链路埋点记录至 `%TEMP%` 目录下的 CSV |
+边界清晰：`zf-hook` 是零依赖、自包含的 32/64 位 cdylib，被注入第三方进程时**不加载任何项目组件**；所有 DLL 边界都是「裸指针 + 长度 + i32 返回码」的 C ABI，不含 `#[repr(C)]` 结构体。迷你版通过 `mini` feature 在编译期摘掉插件宿主：`loader::plugins()` 恒为 `None`、插件分区与系统集成分区连下标都不进分区表、`zenfile_plugins.dll` 的名字不出现在二进制里。详见 [架构与实现](docs/architecture.md)。
 
 ---
 
-## 架构
+## 文档
 
-```
-.
-├── crates/
-│   ├── zenfile-core/     领域层，不依赖任何 UI 框架
-│   │   ├── engine        目录枚举（FindFirstFileExW + 大目录取回优化）
-│   │   ├── watch         ReadDirectoryChangesW 增量刷新（仅当前可见目录）
-│   │   ├── transfer      自研传输引擎（见下）
-│   │   ├── index         文件名索引
-│   │   ├── clipboard     CF_HDROP 与资源管理器双向互通
-│   │   ├── recycle       直接解析 $Recycle.Bin，不经由 COM
-│   │   ├── drives        驱动器清单（Win32 直呼，不使用 WMI）
-│   │   ├── network       网络驱动器与共享（MPR WNet* 系列）
-│   │   ├── bulk          批量重命名规则（纯函数，不访问磁盘）
-│   │   ├── plugin/ipc    插件运行时与帧协议
-│   │   └── …             config/paths/hotkey/natural/columns/acl/ops…
-│   ├── zenfile-app/      Win32 + GDI 自绘界面 → ZenFile.exe
-│   └── zenfile-taskmgr/  任务管理模块
-```
-
-`zenfile-core` 不依赖 UI 框架是一项硬性约束，确保更换渲染后端时内核代码无需修改。
+| 文档 | 内容 |
+| --- | --- |
+| [功能详解](docs/features.md) | 按功能域逐项说明能力、实现路径、性能设计与对应截图 |
+| [架构与实现](docs/architecture.md) | 6 个 crate、DLL 加载策略、C ABI、状态持久化、数据流 |
+| [性能与资源预算](docs/performance.md) | 全部设计常量、并发模型、缓存淘汰、重绘节流；以及「无基准数据」的明确边界 |
+| [构建与发版](docs/build.md) | 命令顺序、版次参数、目录红线、脚本职责、外部依赖、发版自检清单 |
+| [文件选择接管](docs/takeover.md) | 两套机制、覆盖范围与技术边界、配置与注册表、回归验证 |
+| [已知限制](docs/limitations.md) | 占位功能、材质降级、插件运行时现状、字体与第三方合规 |
+| [English summary](README.en.md) | 英文概要 |
 
 ---
 
-## 功能
+## 文件选择接管的边界（重要，仅完整版）
 
-**文件操作**　复制、剪切、粘贴、删除（回收站或永久）、重命名、批量重命名
-（5 种规则：查找替换、添加前缀、添加后缀、名称附加序号、删除字符）、新建、属性
+ZenFile 提供**两套并存**的机制，缺一不可：
 
-**浏览**　4 种视图（大图标、列表、详细信息、中图标），4 种排序方式（名称、大小、
-修改时间、类型），自然排序（`file2` 排在 `file10` 之前），标签页与可拖拽分栏，
-驱动器、网络位置、回收站、最近访问记录
+- **真替换**：32/64 位全局 `WH_GETMESSAGE` 钩子 + IAT 重定向，接管旧式 `GetOpenFileName*` / `GetSaveFileName*` 对话框。
+- **全覆盖**：常驻热键 **Ctrl+Alt+O** 唤起独立选择器，把路径回填到当前前台对话框。
 
-**查找**　文件名索引检索，并支持以下查询语法：
-`report`、`"年度 报告"`、`a OR b`、`-草稿`、`*.txt`、`ext:txt`、`kind:file`、
-`size:>10mb`、`date:>2026-01-01`、`path:github`
-
-**个性化**　8 个设置页面：界面布局（支持拖拽与 16:9 实时预览）、外观（圆角体系与图标主题）、
-交互（分隔线样式与 5 项动画开关）、右键菜单（5 类菜单分别可配置）、快捷键（18 条可修改）、
-高级、插件、关于
-
-**剪贴板**　采用 `CF_HDROP` 与 `Preferred DropEffect`，与 Windows 资源管理器双向互通：
-在 ZenFile 中复制的文件可在资源管理器中粘贴，反向操作同样支持
+`IFileDialog`（COM 现代文件框）、自绘文件框与沙箱进程**无法被注册表或 IAT Hook 静默替换**，只能由热键覆盖。这是技术边界，不是待补的开关。UI 文案与本文档均不宣称「接管所有软件的文件选择框」。迷你版不提供此能力。详见 [文件选择接管](docs/takeover.md)。
 
 ---
 
-## 传输引擎
+## 许可与合规
 
-传输模块为自研实现，未使用 `IFileOperation`。按文件大小分为三条路径：
+- **ZenFile 自身**：MIT（见 [LICENSE](LICENSE)）。
+- **图标**：Fluent UI System Icons（Color / Mono 变体），MIT，Copyright (c) 2020 Microsoft Corporation。许可全文在 `assets/fluent-color/LICENSE.txt`，来源说明在 `assets/fluent-color/SOURCES.txt` 与 `assets/filetypes/SOURCES.txt`。
+- **字体（重要）**：`assets/fonts/*.ttf` 由 `tools/build_fonts.py` 从**本机微软字体**生成子集（GB2312 + UI 字形），**不可再分发**。公开仓库与安装包不应包含这些文件；`.gitignore` 已排除。缺失时程序直接加载系统授权字体，行为一致但常驻内存更大。
+- **Rust 依赖**：各 crate 按其声明的 MIT / Apache-2.0 / Zlib / OFL 许可，见 `Cargo.lock` 与 `dist/ZenFile/licenses/THIRD-PARTY.txt`。
+- **7-Zip / Bandizip**：可选外部后端，二进制不随本项目分发，其许可由各自上游规定。
 
-| 文件大小 | 实现路径 | 说明 |
-|---|---|---|
-| 小于 8 MB | `std::fs::copy` | 内核单流，实测吞吐最优 |
-| 8 MB 至 256 MB | 用户态分块并行 | 每个线程复用一个 8 MB 缓冲区 |
-| 大于等于 256 MB | `CopyFileExW` + 进度回调 | 转入内核路径，避免用户态双拷贝 |
-
-**超大文件转入内核路径的原因**：早期版本将 4.7 GiB 文件切分为 64 块（每块 74 MB），
-数十个线程并发会产生 GB 级工作集并导致缓存颠簸，CPU 占用饱和而吞吐未同步提升
-（2.71 CPU-s/GiB）。对照实测表明，单线程 `std::fs::copy` 相比 32 线程分块方案
-**快 45%，CPU 消耗低 3.4 倍**。根本原因在于「读入缓冲区再写出」这一用户态双拷贝
-路径本身，而非线程数量不足。转入内核路径后的实测结果：
-
-- 耗时由 7.44 s 降至 **5.78 s**（4.7 GiB 真实 ISO 镜像，跨物理磁盘）
-- CPU 消耗由 1.71 降至 **0.376** CPU-s/GiB
-- 峰值线程数由 52 降至 **21**
-
-实测性能已追平 Windows 资源管理器（5.89 s）。
-
-**后台化处理**：删除与批量重命名操作原先在 UI 线程同步执行，删除 20 000 个文件时
-窗口失去响应。现已全部迁移至后台线程，结果经由 channel 与 `PostMessage` 回传主线程。
-删除进行期间的主线程延迟为 p50 0.0 ms、p95 4.8 ms，无卡死现象，且期间可切换目录。
+发布前请确认仓库中不含字体子集与编译产物；建议把两个安装器作为 GitHub Release 附件，而非提交进仓库。
 
 ---
 
-## 插件模型
+## 当前状态与边界
 
-**插件是以 `ZenFile.exe --plugin <id>` 启动的独立进程，不采用 DLL 形式，亦不对宿主进程挂钩。**
+0.1.0 是可用的日常文件管理器，但仍有以下明确边界，公开说明以免误用：
 
-设计依据：崩溃隔离要求进程级边界；独立可执行文件便于分发、升级与签名；
-全部插件进程归入同一个 Job Object（`KILL_ON_JOB_CLOSE`）。
+- 「撤销 / 重做」「固定到快速访问」「文件列表分组」为禁用占位；主程序暂无收藏/书签；「插件市场」是静态目录，在线仓库未接入。
+- 插件宿主提供窄 C ABI 与扩展点数据契约，但**不加载第三方 WASM/Extism 插件**；现有「插件」均为编译进 `zenfile_plugins.dll` 的原生 Rust 能力。迷你版连该 DLL 都不随包。
+- 设置里的「亚克力 / 云母 / 云母 Alt」为降低拖动掉帧，已统一走轻量 `apply_blur` 路径并叠加 tint，不是完整的 DWM Mica/Acrylic 效果；菜单不使用系统背板。
+- DLL 只做 ABI 版本读取与可选符号探测，**没有强制版本校验**：旧组件会使对应功能降级关闭，而不是启动失败。
+- 无基准测试套件，无归档性能实测数据。
 
-隔离机制包含四层：进程隔离、Job Object、心跳看门狗（5 秒无心跳判定为无响应，
-启动阶段宽限至 10 秒）、重启次数上限（3 次后停止重启）。
-
-插件置于 `ZenFile.exe` 同级的 `plugins/` 目录（而非 `%APPDATA%`），
-整个 ZenFile 目录可整体复制，支持绿色便携运行。每个插件目录包含一份 `plugin.json`：
-
-```json
-{
-  "id": "my-plugin",
-  "name": "我的插件",
-  "description": "功能描述",
-  "protocol_version": 1,
-  "capabilities": ["clipboard.history", "taskmgr.snapshot"],
-  "autostart": true
-}
-```
-
-能力白名单共 6 项：`clipboard.history`、`screenshot.capture`、`taskmgr.snapshot`、
-`terminal.open`、`preview.open`、`core.log`。
-
-IPC 采用 4 字节小端长度前缀加 JSON 载荷的帧协议，经由命名管道
-`\\.\pipe\ZenFile.{pid}.{id}` 传输，单帧上限 8 MB。
-
-> **当前限制**：宿主侧管道 server 尚未实现，心跳、call 与 shutdown 机制暂不可用。
-> 插件可被正常发现与启动，但无法获取能力调用。
-
----
-
-## 性能
-
-测试环境：Windows 10 LTSC 21H2 / AMD Ryzen 7 7435H / 16 GB 内存 / 2×NVMe SSD。
-
-| 测试项目 | ZenFile | 资源管理器 | Pulse |
-|---|---:|---:|---:|
-| 空闲内存（RSS） | **29.5 MB** | 54.7 MB | 214.5 MB |
-| 10 000 个小文件操作 | **5109 文件/秒** | 672 | 1039 |
-| 单个 4.7 GiB ISO 复制 | 5.78 s | 5.89 s | **4.23 s** |
-| 10 万文件目录加载 | **0.481 s** | 0.620 s | 0.967 s |
-| 目录复制前扫描（10 万条目） | **0.233 s** | — | — |
-| 删除 20 000 文件期间 UI 延迟 | **p50 0.0 ms，无卡死** | — | — |
-
-各项数据的采集方法与口径说明见 [`docs/性能对比.md`](docs/性能对比.md)。
-
-### 方法学要点
-
-大文件复制的计时口径采用绕过系统缓存直读目标文件并与源文件比对的方式，
-而非以「目标文件长度达标」作为完成判据。后者在预分配场景下会产生显著偏低的读数。
-此外，全部对比测试采用三方交错采样（A/B/A 轮换）并取中位数，以规避本机固态硬盘
-性能随系统负载漂移的影响；每轮测试均使用全新目录，避免缓存带来的偏差。
-
----
-
-## 配置
-
-配置分为三层，加载顺序为后者覆盖前者，逐键深合并：
-
-| 层级 | 路径 | 优先级 |
-|---|---|---|
-| 默认 | 编译进二进制的 `defaults.json` | 低 |
-| 用户 | `%APPDATA%\ZenFile\settings.json` | 中 |
-| 覆盖 | `%APPDATA%\ZenFile\settings.user.json` | **最高** |
-
-图形设置界面仅写入「用户层」，不会覆盖「覆盖层」，因此可以放置一份
-`settings.user.json` 锁定特定偏好，程序在任何情况下都不会将其覆盖。
-配置写入采用原子方式（先写 `.tmp` 再重命名）；配置损坏时自动备份为
-`.broken.bak` 并继续使用上层配置。
-
-其他数据路径：
-
-| 用途 | 位置 |
-|---|---|
-| 界面布局与菜单条目 | `%APPDATA%\ZenFile\ui_settings.json` |
-| 文件名索引缓存 | `%LOCALAPPDATA%\ZenFile\index\{盘符}.bin` |
-| 插件 | 可执行文件同级的 `plugins/` |
-
----
-
-## 默认快捷键
-
-| 功能 | 快捷键 | 功能 | 快捷键 |
-|---|---|---|---|
-| 显示/隐藏窗口 | `Ctrl+Alt+F` | 新建标签 | `Ctrl+T` |
-| 后退 / 前进 | `Alt+←` / `Alt+→` / `Alt+↓` | 上一级目录 | `Alt+↑` |
-| 复制 / 剪切 / 粘贴 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 全选 | `Ctrl+A` |
-| 重命名 | `F2` | 删除 | `Delete` |
-| 永久删除 | `Shift+Delete` | 刷新 | `F5` |
-| 新建文件夹 | `Ctrl+Shift+N` | 切换视图 | `Ctrl+Shift+V` |
-| 定位地址栏 | `Ctrl+L` | 定位搜索框 | `Ctrl+F` |
-
-全部 18 条快捷键均可在「设置 → 快捷键」中修改。
-
----
-
-## 已知问题
-
-- 插件管道 server 尚未实现，能力调用不可用
-- 取消传输操作会残留不完整的目标文件（尚未修复）
-
----
-
-## 开发
-
-```bash
-cargo build --release      # 产出 1.48 MiB 可执行文件
-cargo test -p zenfile-core # 内核单元测试
-```
-
-## 许可
-
-Apache-2.0
-
----
-
-*受 LiteLoaderQQNT 启发。*
+完整清单见 [已知限制](docs/limitations.md)。

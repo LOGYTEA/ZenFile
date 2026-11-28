@@ -1,0 +1,30 @@
+[package]
+name = "zf-plugins"
+version.workspace = true
+edition.workspace = true
+description = "Narrow plugin host ABI placeholder (Extism/WASM lane)"
+
+[lib]
+name = "zenfile_plugins"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Already present in the workspace lock (transitive via `image`), so no new
+# crate is downloaded. Used by the built-in ZIP fallback when 7-Zip is absent.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
+# 内置阅读器插件：编码探测/转码 + Markdown 结构解析。两者都是纯数据层，
+# 输出经 C ABI 交给宿主绘制，DLL 不依赖 egui。
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
+    "Win32_Graphics_Gdi",
+] }

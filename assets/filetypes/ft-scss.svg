@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="scss-disc" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#f97dbd"/>
+<stop offset="1" stop-color="#d7257d"/>
+</linearGradient>
+<radialGradient id="scss-disc-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="scss-s" gradientUnits="userSpaceOnUse" x1="7.52" y1="6.01" x2="16.48" y2="17.99">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M2 12A10 10 0 1 1 22 12A10 10 0 1 1 2 12Z" fill="url(#scss-disc)"/>
+<path d="M2 12A10 10 0 1 1 22 12A10 10 0 1 1 2 12Z" fill="url(#scss-disc-shade)" fill-opacity=".4"/>
+<path d="M14.24 9.22L13.95 8.87L13.63 8.62L13.21 8.42L12.71 8.27L12.17 8.2L11.62 8.22L11.09 8.32L10.61 8.49L10.23 8.71L9.96 8.96L9.79 9.2L9.71 9.42L9.7 9.62L9.76 9.83L9.89 10.06L10.14 10.31L10.49 10.54L10.93 10.73L11.45 10.86L12.08 10.9L12.89 10.97L13.75 11.18L14.56 11.52L15.27 12L15.86 12.61L16.28 13.34L16.48 14.16L16.45 15L16.17 15.8L15.69 16.49L15.06 17.06L14.32 17.5L13.49 17.8L12.62 17.97L11.73 17.99L10.84 17.88L9.99 17.63L9.22 17.25L8.54 16.73L8.08 16.19L9.76 14.78L10.05 15.13L10.37 15.38L10.79 15.58L11.29 15.73L11.83 15.8L12.38 15.78L12.91 15.68L13.39 15.51L13.77 15.29L14.04 15.04L14.21 14.8L14.29 14.58L14.3 14.38L14.24 14.17L14.11 13.94L13.86 13.69L13.51 13.46L13.07 13.27L12.55 13.14L11.92 13.1L11.11 13.03L10.25 12.82L9.44 12.48L8.73 12L8.14 11.39L7.72 10.66L7.52 9.84L7.55 9L7.83 8.2L8.31 7.51L8.94 6.94L9.68 6.5L10.51 6.2L11.38 6.03L12.27 6.01L13.16 6.12L14.01 6.37L14.78 6.75L15.46 7.27L15.92 7.81Z" fill="url(#scss-s)"/>
+</svg>

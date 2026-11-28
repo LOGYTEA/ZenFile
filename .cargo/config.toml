@@ -1,0 +1,22 @@
+# ZenFile has ONE build pipeline and ONE shippable directory.
+#
+# HARD RULE (user directive 2026-11-10, reasserted 2026-11-12):
+#   The ONLY permitted build/shippable directory is
+#     C:\Users\Administrator\Desktop\project\ZenFile\dist\ZenFile
+#   ANY other build directory is FORBIDDEN. In particular the directory
+#     C:\Users\Administrator\Desktop\project\ZenFile\target
+#   MUST NEVER EXIST. A build/release tree in the workspace root (or anywhere
+#   else inside the workspace) is forbidden and must be deleted.
+#
+# Cargo NEEDS somewhere for intermediate artefacts (.o / .rlib / fingerprints).
+# They are NOT a shippable build and MUST live OUTSIDE the workspace, in the
+# machine's application cache. This is an ABSOLUTE path, so running cargo from
+# any subdirectory - or from a fresh shell with no environment - can never
+# create a target/ tree inside the workspace.
+#
+# Do not replace this with a relative path, do not add a CARGO_TARGET_DIR
+# override, do not add a second output path. The release tree is assembled
+# exclusively by tools/build_dist.py (or tools/rebuild_dist.ps1) into
+# dist/ZenFile; installers and the manifest all read from that path.
+[build]
+target-dir = "C:/Users/Administrator/AppData/Local/ZenFile/cargo-target"

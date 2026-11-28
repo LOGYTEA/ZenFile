@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+    <linearGradient id="hm-base" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+      <stop offset="0" stop-color="#63686e"/>
+      <stop offset="1" stop-color="#889096"/>
+    </linearGradient>
+    <radialGradient id="hm-base-shade" gradientUnits="userSpaceOnUse" cx="22" cy="22" r="26">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hm-text" gradientUnits="userSpaceOnUse" x1="5.84" y1="4.17" x2="18.44" y2="17.33">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="hm-bar" gradientUnits="userSpaceOnUse" x1="5.84" y1="18.45" x2="10.88" y2="19.57">
+      <stop offset="0" stop-color="#6ce0ff"/>
+      <stop offset="1" stop-color="#4894fe"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#hm-base)"/>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#hm-base-shade)" fill-opacity=".5"/>
+  <path d="M5.84 4.17L5.84 9.21L6.96 9.21L6.96 4.17ZM9.76 4.17L9.76 9.21L10.88 9.21L10.88 4.17ZM6.4 7.25L10.32 7.25L10.32 6.13L6.4 6.13ZM12.84 4.17L12.84 9.21L13.96 9.21L13.96 4.17ZM17.32 4.17L17.32 9.21L18.44 9.21L18.44 4.17ZM13.13 4.76L15.2 8.34L16.08 7.84L14 4.26ZM17.28 4.26L15.2 7.84L16.08 8.34L18.15 4.76ZM5.84 14.81A2.52 2.52 0 1 1 10.88 14.81A2.52 2.52 0 1 1 5.84 14.81ZM6.96 14.81A1.4 1.4 0 1 0 9.76 14.81A1.4 1.4 0 1 0 6.96 14.81ZM17.27 12.92L16.98 12.67L16.57 12.46L16.12 12.33L15.64 12.29L15.16 12.33L14.71 12.46L14.3 12.67L13.95 12.98L13.71 13.37L13.62 13.83L13.71 14.29L13.95 14.69L14.3 14.99L14.71 15.2L15.16 15.33L15.59 15.37L15.92 15.4L16.17 15.47L16.36 15.56L16.48 15.67L16.53 15.75L16.54 15.79L16.53 15.84L16.48 15.92L16.36 16.02L16.17 16.12L15.92 16.19L15.64 16.21L15.36 16.19L15.11 16.12L14.92 16.02L14.75 15.86L14.01 16.7L14.3 16.95L14.71 17.16L15.16 17.29L15.64 17.33L16.12 17.29L16.57 17.16L16.98 16.95L17.33 16.65L17.57 16.25L17.66 15.79L17.57 15.33L17.33 14.94L16.98 14.63L16.57 14.42L16.12 14.29L15.69 14.25L15.36 14.23L15.11 14.16L14.92 14.06L14.8 13.96L14.75 13.88L14.74 13.83L14.75 13.79L14.8 13.71L14.92 13.6L15.11 13.51L15.36 13.44L15.64 13.41L15.92 13.44L16.17 13.51L16.36 13.6L16.53 13.76Z" fill="url(#hm-text)"/>
+  <path d="M6.4 18.45H10.32A0.56 0.56 0 0 1 10.88 19.01V19.01A0.56 0.56 0 0 1 10.32 19.57H6.4A0.56 0.56 0 0 1 5.84 19.01V19.01A0.56 0.56 0 0 1 6.4 18.45Z" fill="url(#hm-bar)"/>
+</svg>

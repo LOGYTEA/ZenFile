@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="rst-tile" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#6ce0ff"/>
+<stop offset="1" stop-color="#4894fe"/>
+</linearGradient>
+<radialGradient id="rst-tile-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="22">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="rst-title" gradientUnits="userSpaceOnUse" x1="5.5" y1="5.9" x2="15" y2="7.7">
+<stop offset="0" stop-color="#ffe06b"/>
+<stop offset="1" stop-color="#fab500"/>
+</linearGradient>
+<linearGradient id="rst-dash" gradientUnits="userSpaceOnUse" x1="5.5" y1="9.1" x2="15.1" y2="10">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+<linearGradient id="rst-body" gradientUnits="userSpaceOnUse" x1="5.5" y1="12" x2="18.5" y2="18.4">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#rst-tile)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#rst-tile-shade)" fill-opacity=".4"/>
+<path d="M6.4 5.9H14.1A0.9 0.9 0 0 1 15 6.8V6.8A0.9 0.9 0 0 1 14.1 7.7H6.4A0.9 0.9 0 0 1 5.5 6.8V6.8A0.9 0.9 0 0 1 6.4 5.9Z" fill="url(#rst-title)"/>
+<path d="M5.95 9.1H6.65A0.45 0.45 0 0 1 7.1 9.55V9.55A0.45 0.45 0 0 1 6.65 10H5.95A0.45 0.45 0 0 1 5.5 9.55V9.55A0.45 0.45 0 0 1 5.95 9.1ZM8.4 9.1H9.1A0.45 0.45 0 0 1 9.55 9.55V9.55A0.45 0.45 0 0 1 9.1 10H8.4A0.45 0.45 0 0 1 7.95 9.55V9.55A0.45 0.45 0 0 1 8.4 9.1ZM10.85 9.1H11.55A0.45 0.45 0 0 1 12 9.55V9.55A0.45 0.45 0 0 1 11.55 10H10.85A0.45 0.45 0 0 1 10.4 9.55V9.55A0.45 0.45 0 0 1 10.85 9.1ZM13.3 9.1H14A0.45 0.45 0 0 1 14.45 9.55V9.55A0.45 0.45 0 0 1 14 10H13.3A0.45 0.45 0 0 1 12.85 9.55V9.55A0.45 0.45 0 0 1 13.3 9.1ZM15.75 9.1H16.45A0.45 0.45 0 0 1 16.9 9.55V9.55A0.45 0.45 0 0 1 16.45 10H15.75A0.45 0.45 0 0 1 15.3 9.55V9.55A0.45 0.45 0 0 1 15.75 9.1Z" fill="url(#rst-dash)"/>
+<path d="M6.1 12H17.9A0.6 0.6 0 0 1 18.5 12.6V12.6A0.6 0.6 0 0 1 17.9 13.2H6.1A0.6 0.6 0 0 1 5.5 12.6V12.6A0.6 0.6 0 0 1 6.1 12ZM6.1 14.6H17.9A0.6 0.6 0 0 1 18.5 15.2V15.2A0.6 0.6 0 0 1 17.9 15.8H6.1A0.6 0.6 0 0 1 5.5 15.2V15.2A0.6 0.6 0 0 1 6.1 14.6ZM6.1 17.2H12.9A0.6 0.6 0 0 1 13.5 17.8V17.8A0.6 0.6 0 0 1 12.9 18.4H6.1A0.6 0.6 0 0 1 5.5 17.8V17.8A0.6 0.6 0 0 1 6.1 17.2Z" fill="url(#rst-body)"/>
+</svg>

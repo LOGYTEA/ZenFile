@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="tex-tile" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#52d17c"/>
+<stop offset="1" stop-color="#22918b"/>
+</linearGradient>
+<radialGradient id="tex-tile-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="tex-text" gradientUnits="userSpaceOnUse" x1="4.85" y1="7.7" x2="19.15" y2="16.3">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#tex-tile)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#tex-tile-shade)" fill-opacity=".4"/>
+<path d="M4.85 7.7L10.05 7.7L10.05 9.2L4.85 9.2ZM6.7 7.7L8.2 7.7L8.2 14.7L6.7 14.7ZM9.25 9.3L10.75 9.3L10.75 16.3L9.25 16.3ZM9.25 9.3L13.45 9.3L13.45 10.7L9.25 10.7ZM9.25 12.1L12.65 12.1L12.65 13.5L9.25 13.5ZM9.25 14.9L13.45 14.9L13.45 16.3L9.25 16.3ZM13.95 7.7L15.65 7.7L19.15 14.7L17.45 14.7ZM17.45 7.7L19.15 7.7L15.65 14.7L13.95 14.7Z" fill="url(#tex-text)"/>
+</svg>

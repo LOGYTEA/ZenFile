@@ -1,0 +1,12 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+<!-- Front plate of an opened Win11 folder; transparent above y=20 so the
+     gap between the plates stays visible. Same palette as folder.svg. -->
+<defs>
+  <linearGradient id="zfFront" x1="4" y1="20" x2="44" y2="41" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#FFDE86"/><stop offset="0.55" stop-color="#FFC850"/><stop offset="1" stop-color="#EFA82B"/>
+  </linearGradient>
+</defs>
+<path d="M4 21.2C4 20.537 4.537 20 5.2 20H42.8C43.463 20 44 20.537 44 21.2V34.75C44 38.2018 41.2018 41 37.75 41H10.25C6.79822 41 4 38.2018 4 34.75V21.2Z" fill="url(#zfFront)" stroke="#C98A18" stroke-width="0.8"/>
+<path d="M6 21.4H42" stroke="#8A5A0C" stroke-width="1" stroke-opacity="0.30"/>
+<path d="M6 24.5H42" stroke="#FFE9AE" stroke-width="1" stroke-opacity="0.75"/>
+</svg>

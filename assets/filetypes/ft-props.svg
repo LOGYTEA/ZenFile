@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="props-tile" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#cb7df8"/>
+<stop offset="1" stop-color="#4e44db"/>
+</linearGradient>
+<radialGradient id="props-tile-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="props-track" gradientUnits="userSpaceOnUse" x1="5" y1="6.8" x2="19" y2="17.2">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+<linearGradient id="props-knob" gradientUnits="userSpaceOnUse" x1="6.5" y1="5.4" x2="17.7" y2="18.6">
+<stop offset="0" stop-color="#ffe06b"/>
+<stop offset="1" stop-color="#fab500"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#props-tile)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#props-tile-shade)" fill-opacity=".4"/>
+<path d="M5.7 6.8H18.3A0.7 0.7 0 0 1 19 7.5V7.5A0.7 0.7 0 0 1 18.3 8.2H5.7A0.7 0.7 0 0 1 5 7.5V7.5A0.7 0.7 0 0 1 5.7 6.8ZM5.7 11.3H18.3A0.7 0.7 0 0 1 19 12V12A0.7 0.7 0 0 1 18.3 12.7H5.7A0.7 0.7 0 0 1 5 12V12A0.7 0.7 0 0 1 5.7 11.3ZM5.7 15.8H18.3A0.7 0.7 0 0 1 19 16.5V16.5A0.7 0.7 0 0 1 18.3 17.2H5.7A0.7 0.7 0 0 1 5 16.5V16.5A0.7 0.7 0 0 1 5.7 15.8Z" fill="url(#props-track)"/>
+<path d="M6.5 7.5A2.1 2.1 0 1 1 10.7 7.5A2.1 2.1 0 1 1 6.5 7.5ZM13.5 12A2.1 2.1 0 1 1 17.7 12A2.1 2.1 0 1 1 13.5 12ZM9.1 16.5A2.1 2.1 0 1 1 13.3 16.5A2.1 2.1 0 1 1 9.1 16.5Z" fill="url(#props-knob)"/>
+</svg>

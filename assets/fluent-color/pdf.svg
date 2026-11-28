@@ -1,0 +1,15 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="zpdf" x1="9" y1="4" x2="39" y2="44" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF8A80"/><stop offset="1" stop-color="#E53935"/>
+    </linearGradient>
+    <linearGradient id="zpdfFold" x1="29" y1="5" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFD2CE"/><stop offset="1" stop-color="#FFAB9E"/>
+    </linearGradient>
+  </defs>
+  <path d="M12 44H36C38.21 44 40 42.21 40 40V18L29 14L26 4H12C9.79 4 8 5.79 8 8V40C8 42.21 9.79 44 12 44Z" fill="url(#zpdf)"/>
+  <path d="M26 15V4L40 18H29C27.34 18 26 16.66 26 15Z" fill="url(#zpdfFold)"/>
+  <rect x="13" y="25" width="22" height="3" rx="1.5" fill="#FFFFFF" fill-opacity="0.92"/>
+  <rect x="13" y="31" width="22" height="3" rx="1.5" fill="#FFFFFF" fill-opacity="0.92"/>
+  <rect x="13" y="37" width="14" height="3" rx="1.5" fill="#FFFFFF" fill-opacity="0.92"/>
+</svg>

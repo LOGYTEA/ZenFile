@@ -1,0 +1,16 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="zflop" x1="8" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A9B6CF"/><stop offset="1" stop-color="#46577A"/>
+    </linearGradient>
+    <linearGradient id="zflopmetal" x1="16" y1="8" x2="32" y2="22" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F4F8FF"/><stop offset="1" stop-color="#A8BBD4"/>
+    </linearGradient>
+  </defs>
+  <path d="M9 8h24l6 6v26H9V8Z" fill="url(#zflop)"/>
+  <rect x="16" y="8" width="16" height="13" rx="1" fill="url(#zflopmetal)"/>
+  <rect x="24" y="9" width="6" height="10" rx="1" fill="#5A6C89"/>
+  <rect x="14" y="26" width="20" height="14" rx="2" fill="#EDF3FF"/>
+  <rect x="17" y="29" width="14" height="2" rx="1" fill="#8FA2BF"/>
+  <rect x="17" y="33" width="10" height="2" rx="1" fill="#8FA2BF"/>
+</svg>

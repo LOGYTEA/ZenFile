@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="xml0" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="20" y2="22">
+<stop offset="0" stop-color="#cb7df8"/>
+<stop offset="1" stop-color="#4e44db"/>
+</linearGradient>
+<radialGradient id="xml0s" gradientUnits="userSpaceOnUse" cx="4" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="xml1" gradientUnits="userSpaceOnUse" x1="15" y1="2" x2="20" y2="7">
+<stop offset="0" stop-color="#fc92cb"/>
+<stop offset="1" stop-color="#cb7df8"/>
+</linearGradient>
+<linearGradient id="xml2" gradientUnits="userSpaceOnUse" x1="5.3" y1="11.2" x2="18.7" y2="17.8">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#xml0)"/>
+<path d="M6 2H15L20 7V20A2 2 0 0 1 18 22H6A2 2 0 0 1 4 20V4A2 2 0 0 1 6 2Z" fill="url(#xml0s)" fill-opacity="0.4"/>
+<path d="M15 2L20 7H17A2 2 0 0 1 15 5V2Z" fill="url(#xml1)"/>
+<path d="M9.3 12.2L7.4 14.5L9.3 16.8L8 17.8L5.3 14.5L8 11.2ZM16 11.2L18.7 14.5L16 17.8L14.7 16.8L16.6 14.5L14.7 12.2ZM12.55 11.4L13.55 11.4L11.45 17.6L10.45 17.6Z" fill="url(#xml2)"/>
+</svg>

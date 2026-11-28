@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="vue0" gradientUnits="userSpaceOnUse" x1="2.5" y1="3.5" x2="21.5" y2="20.5">
+<stop offset="0" stop-color="#52d17c"/>
+<stop offset="1" stop-color="#22918b"/>
+</linearGradient>
+<radialGradient id="vue0s" gradientUnits="userSpaceOnUse" cx="2.5" cy="20.5" r="17.1">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="vue1" gradientUnits="userSpaceOnUse" x1="8.25" y1="3.5" x2="15.75" y2="10">
+<stop offset="0" stop-color="#63686e"/>
+<stop offset="0.5" stop-color="#889096"/>
+<stop offset="1" stop-color="#aab3bd"/>
+</linearGradient>
+</defs>
+<path d="M2.5 3.5H8.25L12 10L15.75 3.5H21.5L12 20.5Z" fill="url(#vue0)"/>
+<path d="M2.5 3.5H8.25L12 10L15.75 3.5H21.5L12 20.5Z" fill="url(#vue0s)" fill-opacity="0.4"/>
+<path d="M8.25 3.5H10.75L12 5.75L13.25 3.5H15.75L12 10Z" fill="url(#vue1)"/>
+</svg>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="bin-body" gradientUnits="userSpaceOnUse" x1="6.75" y1="8.5" x2="17.25" y2="21.5">
+<stop offset="0" stop-color="#6ce0ff"/>
+<stop offset="1" stop-color="#4894fe"/>
+</linearGradient>
+<radialGradient id="bin-body-shade" gradientUnits="userSpaceOnUse" cx="6.75" cy="21.5" r="13">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="bin-groove" gradientUnits="userSpaceOnUse" x1="8.6" y1="11.5" x2="15.4" y2="18.5">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+<linearGradient id="bin-lid" gradientUnits="userSpaceOnUse" x1="5" y1="2.5" x2="19" y2="7.5">
+<stop offset="0" stop-color="#36dff1"/>
+<stop offset="1" stop-color="#2764e7"/>
+</linearGradient>
+<radialGradient id="bin-lid-shade" gradientUnits="userSpaceOnUse" cx="5" cy="7.5" r="12">
+<stop offset="0" stop-color="#4a43cb"/>
+<stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<path d="M6.75 8.5H17.25L16.5 19.75A2 2 0 0 1 14.5 21.5H9.5A2 2 0 0 1 7.5 19.75Z" fill="url(#bin-body)"/>
+<path d="M6.75 8.5H17.25L16.5 19.75A2 2 0 0 1 14.5 21.5H9.5A2 2 0 0 1 7.5 19.75Z" fill="url(#bin-body-shade)" fill-opacity=".4"/>
+<path d="M9.2 11.5H9.2A0.6 0.6 0 0 1 9.8 12.1V17.9A0.6 0.6 0 0 1 9.2 18.5H9.2A0.6 0.6 0 0 1 8.6 17.9V12.1A0.6 0.6 0 0 1 9.2 11.5ZM12 11.5H12A0.6 0.6 0 0 1 12.6 12.1V17.9A0.6 0.6 0 0 1 12 18.5H12A0.6 0.6 0 0 1 11.4 17.9V12.1A0.6 0.6 0 0 1 12 11.5ZM14.8 11.5H14.8A0.6 0.6 0 0 1 15.4 12.1V17.9A0.6 0.6 0 0 1 14.8 18.5H14.8A0.6 0.6 0 0 1 14.2 17.9V12.1A0.6 0.6 0 0 1 14.8 11.5Z" fill="url(#bin-groove)"/>
+<path d="M6.25 5H17.75A1.25 1.25 0 0 1 19 6.25V6.25A1.25 1.25 0 0 1 17.75 7.5H6.25A1.25 1.25 0 0 1 5 6.25V6.25A1.25 1.25 0 0 1 6.25 5ZM10.75 2.5H13.25A1.25 1.25 0 0 1 14.5 3.75V3.75A1.25 1.25 0 0 1 13.25 5H10.75A1.25 1.25 0 0 1 9.5 3.75V3.75A1.25 1.25 0 0 1 10.75 2.5Z" fill="url(#bin-lid)"/>
+<path d="M6.25 5H17.75A1.25 1.25 0 0 1 19 6.25V6.25A1.25 1.25 0 0 1 17.75 7.5H6.25A1.25 1.25 0 0 1 5 6.25V6.25A1.25 1.25 0 0 1 6.25 5ZM10.75 2.5H13.25A1.25 1.25 0 0 1 14.5 3.75V3.75A1.25 1.25 0 0 1 13.25 5H10.75A1.25 1.25 0 0 1 9.5 3.75V3.75A1.25 1.25 0 0 1 10.75 2.5Z" fill="url(#bin-lid-shade)" fill-opacity=".4"/>
+</svg>

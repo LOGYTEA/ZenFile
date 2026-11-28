@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="net0" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#cb7df8"/>
+<stop offset="1" stop-color="#4e44db"/>
+</linearGradient>
+<radialGradient id="net0s" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="net1" gradientUnits="userSpaceOnUse" x1="5.25" y1="9.5" x2="18.75" y2="14.5">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#net0)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#net0s)" fill-opacity="0.4"/>
+<path d="M5.25 13.5H6.25V14.5H5.25ZM7.25 9.5H8.25V14.5H7.25ZM9.25 9.5H10.25V14.5H9.25ZM7.25 9.5H8.5L10.25 14.5H9ZM11.75 9.5H14.75V10.5H12.75V11.75H14.25V12.75H12.75V13.5H14.75V14.5H11.75ZM15.75 9.5H18.75V10.5H17.75V14.5H16.75V10.5H15.75Z" fill="url(#net1)"/>
+</svg>

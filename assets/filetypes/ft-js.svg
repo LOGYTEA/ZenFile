@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="js0" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+<stop offset="0" stop-color="#ffe06b"/>
+<stop offset="1" stop-color="#fab500"/>
+</linearGradient>
+<radialGradient id="js0s" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="js1" gradientUnits="userSpaceOnUse" x1="10.5" y1="12" x2="19.75" y2="19">
+<stop offset="0" stop-color="#63686e"/>
+<stop offset="0.5" stop-color="#889096"/>
+<stop offset="1" stop-color="#aab3bd"/>
+</linearGradient>
+</defs>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#js0)"/>
+<path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#js0s)" fill-opacity="0.4"/>
+<path d="M13 12H14.25V19H10.5V17.75H13ZM15.75 12H19.75V13.25H15.75ZM15.75 12H17V16.25H15.75ZM15.75 15H19.75V16.25H15.75ZM18.5 15H19.75V19H18.5ZM15.75 17.75H19.75V19H15.75Z" fill="url(#js1)"/>
+</svg>

@@ -1,0 +1,11 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+<!-- Back plate of an opened Win11 folder: ONLY the shaped silhouette.
+     No interior slot / lip / band / curtain of any colour behind the peek icons.
+     Geometry: microsoft/fluentui-system-icons "Folder" regular (MIT). -->
+<defs>
+  <linearGradient id="zfBack" x1="4" y1="6" x2="44" y2="20" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#F6C65B"/><stop offset="1" stop-color="#D99420"/>
+  </linearGradient>
+</defs>
+<path d="M4 12.25C4 8.79822 6.79822 6 10.25 6H16.7145C17.709 6 18.6629 6.39509 19.3661 7.09835L23.2678 11H37.75C41.2018 11 44 13.7982 44 17.25V34.75C44 38.2018 41.2018 41 37.75 41H10.25C6.79822 41 4 38.2018 4 34.75V12.25Z" fill="url(#zfBack)"/>
+</svg>

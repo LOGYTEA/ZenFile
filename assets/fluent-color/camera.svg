@@ -1,0 +1,16 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="zcam" x1="6" y1="16" x2="42" y2="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFC98F"/><stop offset="1" stop-color="#C46B27"/>
+    </linearGradient>
+    <radialGradient id="zcamlens" cx="0" cy="0" r="1" gradientTransform="translate(24 27) scale(11)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9ED6FF"/><stop offset="1" stop-color="#25477A"/>
+    </radialGradient>
+  </defs>
+  <rect x="15" y="11" width="12" height="5" rx="2" fill="#A9743C"/>
+  <rect x="6" y="16" width="36" height="24" rx="5" fill="url(#zcam)"/>
+  <circle cx="24" cy="28" r="10" fill="#F4F8FF"/>
+  <circle cx="24" cy="28" r="8" fill="url(#zcamlens)"/>
+  <circle cx="21" cy="25" r="2.4" fill="#FFFFFF" fill-opacity="0.85"/>
+  <circle cx="37" cy="21" r="2" fill="#FFF1D8"/>
+</svg>

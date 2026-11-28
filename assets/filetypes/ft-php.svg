@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+<linearGradient id="php0" gradientUnits="userSpaceOnUse" x1="2" y1="5.8" x2="22" y2="18.2">
+<stop offset="0" stop-color="#cb7df8"/>
+<stop offset="1" stop-color="#4e44db"/>
+</linearGradient>
+<radialGradient id="php0s" gradientUnits="userSpaceOnUse" cx="2" cy="18.2" r="16">
+<stop offset="0" stop-color="#55107a"/>
+<stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="php1" gradientUnits="userSpaceOnUse" x1="4.7" y1="7.8" x2="19.35" y2="16">
+<stop offset="0" stop-color="#fff"/>
+<stop offset="1" stop-color="#b3e0ff"/>
+</linearGradient>
+</defs>
+<path d="M2 12A10 6.2 0 1 1 22 12A10 6.2 0 1 1 2 12Z" fill="url(#php0)"/>
+<path d="M2 12A10 6.2 0 1 1 22 12A10 6.2 0 1 1 2 12Z" fill="url(#php0s)" fill-opacity="0.4"/>
+<path d="M4.7 9.9L5.95 9.9L5.95 16L4.7 16ZM4.9 11.75A2 1.85 0 1 1 8.9 11.75A2 1.85 0 1 1 4.9 11.75ZM6.1 11.75A0.8 0.65 0 1 0 7.7 11.75A0.8 0.65 0 1 0 6.1 11.75ZM9.8 7.8L11.05 7.8L11.05 13.6L9.8 13.6ZM9.8 11.43L9.86 11L10.02 10.53L10.29 10.11L10.64 9.76L11.06 9.5L11.53 9.33L12.03 9.28L12.52 9.33L12.99 9.5L13.41 9.76L13.76 10.11L14.03 10.53L14.19 11L14.25 11.49L14.25 13.6L13 13.6L13 11.51L12.98 11.28L12.9 11.08L12.79 10.89L12.63 10.74L12.45 10.62L12.24 10.55L12.03 10.53L11.81 10.55L11.6 10.62L11.42 10.74L11.26 10.89L11.15 11.08L11.07 11.28L11.05 11.57ZM15.15 9.9L16.4 9.9L16.4 16L15.15 16ZM15.35 11.75A2 1.85 0 1 1 19.35 11.75A2 1.85 0 1 1 15.35 11.75ZM16.55 11.75A0.8 0.65 0 1 0 18.15 11.75A0.8 0.65 0 1 0 16.55 11.75Z" fill="url(#php1)"/>
+</svg>

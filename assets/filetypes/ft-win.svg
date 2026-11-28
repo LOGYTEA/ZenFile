@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+    <linearGradient id="win-base" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+      <stop offset="0" stop-color="#36dff1"/>
+      <stop offset="1" stop-color="#2764e7"/>
+    </linearGradient>
+    <radialGradient id="win-base-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="win-pane1" gradientUnits="userSpaceOnUse" x1="5.5" y1="5.5" x2="11.25" y2="11.25">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="win-pane2" gradientUnits="userSpaceOnUse" x1="12.75" y1="5.5" x2="18.5" y2="11.25">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="win-pane3" gradientUnits="userSpaceOnUse" x1="5.5" y1="12.75" x2="11.25" y2="18.5">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+    <linearGradient id="win-pane4" gradientUnits="userSpaceOnUse" x1="12.75" y1="12.75" x2="18.5" y2="18.5">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#win-base)"/>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#win-base-shade)" fill-opacity=".4"/>
+  <rect x="5.5" y="5.5" width="5.75" height="5.75" fill="url(#win-pane1)"/>
+  <rect x="12.75" y="5.5" width="5.75" height="5.75" fill="url(#win-pane2)"/>
+  <rect x="5.5" y="12.75" width="5.75" height="5.75" fill="url(#win-pane3)"/>
+  <rect x="12.75" y="12.75" width="5.75" height="5.75" fill="url(#win-pane4)"/>
+</svg>

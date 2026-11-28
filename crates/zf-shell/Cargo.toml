@@ -1,0 +1,111 @@
+[features]
+# mini 版精简发行：随包不带 zenfile_plugins.dll，因此插件宿主、插件分区、
+# 系统集成分区、菜单模糊与自定义背景全部不参与编译产物的运行路径。
+default = []
+mini = []
+
+[package]
+name = "zf-shell"
+version.workspace = true
+edition.workspace = true
+description = "ZenFile executable - Win11 shell, tab strip and virtual lists"
+
+[lib]
+name = "zenfile_shell"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ZenFile"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+egui = { version = "0.31", default-features = false }
+# 从 eframe::Frame 取 Win32 HWND，供 DWM 系统背板设置使用。
+raw-window-handle = "0.6"
+zf-core = { path = "../zf-core" }
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+open = "5"
+# egui only exposes a clipboard WRITE (`Context::copy_text`); paste arrives as
+# an input event. A menu-driven paste needs a direct READ. arboard is already
+# a transitive dependency of egui-winit, so this adds no new crate to the lock.
+arboard = { version = "3", default-features = false }
+# 编辑器「插入时间戳」使用；工作区锁里已由 zf-core 引入，无新增下载。
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 回收站列表 / 还原 / 清空（Windows Shell）。工作区已由 zf-core 引入，无新增下载。
+trash = "5"
+# 缩略图磁盘缓存需要把 RGBA 压成 JPEG / PNG 再落盘；image 已在依赖树里
+# （zf-media 与 egui 都会引入），这里只是把它声明成直接依赖。
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+window-vibrancy = "0.7"
+ureq = { version = "=3.2.1", default-features = false, features = ["gzip", "json", "native-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+# 系统右键菜单（IContextMenu）：枚举应用注册的动词并 InvokeCommand。
+# workspace 已由 zf-media 引入 windows 0.59，无新增下载。
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    # IShellLinkW::GetPath 需要的 WIN32_FIND_DATAW（返回目标路径时要传 null）。
+    "Win32_Storage_FileSystem",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    # PSGetPropertyKeyFromName / PROPERTYKEY：动态解析 System.Capacity 等
+    # Shell 属性键，避免硬编码容易记错的 GUID。
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    # GetDpiForWindow：级联落点的物理像素 ↔ egui 逻辑点换算。
+    "Win32_UI_HiDpi",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    # GetProcessMemoryInfo：状态栏显示真实进程工作集，而不是估算的缓存字节。
+    "Win32_System_ProcessStatus",
+    "Win32_System_RestartManager",
+    # 视频缩略图宿主进程：Job 对象让它随主进程一起退出。
+    "Win32_System_JobObjects",
+    # 快速回收站：把当前用户 SID 转成字符串（$Recycle.Bin\<SID>）。
+    "Win32_Security_Authorization",
+    # Task Manager page: Toolhelp32 process enumeration.
+    "Win32_System_Diagnostics_ToolHelp",
+    # 任务管理器：服务枚举与启停、网卡流量与链路信息。
+    "Win32_System_Services",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_SystemInformation",
+    "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_DataExchange",
+    "Win32_System_Variant",
+    "Win32_System_Memory",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Devices_PortableDevices",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    # AI 面板语音输入：winmm waveIn 采集
+    "Win32_Media_Audio",
+    # timeBeginPeriod：缩放后台线程要 1ms 一拍的定时精度。Windows 默认
+    # 15.6ms，sleep(2ms) 实际睡 16ms，快速拖动时窗口会一顿一顿地跳。
+    "Win32_Media",
+] }

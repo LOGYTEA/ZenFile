@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+    <linearGradient id="apk-base" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+      <stop offset="0" stop-color="#42b870"/>
+      <stop offset="1" stop-color="#1a7f7c"/>
+    </linearGradient>
+    <radialGradient id="apk-base-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="18">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="apk-bot" gradientUnits="userSpaceOnUse" x1="4.75" y1="3.75" x2="19.25" y2="19.75">
+      <stop offset="0" stop-color="#b0f098"/>
+      <stop offset="1" stop-color="#98f0b0"/>
+    </linearGradient>
+    <radialGradient id="apk-bot-shade" gradientUnits="userSpaceOnUse" cx="4.75" cy="19.75" r="14">
+      <stop offset="0" stop-color="#4a43cb"/>
+      <stop offset="1" stop-color="#4a43cb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="apk-eyes" gradientUnits="userSpaceOnUse" x1="9.25" y1="7.75" x2="14.75" y2="9.25">
+      <stop offset="0" stop-color="#42b870"/>
+      <stop offset="1" stop-color="#1a7f7c"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#apk-base)"/>
+  <rect x="2" y="2" width="20" height="20" rx="4" fill="url(#apk-base-shade)" fill-opacity=".4"/>
+  <path d="M7.64 4.37L8.36 4.03L9.66 6.73L8.94 7.07ZM15.06 7.07L14.34 6.73L15.64 4.03L16.36 4.37ZM7 10.5A5 5 0 0 1 17 10.5ZM8.25 11.5H15.75A1.25 1.25 0 0 1 17 12.75V15.75A1.25 1.25 0 0 1 15.75 17H8.25A1.25 1.25 0 0 1 7 15.75V12.75A1.25 1.25 0 0 1 8.25 11.5ZM5.625 11.5H5.625A.875 .875 0 0 1 6.5 12.375V15.125A.875 .875 0 0 1 5.625 16H5.625A.875 .875 0 0 1 4.75 15.125V12.375A.875 .875 0 0 1 5.625 11.5ZM18.375 11.5H18.375A.875 .875 0 0 1 19.25 12.375V15.125A.875 .875 0 0 1 18.375 16H18.375A.875 .875 0 0 1 17.5 15.125V12.375A.875 .875 0 0 1 18.375 11.5ZM9.625 16H9.625A.875 .875 0 0 1 10.5 16.875V18.875A.875 .875 0 0 1 9.625 19.75H9.625A.875 .875 0 0 1 8.75 18.875V16.875A.875 .875 0 0 1 9.625 16ZM14.375 16H14.375A.875 .875 0 0 1 15.25 16.875V18.875A.875 .875 0 0 1 14.375 19.75H14.375A.875 .875 0 0 1 13.5 18.875V16.875A.875 .875 0 0 1 14.375 16Z" fill="url(#apk-bot)"/>
+  <path d="M7.64 4.37L8.36 4.03L9.66 6.73L8.94 7.07ZM15.06 7.07L14.34 6.73L15.64 4.03L16.36 4.37ZM7 10.5A5 5 0 0 1 17 10.5ZM8.25 11.5H15.75A1.25 1.25 0 0 1 17 12.75V15.75A1.25 1.25 0 0 1 15.75 17H8.25A1.25 1.25 0 0 1 7 15.75V12.75A1.25 1.25 0 0 1 8.25 11.5ZM5.625 11.5H5.625A.875 .875 0 0 1 6.5 12.375V15.125A.875 .875 0 0 1 5.625 16H5.625A.875 .875 0 0 1 4.75 15.125V12.375A.875 .875 0 0 1 5.625 11.5ZM18.375 11.5H18.375A.875 .875 0 0 1 19.25 12.375V15.125A.875 .875 0 0 1 18.375 16H18.375A.875 .875 0 0 1 17.5 15.125V12.375A.875 .875 0 0 1 18.375 11.5ZM9.625 16H9.625A.875 .875 0 0 1 10.5 16.875V18.875A.875 .875 0 0 1 9.625 19.75H9.625A.875 .875 0 0 1 8.75 18.875V16.875A.875 .875 0 0 1 9.625 16ZM14.375 16H14.375A.875 .875 0 0 1 15.25 16.875V18.875A.875 .875 0 0 1 14.375 19.75H14.375A.875 .875 0 0 1 13.5 18.875V16.875A.875 .875 0 0 1 14.375 16Z" fill="url(#apk-bot-shade)" fill-opacity=".3"/>
+  <path d="M9.25 8.5A.75 .75 0 1 1 10.75 8.5A.75 .75 0 1 1 9.25 8.5ZM13.25 8.5A.75 .75 0 1 1 14.75 8.5A.75 .75 0 1 1 13.25 8.5Z" fill="url(#apk-eyes)"/>
+</svg>

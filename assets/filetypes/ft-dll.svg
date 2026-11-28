@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+<defs>
+      <linearGradient id="dll-body" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22">
+        <stop offset="0" stop-color="#cb7df8"/>
+        <stop offset="1" stop-color="#4e44db"/>
+      </linearGradient>
+      <radialGradient id="dll-shade" gradientUnits="userSpaceOnUse" cx="2" cy="22" r="15">
+        <stop offset="0" stop-color="#55107a"/>
+        <stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="dll-gear" gradientUnits="userSpaceOnUse" x1="8.5" y1="8.5" x2="15.5" y2="15.5">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="1" stop-color="#b3e0ff"/>
+      </linearGradient>
+    </defs>
+  <path d="M4 6H8A2.5 2.5 0 1 1 12 6H16A2 2 0 0 1 18 8V12A2.5 2.5 0 1 1 18 16V20A2 2 0 0 1 16 22H12A2.5 2.5 0 1 0 8 22H4A2 2 0 0 1 2 20V16A2.5 2.5 0 1 0 2 12V8A2 2 0 0 1 4 6Z" fill="url(#dll-body)"/>
+      <path d="M4 6H8A2.5 2.5 0 1 1 12 6H16A2 2 0 0 1 18 8V12A2.5 2.5 0 1 1 18 16V20A2 2 0 0 1 16 22H12A2.5 2.5 0 1 0 8 22H4A2 2 0 0 1 2 20V16A2.5 2.5 0 1 0 2 12V8A2 2 0 0 1 4 6Z" fill="url(#dll-shade)" fill-opacity=".4"/>
+      <path d="M12 9.5A2.5 2.5 0 0 1 14.5 12A2.5 2.5 0 0 1 12 14.5A2.5 2.5 0 0 1 9.5 12A2.5 2.5 0 0 1 12 9.5ZM12 11A1 1 0 0 0 11 12A1 1 0 0 0 12 13A1 1 0 0 0 13 12A1 1 0 0 0 12 11ZM13.75 11.25H15.5V12.75H13.75ZM8.5 11.25H10.25V12.75H8.5ZM11.25 8.5H12.75V10.25H11.25ZM11.25 13.75H12.75V15.5H11.25ZM14 13L15 14L14 15L13 14ZM11 14L10 15L9 14L10 13ZM10 11L9 10L10 9L11 10ZM13 10L14 9L15 10L14 11Z" fill="url(#dll-gear)"/>
+</svg>

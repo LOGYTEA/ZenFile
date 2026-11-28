@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="sh-gr" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#52d17c"/>
+      <stop offset="1" stop-color="#22918b"/>
+    </linearGradient>
+    <radialGradient id="sh-grs" cx="0.1" cy="1" r="0.95">
+      <stop offset="0" stop-color="#55107a"/>
+      <stop offset="1" stop-color="#55107a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sh-w" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#b3e0ff"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#sh-gr)"/>
+  <path d="M6 2H18A4 4 0 0 1 22 6V18A4 4 0 0 1 18 22H6A4 4 0 0 1 2 18V6A4 4 0 0 1 6 2Z" fill="url(#sh-grs)" fill-opacity=".4"/>
+  <path d="M8.25 7.5L9.65 7.5L8.65 16.5L7.25 16.5ZM11.75 7.5L13.15 7.5L12.15 16.5L10.75 16.5ZM6.45 10L14.05 10L14.05 11.3L6.45 11.3ZM5.85 13L13.45 13L13.45 14.3L5.85 14.3ZM17.4 7.5H17.4A0.75 0.75 0 0 1 18.15 8.25V12.95A0.75 0.75 0 0 1 17.4 13.7H17.4A0.75 0.75 0 0 1 16.65 12.95V8.25A0.75 0.75 0 0 1 17.4 7.5ZM16.45 15.9A0.95 0.95 0 1 1 18.35 15.9A0.95 0.95 0 1 1 16.45 15.9Z" fill="url(#sh-w)"/>
+</svg>

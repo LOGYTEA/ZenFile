@@ -1,0 +1,11 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="zdb" x1="10" y1="8" x2="38" y2="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B39DFF"/><stop offset="1" stop-color="#6C4CF1"/>
+    </linearGradient>
+  </defs>
+  <path d="M10 13.5C10 10.46 16.27 8 24 8C31.73 8 38 10.46 38 13.5V34.5C38 37.54 31.73 40 24 40C16.27 40 10 37.54 10 34.5V13.5Z" fill="url(#zdb)"/>
+  <ellipse cx="24" cy="13.5" rx="14" ry="5.5" fill="#E4DAFF"/>
+  <path d="M10 21C10 24.04 16.27 26.5 24 26.5C31.73 26.5 38 24.04 38 21" stroke="#4E2FB8" stroke-width="1.6" opacity="0.5" fill="none"/>
+  <path d="M10 28.5C10 31.54 16.27 34 24 34C31.73 34 38 31.54 38 28.5" stroke="#4E2FB8" stroke-width="1.6" opacity="0.5" fill="none"/>
+</svg>
