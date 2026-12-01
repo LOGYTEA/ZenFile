@@ -20,6 +20,8 @@ pub enum MonoIcon {
     Shield, Puzzle, Color, Moon, Sun, Eye, EyeOff, HardDrive, Cloud,
     ArrowLeft, ArrowRight, ArrowUp, ChevronUp, Search, Maximize, Square,
     Keyboard,
+    /// Windows 徽标。
+    WinLogo,
     /// 收藏星标：空心 = 未收藏，实心 = 已收藏（行内按钮与导航窗格共用）。
     Star, StarFill,
     Spark,
@@ -87,6 +89,7 @@ impl MonoIcon {
         (MonoIcon::Maximize, "maximize"),
         (MonoIcon::Square, "square"),
         (MonoIcon::Keyboard, "keyboard"),
+        (MonoIcon::WinLogo, "ft-win"),
         (MonoIcon::Star, "star"),
         (MonoIcon::StarFill, "star_fill"),
         (MonoIcon::Spark, "spark"),
@@ -126,8 +129,20 @@ impl MonoIcon {
         if let Ok(g) = cache.lock() {
             if let Some(v) = g.get(key) { return Some(v.clone()); }
         }
-        let path = crate::loader::asset("fluent-mono").join(format!("{key}.svg"));
-        let data = std::fs::read(path).ok()?;
+        // Windows 徽标在分格式资源目录，其余图标在单色集。
+        let dir = if key == "ft-win" { "filetypes" } else { "fluent-mono" };
+        let path = crate::loader::asset(dir).join(format!("{key}.svg"));
+        let mut data = std::fs::read(path).ok()?;
+        // 去掉彩色底板与渐变，四个窗格交给 recolor 上单色。
+        if key == "ft-win" {
+            let mut s = String::from_utf8_lossy(&data).into_owned();
+            s = s.replace("url(#win-base)", "none")
+                 .replace("url(#win-base-shade)", "none");
+            for n in 1..=4 {
+                s = s.replace(&format!("url(#win-pane{n})"), "#212121");
+            }
+            data = s.into_bytes();
+        }
         if let Ok(mut g) = cache.lock() { g.insert(key, data.clone()); }
         Some(data)
     }

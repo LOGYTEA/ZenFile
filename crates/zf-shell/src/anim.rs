@@ -18,9 +18,9 @@ use std::time::Duration;
 /// Motion durations in seconds.
 pub const FAST: f32 = 0.10;
 /// Hover feedback must react on the very first frames; a long symmetric curve
-/// reads as input lag. 0.12s is short enough to feel direct, long enough for the
-/// fade-out to remain visible.
-pub const HOVER: f32 = 0.12;
+/// reads as input lag. 0.16s is short enough to feel direct, long enough for the
+/// fade-out to remain visible at 60Hz.
+pub const HOVER: f32 = 0.16;
 /// A widget that was not painted for this long (scrolled out, popup closed,
 /// window asleep) must not inherit a stale hover value on its next appearance.
 const STALE_GAP: f64 = 0.25;

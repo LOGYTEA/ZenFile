@@ -22,14 +22,15 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, TRUE,
+    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HWND, LPARAM,
+    TRUE,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_KEYBOARD,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -198,7 +199,8 @@ pub fn takeover_enabled() -> bool {
     let m = crate::loader::shellint_status() & 0xffff;
     // bit0 = 接管文件夹打开（模式三完全靠代理实现，必须让代理活着）；
     // bit4 = 文件选择接管；bit7 = 应用内打开文件夹钩子。
-    m & (1 | MASK_PICKER | MASK_OPEN_FOLDER) != 0
+    // 任务栏进程存活期间键盘钩子必须常驻。
+    m & (1 | MASK_PICKER | MASK_OPEN_FOLDER) != 0 || taskbar_present()
 }
 
 // ---------------------------------------------------------------------------
@@ -411,13 +413,22 @@ fn run_picker() -> Option<Vec<PathBuf>> {
 }
 
 // ---------------------------------------------------------------------------
-// Win+E takeover (low-level keyboard hook)
+// Win key takeover (low-level keyboard hook)
 // ---------------------------------------------------------------------------
 
+/// 代理与任务栏共用的命名事件：单键 Win 的一次按下对应一次置位。
+pub(crate) const START_MENU_EVENT: &str = "ZenFile_StartMenuToggle";
+
 /// Win+E 是否处于「按下未松」状态：按住 E 产生的自动重复不应反复触发。
-static WIN_E_ARMED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static WIN_E_HOOK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WIN_E_ARMED: AtomicBool = AtomicBool::new(false);
+/// Win 是否按下未松；自动重复的 down 不得重建单键候选。
+static WIN_ARMED: AtomicBool = AtomicBool::new(false);
+/// 本次 Win 按下尚未与任何组合键配对。
+static WIN_SOLO: AtomicBool = AtomicBool::new(false);
+static TAKE_WIN_E: AtomicBool = AtomicBool::new(false);
+static TASKBAR_PRESENT: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_HOOK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static START_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// 打开 ZenFile。和资源管理器的 Win+E 一致：**每次按下都开一个新窗口**，
 /// 而不是把已有窗口提到前台。没有实例时这一步会抢到单实例、成为常驻的
@@ -441,51 +452,101 @@ fn open_zenfile() {
     }
 }
 
+/// 依互斥量判断任务栏进程是否在跑；探测只在定时器里做。
+fn taskbar_present() -> bool {
+    let name = wide(OsStr::new(crate::edition::TASKBAR_MUTEX));
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() { return false; }
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        CloseHandle(h);
+        existed
+    }
+}
+
+/// 钩子回调只置位内核事件，窗口查找与面板切换交给任务栏线程。
+fn signal_start_menu() {
+    let h = START_EVENT.load(Ordering::SeqCst);
+    if !h.is_null() { unsafe { SetEvent(h); } }
+}
+
+/// Win 之外的物理键是否有按住的；单键候选据此排除组合起始状态。
+fn other_key_down() -> bool {
+    for vk in 0x08u32..0xFF {
+        if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 { continue; }
+        if unsafe { GetAsyncKeyState(vk as i32) } < 0 { return true; }
+    }
+    false
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize,
                                        lparam: isize) -> isize {
-    if code == HC_ACTION as i32 {
+    if code == HC_ACTION as i32 && lparam != 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode;
         let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
         let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
-        if is_down && kb.vkCode == VK_E as u32 {
-            let win_down = GetAsyncKeyState(VK_LWIN as i32) < 0
-                || GetAsyncKeyState(VK_RWIN as i32) < 0;
-            if win_down {
-                // 吞掉这次按键：资源管理器不会再打开。长按的自动重复只触发一次。
-                if !WIN_E_ARMED.swap(true, Ordering::SeqCst) {
-                    open_zenfile();
+        let is_win = vk == VK_LWIN as u32 || vk == VK_RWIN as u32;
+        if is_down {
+            if is_win {
+                if !WIN_ARMED.swap(true, Ordering::SeqCst) {
+                    WIN_SOLO.store(!other_key_down(), Ordering::SeqCst);
                 }
-                return 1;
+            } else {
+                if WIN_ARMED.load(Ordering::SeqCst) {
+                    WIN_SOLO.store(false, Ordering::SeqCst);
+                }
+                if vk == VK_E as u32 && TAKE_WIN_E.load(Ordering::SeqCst) {
+                    let win_down = GetAsyncKeyState(VK_LWIN as i32) < 0
+                        || GetAsyncKeyState(VK_RWIN as i32) < 0;
+                    if win_down {
+                        // 吞掉这次按键：资源管理器不会再打开。长按的自动重复只触发一次。
+                        if !WIN_E_ARMED.swap(true, Ordering::SeqCst) {
+                            open_zenfile();
+                        }
+                        return 1;
+                    }
+                }
             }
-        } else if is_up && kb.vkCode == VK_E as u32 {
-            WIN_E_ARMED.store(false, Ordering::SeqCst);
+        } else if is_up {
+            if is_win {
+                WIN_ARMED.store(false, Ordering::SeqCst);
+                if WIN_SOLO.swap(false, Ordering::SeqCst)
+                    && TASKBAR_PRESENT.load(Ordering::SeqCst) {
+                    signal_start_menu();
+                    return 1;
+                }
+            } else if vk == VK_E as u32 {
+                WIN_E_ARMED.store(false, Ordering::SeqCst);
+            }
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// 装上 / 卸下 Win+E 钩子。返回是否处于「已装」状态。
-fn set_win_e_hook(on: bool) -> bool {
+/// 装上 / 卸下键盘钩子。返回是否处于「已装」状态。
+fn set_keyboard_hook(on: bool) -> bool {
     unsafe {
-        let cur = WIN_E_HOOK.load(Ordering::SeqCst);
+        let cur = KEYBOARD_HOOK.load(Ordering::SeqCst);
         if on && cur.is_null() {
             let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc),
                                       GetModuleHandleW(std::ptr::null()), 0);
             if !h.is_null() {
-                WIN_E_HOOK.store(h, Ordering::SeqCst);
-                agent_log("win+e hook installed");
+                KEYBOARD_HOOK.store(h, Ordering::SeqCst);
+                agent_log("keyboard hook installed");
                 return true;
             }
-            agent_log("win+e hook install FAILED");
+            agent_log("keyboard hook install FAILED");
             return false;
         }
         if !on && !cur.is_null() {
             UnhookWindowsHookEx(cur);
-            WIN_E_HOOK.store(std::ptr::null_mut(), Ordering::SeqCst);
-            agent_log("win+e hook removed");
+            KEYBOARD_HOOK.store(std::ptr::null_mut(), Ordering::SeqCst);
+            agent_log("keyboard hook removed");
         }
     }
-    !WIN_E_HOOK.load(Ordering::SeqCst).is_null()
+    !KEYBOARD_HOOK.load(Ordering::SeqCst).is_null()
 }
 
 fn on_hotkey(cfg: &AgentConfig) {    // Capture the dialog BEFORE our own picker takes the foreground.
@@ -522,9 +583,16 @@ pub fn run() -> eframe::Result<()> {
 
     let mut cfg = load_config();
     if cfg.take_win_e { crate::hotwindow::ensure_hot(); }
+    TAKE_WIN_E.store(cfg.take_win_e, Ordering::SeqCst);
+    TASKBAR_PRESENT.store(taskbar_present(), Ordering::SeqCst);
+    let start_event = wide(OsStr::new(START_MENU_EVENT));
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 0, start_event.as_ptr());
+        START_EVENT.store(h, Ordering::SeqCst);
+    }
     let mut hooks = if cfg.enable_hook { Some(Hooks::install(&exe_dir())) } else { None };
     let mut hotkey_on = false;
-    let mut win_e_on = if cfg.take_win_e { set_win_e_hook(true) } else { false };
+    let hook_on = set_keyboard_hook(true);
     // 模式三：代理监视 Explorer 文件夹窗口。开关关闭时 watcher 为 None，
     // 完全不轮询，也不留任何状态。
     let mut watcher = if cfg.folder_open_mode == 3 {
@@ -538,7 +606,7 @@ pub fn run() -> eframe::Result<()> {
         if cfg.enable_hotkey && RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID,
             cfg.hotkey_mods, cfg.hotkey_vk) != 0 { hotkey_on = true; }
     }
-    agent_log(&format!("agent ready (hotkey={hotkey_on}, hook={}, win_e={win_e_on})",
+    agent_log(&format!("agent ready (hotkey={hotkey_on}, hook={}, keyboard={hook_on})",
                        hooks.is_some()));
 
     loop {
@@ -581,9 +649,8 @@ pub fn run() -> eframe::Result<()> {
                 } else { None };
                 agent_log(&format!("hooks enabled: {}", hooks.is_some()));
             }
-            if next.take_win_e != cfg.take_win_e {
-                win_e_on = set_win_e_hook(next.take_win_e);
-                if next.take_win_e { crate::hotwindow::ensure_hot(); }
+            if next.take_win_e && !cfg.take_win_e {
+                crate::hotwindow::ensure_hot();
             }
             // 模式三开关变化：立即建/撤 watcher，不等重启。
             let want_watch = next.folder_open_mode == 3;
@@ -595,13 +662,17 @@ pub fn run() -> eframe::Result<()> {
                 agent_log("folder watch disabled");
             }
             cfg = next;
+            TAKE_WIN_E.store(cfg.take_win_e, Ordering::SeqCst);
+            TASKBAR_PRESENT.store(taskbar_present(), Ordering::SeqCst);
         }
     }
 
     unsafe {
         if hotkey_on { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
     }
-    if win_e_on { set_win_e_hook(false); }
+    if hook_on { set_keyboard_hook(false); }
+    let ev = START_EVENT.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    if !ev.is_null() { unsafe { CloseHandle(ev); } }
     crate::hotwindow::stop_hot();
     drop(hooks);
     agent_log("agent stopped");

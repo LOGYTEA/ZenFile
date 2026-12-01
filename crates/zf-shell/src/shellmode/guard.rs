@@ -31,6 +31,16 @@ pub const BACKOFF: [Duration; 3] = [
 /// 日志上限。
 const LOG_MAX: u64 = 256 * 1024;
 
+/// 停止事件名按版次隔离，三版并存时互不误停。
+pub fn stop_event_name(product: &str) -> String {
+    format!("{}_ShellStop", product.replace(' ', ""))
+}
+
+/// 收到停止请求且尚未回落时才退出；回落后由宿主自己的停止逻辑接管。
+pub fn stop_decision(requested: bool, fallen_back: bool) -> bool {
+    !fallen_back && requested
+}
+
 /// 是否已经回落到系统外壳（回落之后不再尝试重启子进程）。
 static FALLEN_BACK: AtomicBool = AtomicBool::new(false);
 /// 本窗口内的崩溃计数。
@@ -109,7 +119,8 @@ mod win {
         HWND,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        CreateEventW, CreateMutexW, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
+        PROCESS_SYNCHRONIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW,
@@ -131,6 +142,56 @@ mod win {
             }
             Some(h)
         }
+    }
+
+    /// 设置页与宿主共用的停止事件。手动重置：宿主启动时清一次，之后一次
+    /// 请求保持有效，宿主在下一次 1 s 巡检里退出。
+    pub struct StopEvent(HANDLE);
+
+    impl StopEvent {
+        pub fn attach() -> Option<Self> {
+            let name = wide(&super::stop_event_name(crate::edition::PRODUCT));
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+            (!h.is_null()).then(|| Self(h))
+        }
+
+        pub fn clear(&self) {
+            unsafe { ResetEvent(self.0); }
+        }
+
+        pub fn requested(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0, 0) == 0 }
+        }
+    }
+
+    impl Drop for StopEvent {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+
+    /// 设置页请求停止外壳。没有宿主在跑时事件随句柄关闭而消失，不留残信号。
+    pub fn request_stop() -> Result<(), String> {
+        let Some(stop) = StopEvent::attach() else {
+            return Err("无法创建停止事件".into());
+        };
+        if unsafe { SetEvent(stop.0) } == 0 {
+            return Err("SetEvent 失败".into());
+        }
+        Ok(())
+    }
+
+    /// 设置页拉起宿主：overlay 模式，不写注册表。
+    pub fn spawn_host() -> Result<u32, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let child = std::process::Command::new(exe)
+            .arg("--shell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("spawn --shell: {e}"))?;
+        Ok(child.id())
     }
 
     /// 系统任务栏的全部窗口：主任务栏 + 每台显示器的副任务栏。
@@ -248,8 +309,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    claim_mutex, hide_system_taskbars, show_system_taskbars, spawn_explorer,
-    system_taskbar_visible, Child,
+    claim_mutex, hide_system_taskbars, request_stop, show_system_taskbars, spawn_explorer,
+    spawn_host, system_taskbar_visible, Child, StopEvent,
 };
 
 // ---------------------------------------------------------------------------
@@ -268,6 +329,14 @@ pub fn run_host() -> eframe::Result<()> {
         crate::edition::EDITION.label(),
         std::process::id()
     ));
+
+    let stop = match StopEvent::attach() {
+        Some(s) => { s.clear(); Some(s) }
+        None => {
+            log("host: stop event unavailable; settings stop disabled");
+            None
+        }
+    };
 
     // 宿主退出（含 panic）时必须把系统任务栏还回去。
     struct RestoreOnDrop;
@@ -297,8 +366,10 @@ pub fn run_host() -> eframe::Result<()> {
 
     // 宿主自身不建窗口，只做看护：每 1 s 轮询一次子进程状态。
     loop {
-        if has_fallen_back() {
-            log("host: already fallen back; stopping watchdog");
+        let requested = stop.as_ref().is_some_and(StopEvent::requested);
+        if stop_decision(requested, has_fallen_back()) {
+            log(if requested { "host: stop requested by settings; exiting" }
+               else { "host: already fallen back; stopping watchdog" });
             return Ok(());
         }
         let mut died: Vec<usize> = Vec::new();
@@ -389,6 +460,19 @@ mod tests {
         assert_eq!(backoff_for(2), Duration::from_secs(2));
         // 超出序列长度时停在最后一档，不无限增长。
         assert_eq!(backoff_for(9), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_event_name_is_edition_scoped() {
+        assert_eq!(stop_event_name("ZenFile"), "ZenFile_ShellStop");
+        assert_eq!(stop_event_name("ZenFile Mini"), "ZenFileMini_ShellStop");
+    }
+
+    #[test]
+    fn stop_request_obeys_fallback() {
+        assert!(stop_decision(true, false));
+        assert!(!stop_decision(true, true));
+        assert!(!stop_decision(false, false));
     }
 
     #[test]

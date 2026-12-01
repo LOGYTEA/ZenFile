@@ -119,6 +119,61 @@ pub fn run(mode: ShellMode) -> eframe::Result<()> {
     }
 }
 
+/// 普通双击启动时自动拉起外壳宿主。
+/// 宿主自带单实例，重复调用只会退出，不会拉出第二套任务栏。
+#[cfg(all(windows, feature = "shell"))]
+pub fn autostart() {
+    // 已有宿主或任务栏时不重复拉起：两个 taskbar 抢同一 AppBar/系统任务栏
+    // 会把其中一个卡成「未响应」。
+    if process_alive(edition::SHELL_HOST_MUTEX) || process_alive(edition::TASKBAR_MUTEX) {
+        guard::log("autostart: shell already running; skip");
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ZenFile.exe"));
+    match std::process::Command::new(exe)
+        .arg("--shell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => guard::log(&format!("autostart: shell host pid {}", child.id())),
+        Err(e) => guard::log(&format!("autostart: shell host failed: {e}")),
+    }
+}
+
+#[cfg(not(all(windows, feature = "shell")))]
+pub fn autostart() {}
+
+/// 任务栏密度的持久路径：宿主进程与设置页读同一份事实。
+fn density_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir));
+    base.join(edition::PRODUCT).join("shell").join("taskbar_density.json")
+}
+
+/// 自绘任务栏是否使用紧凑密度；历史配置缺失时按紧凑处理。
+pub fn density_compact() -> bool {
+    std::fs::read_to_string(density_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+        .unwrap_or(true)
+}
+
+/// 写入密度并回读一次，设置页显示的值始终等于任务栏下次启动读取的值。
+pub fn set_density_compact(compact: bool) -> Result<(), String> {
+    let path = density_path();
+    let parent = path.parent().ok_or_else(|| "密度配置路径无效".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    std::fs::write(&path, serde_json::to_string(&compact).unwrap_or_else(|_| "true".into()))
+        .map_err(|e| format!("写入密度配置失败：{e}"))?;
+    if density_compact() != compact {
+        return Err("密度配置回读不一致".into());
+    }
+    Ok(())
+}
+
 /// 一次性操作的输出文件（`%TEMP%\zenfile-shell-registry.txt`）。
 fn write_result(msg: &str) {
     guard::log(msg);

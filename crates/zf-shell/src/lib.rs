@@ -223,6 +223,12 @@ fn run() -> eframe::Result<()> {
     if let Some(mode) = crate::shellmode::parse(&args) {
         return crate::shellmode::run(mode);
     }
+    // 普通双击（无模式开关）：自动拉起外壳宿主，用户不需要记 --shell。
+    // 只在没有任何命令行开关时触发，避免 --pick / --detached 等被带上外壳。
+    #[cfg(all(windows, feature = "shell"))]
+    if args.is_empty() {
+        crate::shellmode::autostart();
+    }
     // --pick 由 zenfile-pick:// 协议调起：一个独立的文件选择器窗口。
     let picker_mode = args.iter().any(|a| a == "--pick");
     // --pick 由「接管系统文件选择框」调起：一个独立的选择器窗口，

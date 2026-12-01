@@ -10,6 +10,12 @@ pub struct Pin {
     pub label: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PinStore {
+    pins: Vec<Pin>,
+    removed: Vec<String>,
+}
+
 pub const MAX_PINS: usize = 32;
 
 fn store_path() -> PathBuf {
@@ -57,21 +63,43 @@ pub fn system_pins() -> Vec<Pin> {
     normalize(out)
 }
 
-pub fn load() -> Vec<Pin> {
+fn load_store() -> PinStore {
     let Ok(text) = std::fs::read_to_string(store_path()) else {
-        return system_pins();
+        return PinStore::default();
     };
-    match serde_json::from_str::<Vec<Pin>>(&text) {
-        Ok(pins) => normalize(pins),
-        Err(_) => system_pins(),
+    if let Ok(store) = serde_json::from_str::<PinStore>(&text) {
+        return store;
     }
+    let pins = serde_json::from_str::<Vec<Pin>>(&text).unwrap_or_default();
+    PinStore { pins, removed: Vec::new() }
+}
+
+fn key(path: &str) -> String { path.to_ascii_lowercase() }
+
+/// 系统固定项作为底座，用户固定项追加在前；用户移除的系统项不再复活。
+pub fn load() -> Vec<Pin> {
+    let store = load_store();
+    let removed: std::collections::HashSet<String> =
+        store.removed.iter().map(|p| key(p)).collect();
+    let mut out: Vec<Pin> = system_pins().into_iter()
+        .filter(|p| !removed.contains(&key(&p.path)))
+        .collect();
+    out.extend(store.pins);
+    normalize(out)
 }
 
 pub fn save(pins: &[Pin]) {
+    let kept: std::collections::HashSet<String> =
+        pins.iter().map(|p| key(&p.path)).collect();
+    let removed = system_pins().into_iter()
+        .map(|p| p.path)
+        .filter(|p| !kept.contains(&key(p)))
+        .collect();
+    let store = PinStore { pins: pins.to_vec(), removed };
     let path = store_path();
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() { return; }
-    let _ = std::fs::write(path, serde_json::to_string_pretty(pins).unwrap_or_default());
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&store).unwrap_or_default());
 }
 
 /// 注册表 Taskband\Favorites 的有序路径恢复：仅补充目录里缺失的项。

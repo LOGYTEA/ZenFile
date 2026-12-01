@@ -81,6 +81,19 @@ pub fn bar_rect_for(edge: Edge, monitor: BarRect, thickness: i32) -> BarRect {
     }
 }
 
+/// 把采用后的厚度夹回请求值，避免系统任务栏残留占位把自绘条顶离屏幕边缘。
+pub fn cap_thickness(edge: Edge, adopted: BarRect, monitor: BarRect, thickness: i32) -> BarRect {
+    let t = thickness.max(1);
+    let current = match edge {
+        Edge::Top => adopted.bottom - monitor.top,
+        Edge::Bottom => monitor.bottom - adopted.top,
+        Edge::Left => adopted.right - monitor.left,
+        Edge::Right => monitor.right - adopted.left,
+    };
+    if current <= t { return adopted; }
+    bar_rect_for(edge, monitor, t)
+}
+
 /// 从 `ABM_QUERYPOS` 的返回矩形里取出「本 AppBar 实际能占的厚度」。
 ///
 /// Shell 会在这条边上为已有 AppBar 预留空间：例如系统任务栏还在底部时，
@@ -157,9 +170,11 @@ impl AppBar {
         };
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut data);
-            // 必须采用 Shell 返回的矩形，否则会和其它 AppBar 重叠。
+            // 采用 Shell 返回的矩形，但厚度不得超过请求值：系统任务栏刚被隐藏时，
+            // QueryPos 仍会返回它占过的空间，直接采用会把任务栏顶到屏幕中间。
             let q = BarRect::new(data.rc.left, data.rc.top, data.rc.right, data.rc.bottom);
-            let final_rect = adopt_queried(self.edge, q, monitor);
+            let adopted = adopt_queried(self.edge, q, monitor);
+            let final_rect = cap_thickness(self.edge, adopted, monitor, thickness);
             data.rc = RECT {
                 left: final_rect.left,
                 top: final_rect.top,
@@ -284,6 +299,22 @@ mod tests {
         let adopted = adopt_queried(Edge::Bottom, queried, MON);
         assert!(adopted.is_valid());
         assert_eq!(adopted.height(), 1);
+    }
+
+    #[test]
+    fn caps_stale_system_taskbar_reservation() {
+        // 系统任务栏隐藏前占据 1005..1080（75px），请求厚度 36 时必须夹回 36。
+        let adopted = BarRect::new(0, 1005, 1920, 1080);
+        let r = cap_thickness(Edge::Bottom, adopted, MON, 36);
+        assert_eq!(r, BarRect::new(0, 1044, 1920, 1080));
+    }
+
+    #[test]
+    fn keeps_smaller_adopted_thickness() {
+        // QueryPos 给出更小的可用厚度时保留它，不与其它 AppBar 重叠。
+        let adopted = BarRect::new(0, 1044, 1920, 1080);
+        let r = cap_thickness(Edge::Bottom, adopted, MON, 48);
+        assert_eq!(r, adopted);
     }
 
     #[test]

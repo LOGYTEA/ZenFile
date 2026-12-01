@@ -29,6 +29,8 @@ pub struct WindowRec {
     pub app_window: bool,
     /// 窗口类名（用于排除 Shell 内部窗口）。
     pub class: String,
+    /// 所属进程的可执行文件路径；采集层填一次，绘制帧不再 OpenProcess。
+    pub exe: Option<std::path::PathBuf>,
 }
 
 /// 任务栏按钮模型：一个进程一个按钮。
@@ -39,6 +41,8 @@ pub struct Button {
     pub title: String,
     /// 该进程的全部窗口（同进程多窗口时右键列出）。
     pub windows: Vec<isize>,
+    /// 图标来源：该进程的可执行文件；取不到时退回窗口自身的图标。
+    pub exe: Option<std::path::PathBuf>,
 }
 
 /// 任务栏按钮上限。
@@ -111,6 +115,7 @@ pub fn build_buttons(recs: &[WindowRec], own_pid: u32) -> Vec<Button> {
                     pid: rec.pid,
                     title: rec.title.clone(),
                     windows: vec![rec.hwnd],
+                    exe: rec.exe.clone(),
                 });
             }
         }
@@ -140,10 +145,12 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let out = &mut *(lparam as *mut Vec<WindowRec>);
+        let ctx = &mut *(lparam as *mut CollectCtx);
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.own_pid { return 1; }
         let visible = IsWindowVisible(hwnd) != 0;
+        if !visible { return 1; }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let mut buf = [0u16; 512];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
@@ -152,6 +159,7 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
         } else {
             String::new()
         };
+        if title.trim().is_empty() { return 1; }
         let mut cbuf = [0u16; 256];
         let cn = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
         let class = if cn > 0 {
@@ -159,7 +167,7 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
         } else {
             String::new()
         };
-        out.push(WindowRec {
+        ctx.out.push(WindowRec {
             hwnd: hwnd as isize,
             pid,
             title,
@@ -170,44 +178,86 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
             cloaked: false,
             app_window: ex & WS_EX_APPWINDOW != 0,
             class,
+            // 每个 pid 只开一次进程；绘制帧不再重复 OpenProcess。
+            exe: match ctx.exes.get(&pid) {
+                Some(v) => v.clone(),
+                None => {
+                    let v = exe_path_of(pid);
+                    ctx.exes.insert(pid, v.clone());
+                    v
+                }
+            },
         });
         1
     }
 
-    let mut recs: Vec<WindowRec> = Vec::new();
+    struct CollectCtx {
+        out: Vec<WindowRec>,
+        own_pid: u32,
+        exes: std::collections::HashMap<u32, Option<std::path::PathBuf>>,
+    }
+    let mut ctx = CollectCtx { out: Vec::new(), own_pid, exes: Default::default() };
     unsafe {
-        EnumWindows(Some(cb), &mut recs as *mut _ as LPARAM);
+        EnumWindows(Some(cb), &mut ctx as *mut _ as LPARAM);
     }
-    // 只对「本来会显示」的候选补查 cloaked，减少 DWM 调用。
-    for rec in recs.iter_mut() {
-        if rec.visible && !rec.title.trim().is_empty() {
-            rec.cloaked = is_cloaked(rec.hwnd);
-        }
-    }
-    let _ = own_pid;
+    let recs = ctx.out;
+    // DWM cloaked 查询会跨进程等待其它窗口线程；任务栏悬停时一旦遇到未响应
+    // 的应用，就会把任务栏一起卡住。这里不做 DWM 查询，只保留快速枚举。
     recs
-}
-
-#[cfg(windows)]
-fn is_cloaked(hwnd: isize) -> bool {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-    let mut cloaked: u32 = 0;
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd as HWND,
-            DWMWA_CLOAKED as u32,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    hr == 0 && cloaked != 0
 }
 
 #[cfg(not(windows))]
 pub fn collect(_own_pid: u32) -> Vec<WindowRec> {
     Vec::new()
 }
+
+/// 进程可执行文件路径；拿不到返回 `None`。
+#[cfg(windows)]
+pub fn exe_path_of(pid: u32) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 { return None; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() { return None; }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle); }
+    if ok == 0 || len == 0 { return None; }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+#[cfg(not(windows))]
+pub fn exe_path_of(_pid: u32) -> Option<std::path::PathBuf> { None }
+
+/// 窗口自己声明的图标句柄：`WM_GETICON`，退回窗口类图标。
+///
+/// 受保护/提权进程拿不到可执行文件路径，但窗口图标照样可读；这是任务栏按钮
+/// 不再全部退化成同一个矢量图标的关键来源。返回的 HICON 属于目标进程，
+/// 只能读，禁止 `DestroyIcon`。
+#[cfg(windows)]
+pub fn window_icon(hwnd: isize) -> isize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassLongPtrW, SendMessageTimeoutW, GCLP_HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG,
+        WM_GETICON,
+    };
+    if hwnd == 0 { return 0; }
+    unsafe {
+        for which in [ICON_BIG, ICON_SMALL2] {
+            let mut out: usize = 0;
+            let ok = SendMessageTimeoutW(hwnd as HWND, WM_GETICON, which as usize,
+                                         0 as LPARAM, SMTO_ABORTIFHUNG, 120, &mut out);
+            if ok != 0 && out != 0 { return out as isize; }
+        }
+        GetClassLongPtrW(hwnd as HWND, GCLP_HICON) as isize
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_icon(_hwnd: isize) -> isize { 0 }
 
 #[cfg(test)]
 mod tests {
@@ -223,6 +273,7 @@ mod tests {
             cloaked: false,
             app_window: false,
             class: "Notepad".to_owned(),
+            exe: None,
         }
     }
 
@@ -313,5 +364,14 @@ mod tests {
     #[test]
     fn empty_input_yields_no_buttons() {
         assert!(build_buttons(&[], 1).is_empty());
+    }
+
+    #[test]
+    fn carries_the_process_image_path_for_icons() {
+        let mut r = rec(10, 500, "记事本");
+        r.exe = Some(std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe"));
+        let btns = build_buttons(&[r], 1);
+        assert_eq!(btns.len(), 1);
+        assert!(btns[0].exe.is_some(), "按钮必须带上图标来源");
     }
 }
