@@ -303,6 +303,8 @@ mod win {
     static EXTERNAL_DRAG: OnceLock<std::sync::Mutex<Option<ExternalDragState>>> = OnceLock::new();
     static EXTERNAL_DRAG_VALID: AtomicBool = AtomicBool::new(false);
     static EXTERNAL_DROP_OK: AtomicBool = AtomicBool::new(false);
+/// 本模块是否抓过窗口捕获；只在自己抓过时才允许释放。
+static CAPTURED: AtomicBool = AtomicBool::new(false);
     static EXTERNAL_TARGET: std::sync::Mutex<Option<(isize, u32, usize)>> =
         std::sync::Mutex::new(None);
 
@@ -880,7 +882,7 @@ mod win {
         if pid == st.pid && IsWindowVisible(h) != 0 {
             let mut r: RECT = std::mem::zeroed();
             if GetWindowRect(h, &mut r) != 0 {
-                // 托盘消息窗口 / tooltip 只有 16x16，不能当根窗口。
+                // 辅助消息窗 / tooltip 只有 16x16，不能当根窗口。
                 if (r.right - r.left) < 200 || (r.bottom - r.top) < 150 { return 1; }
                 let a = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
                 if a > st.area { st.area = a; st.hwnd = h; }
@@ -888,7 +890,7 @@ mod win {
         }
         1
     }
-    // 多开窗口 = 多个独立进程，每个进程都有自己的根窗口；托盘消息窗口
+    // 多开窗口 = 多个独立进程，每个进程都有自己的根窗口；辅助消息窗口
     // 只有 16x16，App 启动早期根窗口可能还没显示。OnceLock 缓存会把一个
     // 错的 / 空的句柄锁死，导致 SetCapture 与 cursor_outside_window 长期
     // 失效，标签拖不出新窗口、跨窗口投送也失效。改为按 pid 实时枚举。
@@ -960,8 +962,15 @@ mod win {
             let h = main_hwnd();
             if !h.is_null() { SetCapture(h); }
         }
+        CAPTURED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    /// 只在自己确实抓过鼠标时才释放。系统移动 / 缩放模态循环也靠窗口捕获
+    /// 跟踪鼠标，无条件的 `ReleaseCapture` 会当场把它掐断（表现为标题栏
+    /// 拖不动、边缘拉不动，但命中码完全正确）。
     pub(super) fn release_capture() {
+        if !CAPTURED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         unsafe { ReleaseCapture(); }
     }
 

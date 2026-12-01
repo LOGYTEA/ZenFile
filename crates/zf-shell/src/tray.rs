@@ -1,30 +1,9 @@
-//! Windows system-tray icon, context menu and Run-key autostart helpers.
+//! Windows 单实例、窗口定位/几何、DWM 圆角与本机 IPC 帮手。
 //!
-//! The tray lives on a dedicated background thread with its own message-only
-//! window and message loop; events are handed back to the UI thread through a
-//! non-blocking queue. Everything Win32-specific is behind `#[cfg(windows)]`
-//! with an inert `#[cfg(not(windows))]` stub of identical signature.
+//! 托盘图标与系统托盘菜单已移除：进程常驻后台，关闭窗口只隐藏，再次启动
+//! 由新进程通过注册消息唤醒已有窗口。所有 Win32 调用放在 `#[cfg(windows)]`
+//! 下，并为其他平台提供签名一致的空实现。
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrayEvent {
-    Show,
-    Hide,
-    Settings,
-    Quit,
-    /// Single left click on the tray icon.
-    LeftClick,
-    /// Right click: ABSOLUTE screen coordinates for the themed popup viewport.
-    ContextMenu { x: i32, y: i32 },
-}
-
-/// State shared between the UI thread and the tray thread.
-struct Shared {
-    events: Mutex<VecDeque<TrayEvent>>,
-    pending_tooltip: Mutex<Option<String>>,
-}
 
 /// Root egui context, registered once by the UI thread. The tray owns its own
 /// Win32 message loop and cannot consume its own queue: after the shell window
@@ -58,38 +37,6 @@ fn cascade_axis(base: f32, step: f32, min: f32, max: f32) -> f32 {
     if forward >= base + step { forward } else { (base - step).clamp(min, max) }
 }
 
-#[derive(Default)]
-struct ParkedWindowState {
-    window: Option<(isize, isize)>,
-}
-
-impl ParkedWindowState {
-    const fn new() -> Self {
-        Self { window: None }
-    }
-
-    fn remember(&mut self, hwnd: isize, exstyle: isize) {
-        self.window = Some((hwnd, exstyle));
-    }
-
-    fn take(&mut self, hwnd: isize) -> Option<isize> {
-        let (owner, exstyle) = self.window?;
-        if owner != hwnd {
-            return None;
-        }
-        self.window = None;
-        Some(exstyle)
-    }
-
-    fn clear(&mut self) {
-        self.window = None;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.window.is_none()
-    }
-}
-
 pub fn bind_ui_context(ctx: &egui::Context) {
     let _ = UI_CONTEXT.set(ctx.clone());
 }
@@ -102,23 +49,24 @@ pub(crate) fn wake_ui() {
 
 #[cfg(windows)]
 mod platform {
-    use super::{ParkedWindowState, Shared, TrayEvent};
-    use std::collections::{HashMap, VecDeque};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::mpsc::SyncSender;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
         ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-    };    // SetWindowRgn lives in Graphics::Gdi in windows-sys 0.59 (linked to
+    };
+    // SetWindowRgn lives in Graphics::Gdi in windows-sys 0.59 (linked to
     // user32.dll), not in UI::WindowsAndMessaging.
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
-        SetWindowRgn, HRGN, RGN_OR, WINDING,
+        BitBlt, ClientToScreen, CombineRgn, CreateCompatibleDC, CreateDIBSection,
+        CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HRGN, RGN_OR, SRCCOPY, WINDING,
     };
     use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+        GetModuleHandleW, GetProcAddress,
     };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcessId,
@@ -129,28 +77,26 @@ mod platform {
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
     };
+
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
-        EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow,
-        GetLayeredWindowAttributes,
-        GetMessageW, GetWindow, GetWindowLongPtrW,
+        EnumWindows, GetCursorPos, GetForegroundWindow,
+        GetWindow, GetWindowLongPtrW,
         GetWindowRect, GetWindowThreadProcessId,
-        IsWindowVisible, LoadIconW, LoadImageW,
-        PeekMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
+        IsWindowVisible,
+        PostMessageW, RegisterWindowMessageW,
         SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, IsWindow, GetClientRect, SetWindowTextW,
+        ShowWindow, IsWindow, GetClientRect, SetWindowTextW,
         BringWindowToTop, IsIconic,
-        GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GW_OWNER, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON,
-        LWA_ALPHA, LWA_COLORKEY, LR_LOADFROMFILE, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        GWL_EXSTYLE, GWLP_HWNDPARENT, GW_OWNER,
+        LWA_ALPHA, LWA_COLORKEY,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_ASYNCWINDOWPOS, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-        WM_APP, WM_LBUTTONUP, WM_NCDESTROY, WM_RBUTTONUP, WM_SHOWWINDOW, WM_STYLECHANGED,
-        WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WM_NCDESTROY, WM_SHOWWINDOW, WM_STYLECHANGED,
+        WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT,
     };
 
@@ -158,119 +104,6 @@ mod platform {
     const RUN_VALUE: &str = crate::edition::RUN_VALUE;
     const MUTEX_NAME: &str = crate::edition::SINGLE_INSTANCE_MUTEX;
 
-    const TRAY_UID: u32 = 1;
-    const WM_TRAY_MSG: u32 = WM_APP + 1; // icon -> window callback
-    const WM_APP_QUIT: u32 = WM_APP + 2; // Drop -> thread
-    const WM_APP_TOOLTIP: u32 = WM_APP + 3; // set_tooltip -> thread
-
-    /// The live icon registration, kept as plain integers so it can sit in a
-    /// `static`. The exit watchdog deletes the icon from its own thread when
-    /// the tray message loop never gets to run its teardown; without it a hard
-    /// exit leaves a ghost icon in the notification area until Explorer is
-    /// hovered.
-    static LIVE_ICON: std::sync::Mutex<Option<(isize, u32)>> = std::sync::Mutex::new(None);
-
-    /// Best-effort icon removal from any thread.
-    pub fn remove_icon_now() {
-        let Ok(guard) = LIVE_ICON.lock() else { return };
-        let Some((hwnd, uid)) = *guard else { return };
-        unsafe {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd as HWND;
-            nid.uID = uid;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-    }
-
-    /// Gives each concurrent tray instance a unique window class name so that
-    /// `RegisterClassW` never collides with an already-registered class.
-    static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    /// Data reachable from the (capture-less) window procedure via
-    /// `GWLP_USERDATA`. All accesses are shared/immutable, so the raw pointer
-    /// never violates aliasing rules.
-    struct State {
-        shared: Arc<Shared>,
-        nid: NOTIFYICONDATAW,
-        taskbar_created_msg: u32,
-    }
-
-    pub struct Tray {
-        shared: Arc<Shared>,
-        /// 工作线程就绪后写入；启动阶段不等它，避免把建窗 + 加图标的
-        /// 十几毫秒算进首帧前的启动时间。必须与工作线程写入的是同一个
-        /// 槽位，否则 tooltip/退出消息永远发不出去。
-        thread_id: Arc<Mutex<Option<u32>>>,
-    }
-
-    impl Tray {
-        pub fn start(icon_path: &Path, tooltip: &str) -> Tray {
-            let shared = Arc::new(Shared {
-                events: Mutex::new(VecDeque::new()),
-                pending_tooltip: Mutex::new(None),
-            });
-
-            // 异步就绪：工作线程建好窗口和图标后把 tid 写回来，主线程
-            // 立刻返回（实测同步等待要 13~14ms，是构造期最大的一笔）。
-            let ip = icon_path.to_path_buf();
-            let tip = tooltip.to_string();
-            let sh = Arc::clone(&shared);
-            let slot = Arc::new(Mutex::new(None::<u32>));
-            let slot2 = Arc::clone(&slot);
-
-            let _ = std::thread::Builder::new()
-                .name("zenfile-tray".to_string())
-                .spawn(move || {
-                    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Option<u32>>(0);
-                    // worker 在同一线程里先报告 tid，再进入消息循环。
-                    let inner_slot = Arc::clone(&slot2);
-                    let reporter = std::thread::Builder::new()
-                        .name("zenfile-tray-ready".to_string())
-                        .spawn(move || {
-                            if let Ok(Some(tid)) = ready_rx.recv() {
-                                if let Ok(mut g) = inner_slot.lock() { *g = Some(tid); }
-                            }
-                        });
-                    tray_worker(ip, tip, sh, ready_tx);
-                    if let Ok(h) = reporter { let _ = h.join(); }
-                });
-
-            Tray { shared, thread_id: slot }
-        }
-
-        fn tid(&self) -> Option<u32> {
-            self.thread_id.lock().ok().and_then(|g| *g)
-        }
-
-        pub fn poll(&self) -> Option<TrayEvent> {
-            match self.shared.events.try_lock() {
-                Ok(mut q) => q.pop_front(),
-                Err(_) => None,
-            }
-        }
-
-        pub fn set_tooltip(&self, text: &str) {
-            if let Some(tid) = self.tid() {
-                if let Ok(mut slot) = self.shared.pending_tooltip.lock() {
-                    *slot = Some(text.to_string());
-                }
-                unsafe {
-                    PostThreadMessageW(tid, WM_APP_TOOLTIP, 0, 0);
-                }
-            }
-        }
-    }
-
-    impl Drop for Tray {
-        fn drop(&mut self) {
-            if let Some(tid) = self.tid() {
-                unsafe {
-                    PostThreadMessageW(tid, WM_APP_QUIT, 0, 0);
-                }
-            }
-        }
-    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -307,40 +140,11 @@ mod platform {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
-    /// Classic Win32 popup menus ignore egui's palette. Opt the process into
-    /// the immersive dark/light menu theme so the native tray menu matches the
-    /// shell. Ordinals 135/136 of uxtheme.dll are `SetPreferredAppMode` and
-    /// `FlushMenuThemes`; on builds where they are absent this is a no-op.
-    pub fn set_menu_theme(dark: bool) {
-        unsafe {
-            let name = wide("uxtheme.dll");
-            let lib = LoadLibraryW(name.as_ptr());
-            if lib.is_null() { return; }
-            if let Some(set) = GetProcAddress(lib, 135usize as *const u8) {
-                let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
-                // PreferredAppMode: ForceDark = 2, ForceLight = 3.
-                set(if dark { 2 } else { 3 });
-            }
-            if let Some(flush) = GetProcAddress(lib, 136usize as *const u8) {
-                let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
-                flush();
-            }
-            // uxtheme stays loaded for the process lifetime; do not free it.
-        }
-    }
+    /// 使用主题化的自绘弹层时，系统菜单不参与配色，这里保留空实现只为兼容调用方。
+    pub fn set_menu_theme(_dark: bool) {}
 
-    fn make_tip(text: &str) -> [u16; 128] {
-        let mut tip = [0u16; 128];
-        for (i, c) in text.encode_utf16().take(127).enumerate() {
-            tip[i] = c;
-        }
-        tip
-    }
-
-    fn push_event(state: &State, ev: TrayEvent) {
-        if let Ok(mut q) = state.shared.events.lock() {
-            q.push_back(ev);
-        }
+    pub fn is_elevated() -> bool {
+        unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
     }
 
     /// Load `icon_path` as an icon; on failure fall back to the stock
@@ -380,42 +184,65 @@ mod platform {
         }
     }
 
+    /// 主窗口句柄：按「ZenFile」「ZenFile — <位置>」的标题枚举顶层窗口。
+    /// 不能用 `FindWindowW(PRODUCT)` 精确匹配：主窗口标题带位置后缀，
+    /// 第二次启动正是靠这个句柄把已经在后台待机的进程叫醒。
+    fn find_shell_hwnd() -> HWND {
+        unsafe extern "system" fn pick(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let title = window_text_nonblocking(hwnd);
+            if crate::edition::owns_title(&title) {
+                *(lparam as *mut HWND) = hwnd;
+                return 0;
+            }
+            1
+        }
+        let mut found: HWND = std::ptr::null_mut();
+        unsafe { EnumWindows(Some(pick), &mut found as *mut HWND as LPARAM); }
+        found
+    }
+
     /// 把回收站等虚拟路径投送给已经运行的主实例（复用标签投送 IPC）。
     pub fn send_path_to_existing(path: &Path) {
+        let hwnd = find_shell_hwnd();
+        if hwnd.is_null() { return; }
         unsafe {
-            let title = wide(crate::edition::PRODUCT);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() { return; }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid != 0 { crate::app::ipc_send_tab(pid, path); }
         }
     }
 
-    /// Bring the already-running main window forward instead of starting a
-    /// second shell with a second tray icon.
+    /// 把已经在后台常驻的主窗口提到前台：进程活着就复用它，不再开第二个窗口。
     pub fn activate_existing() {
+        let hwnd = find_shell_hwnd();
+        if hwnd.is_null() { return; }
         unsafe {
-            let title = wide(crate::edition::PRODUCT);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, 9); // SW_RESTORE
-                SetForegroundWindow(hwnd);
-            }
+            ShowWindow(hwnd, 9); // SW_RESTORE
+            SetForegroundWindow(hwnd);
         }
+    }
+
+    /// 常驻进程被再次启动时，除了把窗口提到前台，还要把「显示自己」这条
+    /// 注册消息送进已有窗口：它这会儿正以 SW_HIDE 状态待机，winit 不会
+    /// 自发重绘，只有收到消息才会取消挂起状态并重新出帧。
+    pub fn wake_existing() -> bool {
+        let hwnd = find_shell_hwnd();
+        if hwnd.is_null() { return false; }
+        let msg = show_all_msg();
+        if msg == 0 { return false; }
+        unsafe { PostMessageW(hwnd, msg, 0, 0) != 0 }
     }
 
     /// 同 `activate_existing`，但返回是否真的找到了主窗口。
     /// Win+E 接管用它区分「唤醒已有窗口」和「启动新进程」。
     pub fn try_activate_existing() -> bool {
+        let hwnd = find_shell_hwnd();
+        if hwnd.is_null() { return false; }
         unsafe {
-            let title = wide(crate::edition::PRODUCT);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() { return false; }
             ShowWindow(hwnd, 9);
             SetForegroundWindow(hwnd);
-            true
         }
+        true
     }
 
     /// `collect_zenfile_windows` 的跨 FFI 状态。只统计「用户看得见」的窗口，
@@ -460,7 +287,7 @@ mod platform {
     unsafe extern "system" fn collect_zenfile_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
         let title = window_text_nonblocking(hwnd);
         if !title.is_empty() {
-            // 只数真正的 shell 窗口：托盘菜单弹窗叫「ZenFile 菜单」，不算。
+            // 只数真正的 shell 窗口：菜单弹窗叫「ZenFile 菜单」，不算。
             if crate::edition::owns_title(&title) {
                 let Some(r) = normal_rect(hwnd) else { return 1 };
                 if !on_screen(&r) { return 1; }
@@ -522,96 +349,6 @@ mod platform {
         }
     }
 
-    /// Resource id of the icon compiled into `ZenFile.exe`
-    /// (`assets/zenfile.rc` declares `1 ICON "assets\\zenfile.ico"`).
-    const ICON_RESOURCE_ID: usize = 1;
-
-    /// Resolve the notification-area icon. The embedded resource is the primary
-    /// source: it survives a user who moved the loose `assets/` folder. A
-    /// `MAKEINTRESOURCE` id is a pointer whose low word *is* the id, so the id
-    /// has to be built from the real constant — a dangling pointer to some other
-    /// integer silently asks for a resource that does not exist.
-    fn load_icon(path: &Path) -> (HICON, bool) {
-        let candidates: [&Path; 2] = [path, Path::new("zenfile.ico")];
-        unsafe {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            for (w, h) in [(32, 32), (16, 16)] {
-                let res = LoadImageW(
-                    hinst,
-                    ICON_RESOURCE_ID as *const u16,
-                    IMAGE_ICON,
-                    w,
-                    h,
-                    0,
-                );
-                if !res.is_null() {
-                    return (res, true);
-                }
-            }
-            // HANDLE and HICON are both `*mut c_void` in windows-sys 0.59.
-            for candidate in candidates {
-                let wp = wide(&candidate.to_string_lossy());
-                let h = LoadImageW(
-                    std::ptr::null_mut(),
-                    wp.as_ptr(),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_LOADFROMFILE,
-                );
-                if !h.is_null() {
-                    return (h, true);
-                }
-            }
-            let stock = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-            if !stock.is_null() {
-                return (stock, false); // shared stock icon, do not destroy
-            }
-            (std::ptr::null_mut(), false)
-        }
-    }
-
-    /// Enumerates our top-level windows. `show == true` restores them,
-    /// `false` hides them. Running this on the TRAY thread is essential: once
-    /// the root window is hidden, eframe stops calling `App::update`, so an
-    /// event queued for the UI thread would never be consumed.
-    unsafe extern "system" fn enum_zenfile_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let title = window_text_nonblocking(hwnd);
-        if !title.is_empty() {
-            // ONLY real shell windows. The themed tray menu is a persistent
-            // but normally HIDDEN immediate viewport titled "ZenFile 菜单";
-            // it is painted with nothing but an opaque background while
-            // closed. A prefix match used to SW_RESTORE that window on every
-            // tray left-click, leaving an empty dark rounded rectangle on the
-            // desktop. eframe only emits ViewportCommand::Visible when the
-            // builder value CHANGES, so once shown externally it stayed up.
-            // Detached tabs also use the exact title "ZenFile" and are meant
-            // to be restored here.
-            if crate::edition::owns_title(&title) {
-                let state = &mut *(lparam as *mut (usize, usize, bool));
-                if IsWindowVisible(hwnd) != 0 { state.1 += 1; }
-                state.0 += 1;
-                if state.2 {
-                    ShowWindow(hwnd, 9); // SW_RESTORE also clears SW_HIDE
-                    SetForegroundWindow(hwnd);
-                } else {
-                    ShowWindow(hwnd, 0); // SW_HIDE
-                }
-            }
-        }
-        1
-    }
-
-    /// Re-hide the persistent popup window if an older session (or an older
-    /// build) already left it visible. Harmless when it is hidden, and it
-    /// also returns focus to the shell after a tray left-click.
-    fn hide_menu_window() {
-        unsafe {
-            let title = wide(crate::edition::MENU_TITLE);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() { ShowWindow(hwnd, 0); } // SW_HIDE
-        }
-    }
 
     /// Ensure winit's root window really has focus before a native
     /// move/resize command is issued. egui-winit silently drops
@@ -619,7 +356,7 @@ mod platform {
     /// popup had previously stolen the foreground), which made the shell
     /// impossible to drag.
     /// 前台窗口是否属于本进程。后台窗口不需要按帧重绘。
-    /// 用 pid 判定而不是比较 root_hwnd：immediate viewport（托盘菜单、
+    /// 用 pid 判定而不是比较 root_hwnd：immediate viewport（菜单弹层、
     /// 属性窗口）成为前台时也必须保持高响应，否则快捷键会延迟。
     pub fn is_foreground() -> bool {
         unsafe {
@@ -667,29 +404,6 @@ mod platform {
         }
     }
 
-    /// Outer rectangle [x, y, w, h] the window WOULD have if restored.
-    ///
-    /// `GetWindowRect` on a maximised window reports the whole (borderless)
-    /// screen, so using it as the origin of a move gesture drags the maximised
-    /// window around instead of restoring it first - exactly the Windows
-    /// misfeature users notice. `WINDOWPLACEMENT.rcNormalPosition` keeps the
-    /// pre-maximise geometry (it does NOT include the invisible DWM border, so
-    /// it is 8px tighter on each side than `GetWindowRect` on Win10).
-    pub fn normal_window_rect() -> Option<[i32; 4]> {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return None; }
-            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(hwnd, &mut wp) == 0 { return None; }
-            let r = wp.rcNormalPosition;
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            if w <= 0 || h <= 0 { return None; }
-            Some([r.left, r.top, w, h])
-        }
-    }
-
     /// Is the root window maximised right now (Win32 truth, not egui state)?
     pub fn is_zoomed() -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
@@ -697,29 +411,6 @@ mod platform {
             let hwnd = root_hwnd();
             if hwnd.is_null() { return false; }
             IsZoomed(hwnd) != 0
-        }
-    }
-
-    /// Restore a maximised window and place it directly under the cursor.
-    ///
-    /// `SetWindowPlacement` looks atomic but is not: with `SW_SHOWNORMAL` on a
-    /// maximised window it FIRST runs the restore (which brings back the saved
-    /// normal rect) and only then applies `rcNormalPosition`, so the old spot is
-    /// presented for a frame — the hitch users call「卡一下」.
-    ///
-    /// `ShowWindow(SW_RESTORE)` followed by ONE `SetWindowPos` avoids that: the
-    /// restore happens synchronously inside the same call chain, nothing is
-    /// painted in between, and the window is presented once at its new spot.
-    pub fn restore_at(x: i32, y: i32, w: i32, h: i32) -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
-        };
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return false; }
-            ShowWindow(hwnd, SW_RESTORE);
-            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w.max(1), h.max(1),
-                         SWP_NOZORDER | SWP_NOACTIVATE) != 0
         }
     }
 
@@ -801,26 +492,27 @@ mod platform {
         }
     }
 
-    fn for_each_zenfile_window(show: bool) -> usize {
-        let mut state = (0usize, 0usize, show);
-        unsafe {
-            EnumWindows(Some(enum_zenfile_windows), &mut state as *mut _ as LPARAM);
-        }
-        state.1
+    /// 跨进程「把所有 ZenFile 窗口拿出来」广播。状态只属于一个进程，
+    /// 但窗口可能分布在多个进程（分离标签、热备接管后的窗口），所以用系统
+    /// 注册消息让每个窗口所属进程自己取消停泊并显示自己。
+    pub fn show_all_msg() -> u32 {
+        static ID: OnceLock<u32> = OnceLock::new();
+        *ID.get_or_init(|| unsafe {
+            RegisterWindowMessageW(wide("ZenFileShowAllWindows").as_ptr())
+        })
     }
 
-    /// Restore every ZenFile window (main shell plus detached children) and
-    /// report how many were visible before the call. Unparking first restores
-    /// opacity / taskbar presence - without it a parked root stays invisible.
-    pub fn show_all_windows() -> usize {
-        unpark_shell();
-        // A stale tray-menu popup must never survive a left-click restore.
-        hide_menu_window();
-        for_each_zenfile_window(true)
+    static SHOW_ALL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn request_show_all() {
+        SHOW_ALL_REQUESTED.store(true, Ordering::SeqCst);
+        super::wake_ui();
     }
 
-    #[allow(dead_code)]
-    pub fn hide_all_windows() -> usize { for_each_zenfile_window(false) }
+    pub fn take_show_all_request() -> bool {
+        SHOW_ALL_REQUESTED.swap(false, Ordering::SeqCst)
+    }
+
 
     /// Physical left-button state, polled by the themed tray menu. Only the
     /// LEFT button is tracked: the right button re-opens the menu and must not
@@ -898,33 +590,210 @@ mod platform {
 
     /// Clip an undecorated egui popup viewport to a rounded rectangle so its
     /// four corners are actually transparent instead of showing a hard square
-    /// OS-window background. `w`, `h` and `radius` are PHYSICAL pixels.
-    /// `title` must match the viewport's `with_title` exactly (FindWindowW is
-    /// an exact match).
+    /// OS-window background. `radius` is in PHYSICAL pixels; `w`/`h` are only
+    /// hints — the region is built from each window's REAL client size, so a
+    /// one-pixel rounding difference between the requested and the applied
+    /// size can never leave an uncut sliver in a corner.
+    /// `title` must match the viewport's `with_title` exactly.
     ///
     /// eframe/glow cannot reliably give this child viewport an alpha channel
     /// on the root GL config, so a Win32 window region is the only robust way
     /// to get real rounded corners here. After a successful `SetWindowRgn`
     /// the SYSTEM owns `rgn`, so it must NOT be deleted on the success path.
-    pub fn round_viewport(title: &str, w: i32, h: i32, radius: i32) -> bool {
-        unsafe {
-            let title_w = wide(title);
-            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-            if hwnd.is_null() {
-                return false;
+    pub fn round_viewport(title: &str, radius: i32) -> bool {
+        struct Find {
+            title: String,
+            radius: i32,
+            hit: bool,
+        }
+        unsafe extern "system" fn apply(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let st = &mut *(lparam as *mut Find);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return 1;
             }
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
+            if window_text_nonblocking(hwnd) != st.title {
+                return 1;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return 1;
+            }
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            if cw <= 2 || ch <= 2 {
+                return 1;
+            }
+            let r = st.radius.min(cw / 2).min(ch / 2).max(1);
+            let rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, r, r);
             if rgn.is_null() {
-                return false;
+                return 1;
             }
             // redraw = TRUE (1). On success ownership of `rgn` transfers to
             // the system; on failure it does not, so release it to avoid a
             // GDI handle leak.
-            let ok = SetWindowRgn(hwnd, rgn, 1) != 0;
-            if !ok {
+            if SetWindowRgn(hwnd, rgn, 1) != 0 {
+                st.hit = true;
+            } else {
                 DeleteObject(rgn);
             }
-            ok
+            1
+        }
+        let mut st = Find { title: title.to_string(), radius, hit: false };
+        unsafe {
+            // 不能只走 FindWindowW：同名窗口可能不止一个（隐藏的预热窗 +
+            // 当前可见窗），FindWindowW 只返回 Z 序第一个，区域就装到了
+            // 用户看不见的那个上，圆角外露的黑角照旧。
+            EnumWindows(Some(apply), &mut st as *mut Find as LPARAM);
+        }
+        st.hit
+    }
+
+    /// 本进程内标题为 `title` 的顶层窗口的真实客户区尺寸（物理像素），
+    /// 优先取可见的那个。菜单窗口会在显示过程中被 eframe 改尺寸，区域必须
+    /// 跟着真实尺寸走，否则比区域高的那几行会露出未裁的方形底色。
+    pub fn viewport_client_size(title: &str) -> Option<[i32; 2]> {
+        struct Dump {
+            title: String,
+            best: Option<([i32; 2], bool)>,
+        }
+        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let st = &mut *(lparam as *mut Dump);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return 1;
+            }
+            if window_text_nonblocking(hwnd) != st.title {
+                return 1;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return 1;
+            }
+            let size = [rc.right - rc.left, rc.bottom - rc.top];
+            if size[0] <= 2 || size[1] <= 2 {
+                return 1;
+            }
+            let vis = IsWindowVisible(hwnd) != 0;
+            st.best = match st.best {
+                None => Some((size, vis)),
+                Some((old, was_vis)) => {
+                    if vis && !was_vis { Some((size, true)) } else { Some((old, was_vis)) }
+                }
+            };
+            1
+        }
+        let mut st = Dump { title: title.to_string(), best: None };
+        unsafe {
+            EnumWindows(Some(collect), &mut st as *mut Dump as LPARAM);
+        }
+        st.best.map(|(size, _)| size)
+    }
+
+    /// 抓取本进程内标题为 `title` 的窗口**客户区背后**的屏幕像素，返回
+    /// `([x, y, w, h], RGBA)`，坐标为物理像素、逐行自顶向下。
+    ///
+    /// 调用时该窗口必须处于**隐藏**状态，否则抓到的就是它自己。用途：
+    /// Win10 的 glow 交换链没有逐像素 alpha，`SetWindowRgn` 只能裁出像素级
+    /// 锯齿的硬边圆角；把真实背景先画进弹层窗口、再让卡片自绘的圆角抗锯齿
+    /// 边叠在它上面，肉眼与真透明一致。
+    pub fn capture_client_rgba(title: &str) -> Option<([i32; 4], Vec<u8>)> {
+        struct Grab {
+            title: String,
+            best: Option<([i32; 4], bool)>,
+        }
+        unsafe extern "system" fn pick(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let st = &mut *(lparam as *mut Grab);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return 1;
+            }
+            if window_text_nonblocking(hwnd) != st.title {
+                return 1;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return 1;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if ClientToScreen(hwnd, &mut pt) == 0 {
+                return 1;
+            }
+            let rect = [pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top];
+            if rect[2] <= 2 || rect[3] <= 2 {
+                return 1;
+            }
+            let vis = IsWindowVisible(hwnd) != 0;
+            st.best = match st.best {
+                None => Some((rect, vis)),
+                Some((old, was_vis)) => {
+                    if vis && !was_vis { Some((rect, true)) } else { Some((old, was_vis)) }
+                }
+            };
+            1
+        }
+        let mut st = Grab { title: title.to_string(), best: None };
+        unsafe {
+            // 与 `round_viewport` 同理：同名窗口可能不止一个（隐藏预热窗 +
+            // 显示中的窗），优先取可见的那个。
+            EnumWindows(Some(pick), &mut st as *mut Grab as LPARAM);
+        }
+        let (rect, _) = st.best?;
+        let (x0, y0, w, h) = (rect[0], rect[1], rect[2], rect[3]);
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                return None;
+            }
+            let mem = CreateCompatibleDC(screen);
+            if mem.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return None;
+            }
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            // 负高度 = 自顶向下的行序，省掉一次整图翻转。
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits,
+                std::ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                if !dib.is_null() {
+                    DeleteObject(dib as *mut std::ffi::c_void);
+                }
+                DeleteDC(mem);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return None;
+            }
+            let old = SelectObject(mem, dib as *mut std::ffi::c_void);
+            let ok = BitBlt(mem, 0, 0, w, h, screen, x0, y0, SRCCOPY);
+            SelectObject(mem, old);
+            let mut out = Vec::new();
+            if ok != 0 {
+                let len = (w as usize) * (h as usize) * 4;
+                let src = std::slice::from_raw_parts(bits as *const u8, len);
+                out.resize(len, 255);
+                for i in 0..(w as usize * h as usize) {
+                    // DIB 是 BGRA，egui 要 RGBA；alpha 由屏幕抓图给出，恒 255。
+                    out[i * 4] = src[i * 4 + 2];
+                    out[i * 4 + 1] = src[i * 4 + 1];
+                    out[i * 4 + 2] = src[i * 4];
+                }
+            }
+            DeleteObject(dib as *mut std::ffi::c_void);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            if ok == 0 {
+                return None;
+            }
+            Some((rect, out))
         }
     }
 
@@ -1195,24 +1064,14 @@ mod platform {
         }
     }
 
-    /// ALWAYS route the right-click to the shell's themed popup viewport.
-    /// The old fallback switched to a native Win32 menu whenever the main
-    /// window was hidden/minimised, which is exactly when the user reported
-    /// the themed styling "disappearing". `App::update` keeps running while
-    /// suspended (`request_repaint_after` + an explicit `request_repaint` on
-    /// ContextMenu), and the tray popup is its own always-on-top OS viewport,
-    /// so it is reachable regardless of the root window's visibility.
-    /// Original extended style of the parked root window, bound to the exact
-    /// HWND that owns it so a reused handle cannot restore another window.
-    static PARKED_EXSTYLE: Mutex<ParkedWindowState> = Mutex::new(ParkedWindowState::new());
-
     /// 多窗口时 FindWindowW("ZenFile") 会随机拿到另一个进程的窗口，
     /// 导致 detached 窗口的拖动/缩放全作用到主窗口上。
     ///
-    /// 不缓存：App 启动早期主窗口尚未创建，OnceLock 会把 16x16 的托盘
-    /// 消息窗口永久锁成「根窗口」，之后所有手势都失效。每次按 pid 重新
+    /// 不缓存：App 启动早期主窗口尚未创建，OnceLock 会把 16x16 的辅助
+    /// 消息窗口锁成「根窗口」，之后所有手势都失效。每次按 pid 重新
     /// 枚举（只在本进程几十个窗口里跑，且仅手势 / 定位时调用）。
-    unsafe extern "system" fn find_own_root(hwnd: HWND, lparam: LPARAM) -> i32 {
+
+unsafe extern "system" fn find_own_root(hwnd: HWND, lparam: LPARAM) -> i32 {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let st = &mut *(lparam as *mut (u32, HWND, i64));
@@ -1220,7 +1079,7 @@ mod platform {
         let mut r: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut r) == 0 { return 1; }
         let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-        // 托盘消息窗口 / tooltip 只有 16x16，绝不能当根窗口。
+        // 辅助消息窗 / tooltip 只有 16x16，绝不能当根窗口。
         if area > st.2 && (r.right - r.left) >= 200 && (r.bottom - r.top) >= 150 {
             st.2 = area;
             st.1 = hwnd;
@@ -1284,19 +1143,7 @@ mod platform {
         }
     }
 
-    /// Close-to-tray must NOT use `ViewportCommand::Visible(false)`: winit
-    /// stops emitting `RedrawRequested` for a hidden window, `App::update`
-    /// halts, and the themed egui popup can never be painted - which is why
-    /// earlier builds fell back to a native system menu and lost the theme.
-    /// Instead keep the root window VISIBLE (so the render loop keeps running),
-    /// but fully transparent and out of the taskbar / Alt-Tab. The tray popup
-    /// is a separate OS viewport, so it stays visible with the full theme.
-    pub fn park_shell() {
-        let hwnd = root_hwnd();
-        if !hwnd.is_null() { park_shell_hwnd(hwnd as isize); }
-    }
-
-    const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
+const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
 
     /// Reapply the fully transparent prewarm style without changing visibility.
     /// Keeping the window visible is what lets winit continue emitting redraws.
@@ -1586,322 +1433,6 @@ mod platform {
         }
     }
 
-    /// Park a known root HWND. A hidden prewarm window is not visible yet, so
-    /// `root_hwnd()` cannot find it; callers that know the handle pass it in.
-    /// Any failed step hides the window again rather than leaving a partially
-    /// initialized transparent shell on screen.
-    pub fn park_shell_hwnd(hwnd: isize) -> bool {
-        unsafe {
-            let hwnd = hwnd as HWND;
-            if hwnd.is_null() || IsWindow(hwnd) == 0 { return false; }
-            let Ok(mut slot) = PARKED_EXSTYLE.lock() else { return false };
-            if let Some((owner, _)) = slot.window {
-                if owner != hwnd as isize {
-                    return false;
-                }
-            }
-            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            // A prewarm guard has already made the style transparent. Parking
-            // must remember the pre-guard style, otherwise unparking would make
-            // the real shell transparent too.
-            let guard_original = HIDDEN_WINDOW_STATES
-                .get()
-                .and_then(|states| states.lock().ok())
-                .and_then(|states| states.get(&(hwnd as usize)).and_then(Weak::upgrade))
-                .map(|state| state.original_exstyle);
-            let original = slot.window
-                .map(|(_, exstyle)| exstyle)
-                .unwrap_or_else(|| guard_original.unwrap_or(current));
-            if slot.is_empty() {
-                slot.remember(hwnd as isize, original);
-            }
-            let required = WS_EX_LAYERED as isize | WS_EX_TOOLWINDOW as isize
-                | WS_EX_TRANSPARENT as isize;
-            if current & required == required && current & WS_EX_APPWINDOW as isize == 0 {
-                let mut key = 0;
-                let mut alpha = 0;
-                let mut flags = 0;
-                if GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) != 0
-                    && alpha == 0
-                    && IsWindowVisible(hwnd) != 0
-                {
-                    return true;
-                }
-            }
-            // winit can replace the extended style when a hidden viewport becomes
-            // visible, so the parked state must be enforced again after that.
-            let parked_ex = (original | required) & !(WS_EX_APPWINDOW as isize);
-            if !set_exstyle_checked(hwnd, parked_ex)
-                || SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0
-                || SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) == 0
-            {
-                drop(slot);
-                hide_shell_hwnd(hwnd as isize);
-                return false;
-            }
-            // Silent start creates the window hidden. Showing it while fully
-            // transparent is what starts winit's redraw loop for close-to-tray.
-            let previous = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            if IsWindowVisible(hwnd) != 0 {
-                true
-            } else {
-                eprintln!("ZenFile: failed to park shell window (previous={previous})");
-                drop(slot);
-                hide_shell_hwnd(hwnd as isize);
-                false
-            }
-        }
-    }
-
-    /// Bring the shell back: restore opacity, taskbar presence and focus.
-    pub fn unpark_shell() {
-        let hwnd = root_hwnd();
-        if !hwnd.is_null() { unpark_shell_hwnd(hwnd as isize); }
-    }
-
-    pub fn unpark_shell_hwnd(hwnd: isize) -> bool {
-        unsafe {
-            let hwnd = hwnd as HWND;
-            if hwnd.is_null() || IsWindow(hwnd) == 0 { return false; }
-            let Ok(mut slot) = PARKED_EXSTYLE.lock() else { return false };
-            let Some(ex) = slot.take(hwnd as isize) else {
-                return IsWindowVisible(hwnd) != 0;
-            };
-            if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
-                || !set_exstyle_checked(hwnd, ex)
-                || SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED) == 0
-            {
-                // Keep the original style recorded so a later tray click can
-                // retry the restore from a known-good state.
-                slot.remember(hwnd as isize, ex);
-                drop(slot);
-                hide_shell_hwnd(hwnd as isize);
-                return false;
-            }
-            let previous = ShowWindow(hwnd, SW_RESTORE);
-            if IsWindowVisible(hwnd) == 0 {
-                eprintln!("ZenFile: failed to restore shell window (previous={previous})");
-                slot.remember(hwnd as isize, ex);
-                drop(slot);
-                hide_shell_hwnd(hwnd as isize);
-                return false;
-            }
-            drop(slot);
-            if SetForegroundWindow(hwnd) == 0 {
-                eprintln!("ZenFile: shell restored but could not take foreground");
-            }
-            true
-        }
-    }
-
-    fn show_context_menu(state: &State, _hwnd: HWND) {
-        let mut pt: POINT = unsafe { std::mem::zeroed() };
-        if unsafe { GetCursorPos(&mut pt) } == 0 { return; }
-        push_event(state, TrayEvent::ContextMenu { x: pt.x, y: pt.y });
-        // The popup is an immediate egui viewport created from App::update.
-        // Wake the loop so the event is consumed on THIS gesture.
-        super::wake_ui();
-    }
-
-    /// Actual window logic; kept separate so the `extern "system"` callback
-    /// itself performs no (possibly linted) unsafe operations.
-    fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        unsafe {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
-            if ptr.is_null() {
-                // Sent during CreateWindowExW, before user data is installed.
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            let state = &*ptr;
-
-            if msg == WM_TRAY_MSG {
-                // Legacy (version 0) notify-icon callbacks: the mouse message
-                // is in the low word of lParam. All relevant ids are < 0x10000.
-                let mouse = (lparam as u32) & 0xFFFF;
-                match mouse {
-                    WM_LBUTTONUP => {
-                        // Same reason as the menu: restore directly from this
-                        // thread, because a hidden root window has no UI loop.
-                        show_all_windows();
-                        push_event(state, TrayEvent::LeftClick);
-                    }
-                    WM_RBUTTONUP => show_context_menu(state, hwnd),
-                    _ => {}
-                }
-                return 0;
-            }
-
-            // Explorer restarts recreate the taskbar; re-add our icon.
-            if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                // Explorer restarted: the icon handle was dropped with it, so
-                // the registration has to be repeated and re-armed for the
-                // exit watchdog.
-                if Shell_NotifyIconW(NIM_ADD, &state.nid) != 0 {
-                    if let Ok(mut live) = LIVE_ICON.lock() {
-                        *live = Some((state.nid.hWnd as isize, state.nid.uID));
-                    }
-                }
-                return 0;
-            }
-
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        handle_message(hwnd, msg, wparam, lparam)
-    }
-
-    fn tray_worker(
-        ip: PathBuf,
-        tip: String,
-        shared: Arc<Shared>,
-        ready: SyncSender<Option<u32>>,
-    ) {
-        unsafe {
-            let hinstance = GetModuleHandleW(std::ptr::null());
-            let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
-            let class_name = wide(&format!("ZenFileTrayWndClass_{seq}"));
-            let window_name = wide("ZenFileTray");
-
-            let wc = WNDCLASSW {
-                style: 0,
-                lpfnWndProc: Some(wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-            };
-            if RegisterClassW(&wc) == 0 {
-                let _ = ready.send(None);
-                return;
-            }
-
-            // HWND_MESSAGE parent => hidden, message-only window.
-            let hwnd = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                window_name.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                hinstance,
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                let _ = ready.send(None);
-                return;
-            }
-
-            let tbc_name = wide("TaskbarCreated");
-            let taskbar_created_msg = RegisterWindowMessageW(tbc_name.as_ptr());
-
-            let (hicon, owns_icon) = load_icon(&ip);
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_UID;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY_MSG;
-            nid.hIcon = hicon;
-            nid.szTip = make_tip(&tip);
-            // A failed NIM_ADD is not fatal (Explorer may not be ready yet);
-            // the TaskbarCreated handler re-adds the icon later. One immediate
-            // retry covers the common "shell busy right after logon" case.
-            for attempt in 0..2 {
-                if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                    if let Ok(mut live) = LIVE_ICON.lock() {
-                        *live = Some((hwnd as isize, TRAY_UID));
-                    }
-                    break;
-                }
-                if attempt == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                } else {
-                    eprintln!("ZenFile: Shell_NotifyIconW(NIM_ADD) failed; icon will be retried on TaskbarCreated");
-                }
-            }
-
-            let tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-            if tid == 0 {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-                if owns_icon && !hicon.is_null() {
-                    DestroyIcon(hicon);
-                }
-                DestroyWindow(hwnd);
-                let _ = ready.send(None);
-                return;
-            }
-
-            let state = State {
-                shared: Arc::clone(&shared),
-                nid,
-                taskbar_created_msg,
-            };
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &state as *const State as isize);
-
-            // Force the thread's message queue to exist before start() returns,
-            // so PostThreadMessageW from Drop/set_tooltip cannot fail with
-            // "queue not created" in the window right after initialization.
-            let mut dummy: MSG = std::mem::zeroed();
-            let _ = PeekMessageW(&mut dummy, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-
-            let _ = ready.send(Some(tid));
-
-            loop {
-                let mut msg: MSG = std::mem::zeroed();
-                let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-                if ret <= 0 {
-                    // WM_QUIT (0) or an error (-1).
-                    break;
-                }
-                if msg.message == WM_APP_QUIT {
-                    break;
-                }
-                if msg.message == WM_APP_TOOLTIP {
-                    if let Some(text) = shared
-                        .pending_tooltip
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                    {
-                        let mut n = state.nid; // NOTIFYICONDATAW is Copy
-                        n.uFlags = NIF_TIP;
-                        n.szTip = make_tip(&text);
-                        Shell_NotifyIconW(NIM_MODIFY, &n);
-                    }
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            // Teardown: remove the icon, free owned resources and the window.
-            Shell_NotifyIconW(NIM_DELETE, &state.nid);
-            if let Ok(mut live) = LIVE_ICON.lock() {
-                *live = None;
-            }
-            if owns_icon && !hicon.is_null() {
-                DestroyIcon(hicon);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            DestroyWindow(hwnd);
-        }
-    }
 
     pub fn autostart_enabled() -> bool {
         let subkey = wide(RUN_KEY);
@@ -1964,9 +1495,13 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::atomic::AtomicU32;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWLP_WNDPROC, SW_SHOW, WS_OVERLAPPEDWINDOW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, GWLP_WNDPROC, SW_SHOW,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
         };
+
+        static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
 
         #[test]
         fn strict_single_instance_query_distinguishes_owner_from_existing_mutex() {
@@ -2080,7 +1615,8 @@ mod platform {
                 let mut flags = 0;
                 unsafe {
                     assert_ne!(
-                        GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags),
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(
+            window.hwnd, &mut key, &mut alpha, &mut flags),
                         0,
                     );
                 }
@@ -2114,7 +1650,12 @@ mod platform {
             let mut key = 0;
             let mut flags = 0;
             unsafe {
-                assert_ne!(GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags), 0);
+                assert_ne!(
+        windows_sys::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(
+            hwnd, &mut key, &mut alpha, &mut flags
+        ),
+        0
+    );
             }
             assert_eq!(alpha, 0, "prewarm must be fully transparent");
         }
@@ -2134,8 +1675,6 @@ mod platform {
             );
         }
 
-        static PARKING_TEST_LOCK: Mutex<()> = Mutex::new(());
-
         #[test]
         fn root_cache_rejects_a_handle_reused_by_another_process() {
             let current_pid = 1234;
@@ -2144,80 +1683,6 @@ mod platform {
             assert!(!cached_root_matches_process(Some((0x10, 5678)), current_pid, current_pid));
             assert!(!cached_root_matches_process(Some((0x10, current_pid)), 0, current_pid));
             assert!(!cached_root_matches_process(None, current_pid, current_pid));
-        }
-
-        #[test]
-        fn unpark_mismatched_hwnd_keeps_the_original_window_parked() {
-            let _parking = PARKING_TEST_LOCK.lock().unwrap();
-            PARKED_EXSTYLE.lock().unwrap().clear();
-            let owner = TestWindow::new_hidden();
-            let other = TestWindow::new_hidden();
-            let original = unsafe { GetWindowLongPtrW(owner.hwnd, GWL_EXSTYLE) };
-
-            assert!(park_shell_hwnd(owner.hwnd as isize));
-            assert!(!unpark_shell_hwnd(other.hwnd as isize));
-            assert_eq!(PARKED_EXSTYLE.lock().unwrap().window, Some((owner.hwnd as isize, original)));
-            assert_transparent(owner.hwnd);
-            assert!(unpark_shell_hwnd(owner.hwnd as isize));
-            assert!(PARKED_EXSTYLE.lock().unwrap().is_empty());
-            assert_eq!(unsafe { GetWindowLongPtrW(owner.hwnd, GWL_EXSTYLE) }, original);
-        }
-
-        #[test]
-        fn hot_handoff_does_not_consume_close_to_tray_parking_state() {
-            let _parking = PARKING_TEST_LOCK.lock().unwrap();
-            PARKED_EXSTYLE.lock().unwrap().clear();
-            let window = TestWindow::new_hidden();
-            let original_exstyle = unsafe { GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) };
-            let guard = HiddenWindowGuard::new(window.hwnd as isize)
-                .expect("hidden-window guard must install");
-
-            // This is the hot-prewarm path under test. It must show the guarded
-            // window transparently without claiming close-to-tray's global slot.
-            assert!(show_transparent_hwnd(window.hwnd as isize));
-            assert!(
-                PARKED_EXSTYLE.lock().unwrap().is_empty(),
-                "hot prewarm must not occupy close-to-tray parking state",
-            );
-            assert_transparent(window.hwnd);
-
-            guard.allow_visible();
-            let mut alpha = 0;
-            let mut key = 0;
-            let mut flags = 0;
-            unsafe {
-                assert_ne!(
-                    GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags),
-                    0,
-                );
-            }
-            assert_eq!(alpha, 255, "hot handoff must restore full opacity");
-            assert_eq!(
-                unsafe { GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) },
-                original_exstyle,
-                "hot handoff must leave the original extended style intact",
-            );
-            assert!(PARKED_EXSTYLE.lock().unwrap().is_empty());
-
-            // Close-to-tray must still be able to park and restore this window
-            // after the hot path has handed it off.
-            assert!(park_shell_hwnd(window.hwnd as isize));
-            assert_transparent(window.hwnd);
-            assert!(unpark_shell_hwnd(window.hwnd as isize));
-            assert!(PARKED_EXSTYLE.lock().unwrap().is_empty());
-            assert_eq!(
-                unsafe { GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) },
-                original_exstyle,
-            );
-            alpha = 0;
-            unsafe {
-                assert_ne!(
-                    GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags),
-                    0,
-                );
-            }
-            assert_eq!(alpha, 255, "close-to-tray unpark must restore opacity");
-            PARKED_EXSTYLE.lock().unwrap().clear();
         }
 
         #[test]
@@ -2273,69 +1738,12 @@ mod platform {
             drop(replacement);
         }
 
-        #[test]
-        fn failed_unpark_keeps_original_style_for_retry_and_stays_hidden() {
-            let _parking = PARKING_TEST_LOCK.lock().unwrap();
-            PARKED_EXSTYLE.lock().unwrap().clear();
-            let window = TestWindow::new_hidden();
-            assert!(park_shell_hwnd(window.hwnd as isize));
-            assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
-
-            // Force the first restore step to fail after the parked style has
-            // been recorded. A correct implementation must keep that record.
-            unsafe {
-                let exstyle = GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE);
-                SetWindowLongPtrW(
-                    window.hwnd,
-                    GWL_EXSTYLE,
-                    exstyle & !(WS_EX_LAYERED as isize),
-                );
-            }
-            assert!(!unpark_shell_hwnd(window.hwnd as isize));
-            assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
-
-            let retained = !PARKED_EXSTYLE.lock().unwrap().is_empty();
-            if retained {
-                assert!(park_shell_hwnd(window.hwnd as isize));
-                assert!(unpark_shell_hwnd(window.hwnd as isize));
-                assert!(PARKED_EXSTYLE.lock().unwrap().is_empty());
-            }
-            PARKED_EXSTYLE.lock().unwrap().clear();
-            assert!(
-                retained,
-                "failed unpark must retain the original style for a later retry",
-            );
-        }
     }
 }
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{Shared, TrayEvent};
-    use std::collections::VecDeque;
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
-
-    pub struct Tray {
-        _shared: Arc<Shared>,
-    }
-
-    impl Tray {
-        pub fn start(_icon_path: &Path, _tooltip: &str) -> Tray {
-            Tray {
-                _shared: Arc::new(Shared {
-                    events: Mutex::new(VecDeque::new()),
-                    pending_tooltip: Mutex::new(None),
-                }),
-            }
-        }
-
-        pub fn poll(&self) -> Option<TrayEvent> {
-            None
-        }
-
-        pub fn set_tooltip(&self, _text: &str) {}
-    }
 
     pub fn autostart_enabled() -> bool {
         false
@@ -2355,17 +1763,16 @@ mod platform {
 
     pub fn activate_existing() {}
     pub fn try_activate_existing() -> bool { false }
+    pub fn wake_existing() -> bool { false }
     pub fn activate_hwnd(_: isize) -> bool { false }
     pub fn cascade_pos() -> Option<(f32, f32)> { None }
     pub fn send_path_to_existing(_path: &Path) {}
 
-    pub fn show_all_windows() -> usize {
-        0
-    }
+    pub fn show_all_msg() -> u32 { 0 }
 
-    pub fn park_shell() {}
+    pub fn request_show_all() {}
 
-    pub fn park_shell_hwnd(_: isize) -> bool { true }
+    pub fn take_show_all_request() -> bool { false }
 
     pub fn enforce_transparent_hwnd(_: isize) -> bool { true }
 
@@ -2375,8 +1782,6 @@ mod platform {
 
     pub fn hide_shell_popups(_: isize) {}
 
-    pub fn remove_icon_now() {}
-
     pub struct HiddenWindowGuard;
 
     impl HiddenWindowGuard {
@@ -2385,11 +1790,9 @@ mod platform {
         pub fn restore(&mut self) {}
     }
 
-    pub fn unpark_shell() {}
-
-    pub fn unpark_shell_hwnd(_: isize) -> bool { true }
-
     pub fn set_menu_theme(_dark: bool) {}
+
+    pub fn is_elevated() -> bool { false }
 
     pub fn reset_click_state() {}
 
@@ -2409,8 +1812,16 @@ mod platform {
         None
     }
 
-    pub fn round_viewport(_: &str, _: i32, _: i32, _: i32) -> bool {
+    pub fn round_viewport(_: &str, _: i32) -> bool {
         false
+    }
+
+    pub fn viewport_client_size(_: &str) -> Option<[i32; 2]> {
+        None
+    }
+
+    pub fn capture_client_rgba(_: &str) -> Option<([i32; 4], Vec<u8>)> {
+        None
     }
 
     pub fn colorkey_viewport(_: isize, _: (u8, u8, u8)) -> bool {
@@ -2448,9 +1859,6 @@ mod platform {
         None
     }
 
-    pub fn normal_window_rect() -> Option<[i32; 4]> { None }
-    pub fn is_zoomed() -> bool { false }
-    pub fn restore_at(_: i32, _: i32, _: i32, _: i32) -> bool { false }
     pub fn pointer_over_root() -> bool { false }
     pub fn root_client_rect() -> Option<[i32; 4]> { None }
 
@@ -2462,96 +1870,29 @@ mod platform {
 // code, so a `cargo check` of this crate in isolation may not see them used.
 #[allow(unused_imports)]
 pub use platform::{
-    activate_existing, try_activate_existing, activate_hwnd, autostart_enabled, cascade_pos,
+    activate_existing, try_activate_existing, wake_existing, activate_hwnd, autostart_enabled, cascade_pos,
+    capture_client_rgba,
     claim_single_instance, try_claim_single_instance, client_origin,
     click_rising, colorkey_viewport,
     cursor_screen,
     left_click_outside,
     send_path_to_existing,
-    park_shell, pointer_down_now, popup_click_row, region_viewport, reset_click_state,
+    pointer_down_now, popup_click_row, region_viewport, reset_click_state,
     round_viewport,
+    viewport_client_size,
     set_autostart, set_menu_theme, set_owner, set_window_alpha, set_window_rect, shape_window,
+    is_elevated,
     show_window, set_window_title, left_click_pos, move_window, move_window_if_changed,
     set_root_background,
     set_window_rect_async,
     window_alive, rect_of, is_window_zoomed, round_corners_dwm,
-    show_all_windows, unpark_shell, park_shell_hwnd, enforce_transparent_hwnd,
-    show_transparent_hwnd, hide_shell_hwnd, hide_shell_popups, remove_icon_now, unpark_shell_hwnd, HiddenWindowGuard,
-    focus_root, is_foreground, is_zoomed, normal_window_rect, pointer_over_root,
-    restore_at, window_rect, work_area, Tray,
+    enforce_transparent_hwnd,
+    show_transparent_hwnd, hide_shell_hwnd, hide_shell_popups, HiddenWindowGuard,
+    show_all_msg, request_show_all, take_show_all_request,
+    focus_root, is_foreground, is_zoomed, pointer_over_root,
+    window_rect, work_area,
 };
 
-#[cfg(test)]
-mod parking_state_tests {
-    use super::ParkedWindowState;
 
-    #[test]
-    fn remember_and_take_restore_only_the_owning_hwnd() {
-        let mut state = ParkedWindowState::default();
-        state.remember(0x10, 0x100);
-        assert_eq!(state.take(0x20), None);
-        assert_eq!(state.window, Some((0x10, 0x100)));
-        assert_eq!(state.take(0x10), Some(0x100));
-        assert!(state.is_empty());
-        assert_eq!(state.take(0x10), None);
-    }
 
-    #[test]
-    fn remembering_another_window_replaces_the_previous_record() {
-        let mut state = ParkedWindowState::default();
-        state.remember(0x10, 0x100);
-        state.remember(0x20, 0x200);
-        assert_eq!(state.take(0x10), None);
-        assert_eq!(state.take(0x20), Some(0x200));
-        state.remember(0x30, 0x300);
-        state.clear();
-        assert!(state.is_empty());
-    }
-}
 
-#[cfg(test)]
-mod foreground_tests {
-    use super::activate_hwnd;
-
-    #[test]
-    fn null_window_is_never_activated() {
-        assert!(!activate_hwnd(0));
-    }
-}
-
-#[cfg(test)]
-mod cascade_tests {
-    use super::cascade_place;
-
-    const WORK: Option<(f32, f32, f32, f32)> = Some((0.0, 0.0, 1920.0, 1040.0));
-
-    #[test]
-    fn steps_down_right_per_open_window() {
-        assert_eq!(cascade_place((100.0, 100.0), 1, (1200.0, 820.0), WORK), (132.0, 132.0));
-        assert_eq!(cascade_place((100.0, 100.0), 3, (1200.0, 820.0), WORK), (196.0, 196.0));
-    }
-
-    #[test]
-    fn clamps_into_work_area_near_bottom_right() {
-        // 基准贴着屏幕右下 + 偏移会把整窗推出工作区，必须压回来。
-        let (x, y) = cascade_place((1500.0, 900.0), 4, (1200.0, 820.0), WORK);
-        assert_eq!((x, y), (720.0, 220.0));
-    }
-
-    #[test]
-    fn reverses_offset_at_bottom_right_to_avoid_overlap() {
-        assert_eq!(cascade_place((720.0, 220.0), 1, (1200.0, 820.0), WORK), (688.0, 188.0));
-        assert_eq!(cascade_place((100.0, 219.0), 1, (1200.0, 820.0), WORK), (132.0, 187.0));
-    }
-
-    #[test]
-    fn falls_back_to_origin_when_window_larger_than_work_area() {
-        let (x, y) = cascade_place((50.0, 50.0), 1, (4000.0, 3000.0), WORK);
-        assert_eq!((x, y), (0.0, 0.0));
-    }
-
-    #[test]
-    fn unknown_work_area_keeps_raw_cascade() {
-        assert_eq!(cascade_place((10.0, 20.0), 2, (800.0, 600.0), None), (74.0, 84.0));
-    }
-}

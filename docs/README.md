@@ -9,25 +9,27 @@
 | [features.md](features.md) | 使用者 / 评审者 | 按功能域逐项说明能力、实现路径、性能设计与对应截图 |
 | [architecture.md](architecture.md) | 开发者 | crate 划分、DLL 加载策略、C ABI 边界、状态持久化、数据流 |
 | [performance.md](performance.md) | 开发者 / 评审者 | 全部设计常量、并发模型、缓存淘汰、重绘节流、无基准数据的边界 |
-| [build.md](build.md) | 发版者 | 构建命令顺序、两个版次（max / mini）、目录红线、脚本职责、外部依赖、自检清单 |
+| [build.md](build.md) | 发版者 | 构建命令顺序、三个版次（max / plus / mini）、目录红线、脚本职责、外部依赖、自检清单 |
 | [takeover.md](takeover.md) | 使用者 / 开发者 | 文件选择接管的两套机制、覆盖范围与技术边界、配置与注册表 |
-| [limitations.md](limitations.md) | 所有人 | 占位功能、材质降级、插件运行时现状、字体与第三方合规 |
+| [limitations.md](limitations.md) | 所有人 | 占位功能、材质降级、插件运行时现状、外壳层边界、字体与第三方合规 |
+| [superpowers/specs/2026-12-01-max-shell-takeover-design.md](superpowers/specs/2026-12-01-max-shell-takeover-design.md) | 开发者 | Max 外壳层（任务栏 / 桌面 / 托盘 / Shell 接管）的设计、分阶段计划与实测记录 |
 
-## 两个版次
+## 三个版次
 
-同一棵源码树产出两个安装包，可同时安装、互不干扰：
+同一棵源码树产出三个安装包，能力是严格阶梯 `Mini ⊂ Plus ⊂ Max`，可同时安装、互不干扰：
 
-| | 完整版 `ZenFile Max`（`max`） | 迷你版 `ZenFile Mini`（`mini`） |
-| --- | --- | --- |
-| 安装器 | `ZenFile-Max-0.1.1-setup.exe`（10.8 MiB） | `ZenFile-Mini-0.1.1-setup.exe`（8.9 MiB） |
-| 二进制 | `ZenFile.exe` + shell / core / media / plugins + 两个 hook DLL | `ZenFile.exe` + shell / core / media |
-| 插件能力 | 压缩包 / 文档阅读器 / 全盘索引 / Office 预览 / 任务管理器 / AI 助手 | 全部没有（连加载尝试都不存在） |
-| 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管 | 没有 |
-| 设置分区 | 9 个（含「插件」「系统集成」） | 7 个 |
-| 外观 | 菜单与窗口 5 档材质、图片 / 视频背景 | 强制无材质、无自绘菜单模糊、无自定义背景 |
-| 默认安装位置 | `%LOCALAPPDATA%\Programs\ZenFile` | `%LOCALAPPDATA%\Programs\ZenFile Mini` |
+| | 迷你版 `ZenFile Mini` | 标准版 `ZenFile Plus` | 完整版 `ZenFile Max`（默认） |
+| --- | --- | --- | --- |
+| 安装器 | `ZenFile-Mini-0.1.1-setup.exe`（8.94 MiB） | `ZenFile-Plus-0.1.1-setup.exe`（9.77 MiB） | `ZenFile-Max-0.1.1-setup.exe`（10.95 MiB） |
+| 二进制 | `ZenFile.exe` + shell / core / media | 再加 `zenfile_plugins.dll` + 两个 hook DLL | 同 Plus |
+| 插件能力 | 全部没有（连加载尝试都不存在） | 压缩包 / 文档阅读器 / 全盘索引 / Office 预览 / 任务管理器 / AI | 同 Plus |
+| 系统集成 | 没有 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管 | 同 Plus |
+| 外壳层 | 没有 | 没有 | 任务栏 / 桌面 / 托盘 / 登录 Shell 接管 |
+| 设置分区 | 8 个 | 11 个 | 12 个（多「外壳」） |
+| 外观 | 强制无材质、无自绘菜单模糊、无自定义背景 | 5 档材质、图片 / 视频背景 | 同 Plus |
+| 默认安装位置 | `%LOCALAPPDATA%\Programs\ZenFile Mini` | `...\ZenFile Plus` | `...\ZenFile` |
 
-版次由 `zf-shell` / `zf-setup` 的 Cargo feature `mini` 控制；窗口标题、单实例槽位、配置目录、热启动交接目录均按版次派生，详见 [build.md](build.md#2-标准发版顺序)。
+版次由 `zf-shell` / `zf-setup` 的两个能力 feature（`plugins` / `shell`）组合推导；窗口标题、单实例槽位、配置目录、热启动交接目录均按版次派生，详见 [build.md](build.md#2-标准发版顺序)。
 
 ## 截图
 

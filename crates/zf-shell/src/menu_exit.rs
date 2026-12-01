@@ -68,14 +68,15 @@ impl MenuExit {
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn refused(&self) -> u64 { self.refused }
 
-    /// 1 -> 0. `ease_in_out` keeps the first frame at ~1.0 so the hand-off
-    /// from the live menu is invisible; a cubic-out curve used to drop to
-    /// ~0.73 in one frame, which looked like a second pop.
+    /// 1 -> 0，**必须是入场曲线的倒放**：入场是 `ease(p)=1-(1-p)^3`，所以
+    /// 退场取 `ease(1-p)=1-p^3`。这样任意一帧的卡片/透明度/位移都能在
+    /// 入场进度 `1-p` 上找到完全相同的画面；用 `1-ease_in_out(p)` 或
+    /// `1-ease(p)` 都不是倒放（开头会突然掉一截或尾段拖长）。
     pub fn alpha(&self, now: Instant) -> f32 {
         let Some(f) = &self.fade else { return 0.0; };
         let p = (now.saturating_duration_since(f.start).as_secs_f32()
                  / FADE.as_secs_f32()).clamp(0.0, 1.0);
-        1.0 - crate::anim::ease_in_out(p)
+        crate::anim::ease(1.0 - p)
     }
 
     /// The ONLY permit App publishes for painting a menu layer while `menu`
@@ -124,7 +125,9 @@ mod tests {
         assert!(s.paint_ghost(t).is_none());
         assert!(s.arm(menu(), pos(), t, GEN));
         assert_eq!(s.paint_ghost(t).unwrap().2, 1.0, "hand-off must be seamless");
-        assert_eq!(s.alpha(t + FADE / 2), 0.5);
+        // 入场是 ease(p)，退场是它在 1-p 处的值：半程应为 ease(0.5)。
+        let half = crate::anim::ease(0.5);
+        assert!((s.alpha(t + FADE / 2) - half).abs() < 1e-6);
         assert_eq!(s.alpha(t + FADE), 0.0);
     }
 

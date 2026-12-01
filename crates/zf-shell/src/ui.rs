@@ -7,17 +7,15 @@
 
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Id, Painter, Pos2,
-    Rect, Response, Sense, Stroke, TextureHandle, Ui, ViewportCommand,
+    Rect, Response, Sense, Stroke, TextureHandle, Ui, ViewportCommand, Modifiers,
 };
-use egui::viewport::ResizeDirection;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::anim;
-use crate::app::{Clipboard, PropertiesView, RenameFailure, UiConfig};
+use crate::app::{Clipboard, IndexChild, PropertiesView, RenameFailure, UiConfig};
 use crate::backdrop::{Backdrop, BackdropConf, Material, MATERIALS};
 use crate::coloricons::{ColorIcon, ColorIconCache};
 use crate::monoicons::{MonoIcon, MonoIconCache};
@@ -32,7 +30,7 @@ use crate::theme::{Theme, ADDRESS_H, COMMAND_H, HEADER_H,
 
 mod dialogs;
 mod layout_editor;
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 mod plugins_page;
 mod reader_page;
 mod reader_latex;
@@ -42,27 +40,6 @@ mod tasks_page;
 
 pub type MenuState = Option<(MenuId, Pos2)>;
 
-thread_local! {
-    /// 当前帧中「必须优先于窗口边缘缩放」的交互区：滚动条、窗格分隔条。
-    /// 无边框窗口的 8pt 缩放命中带常与这些控件重叠，若不避让，一次拖动
-    /// 会同时启动窗口缩放，表现为「拖不动」或「和窗格缩放合并成一个」。
-    static EDGE_GUARDS: RefCell<Vec<(egui::ViewportId, Rect)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-fn clear_edge_guards() { EDGE_GUARDS.with(|g| g.borrow_mut().clear()); }
-
-fn guard_edge(ctx: &Context, r: Rect) {
-    if r.width() <= 0.0 || r.height() <= 0.0 { return; }
-    EDGE_GUARDS.with(|g| g.borrow_mut().push((ctx.viewport_id(), r)));
-}
-
-/// `p` 为逻辑点坐标。矩形略放宽以吸收 DWM 不可见边框造成的几个像素偏移。
-fn edge_guarded(ctx: &Context, p: Pos2) -> bool {
-    let vid = ctx.viewport_id();
-    EDGE_GUARDS.with(|g| g.borrow().iter().any(|(v, r)|
-        *v == vid && r.expand(6.0).contains(p)))
-}
 
 /// 收藏区一次最多直接显示的条目数；超出后该区内部滚动（滚轮查看），
 /// 不再继续撑高整个导航栏。
@@ -72,9 +49,9 @@ const FAV_ROW_H: f32 = 32.0;
 
 /// 滚动条与窗口外缘之间保留的空白（逻辑点）。
 ///
-/// 这类自绘滚动条**都**会用 `guard_edge` 登记自己的命中矩形（`edge_guarded`
-/// 在缩放判定里优先），所以不必再把整根条推出缩放带——20pt 的旧值就是
-/// 「所有滚动条都偏左」的原因。4pt 与原生窗口观感一致。
+/// 窗口边缘缩放已交回 `hit.rs` 的 `WM_NCHITTEST`，缩放带落在**客户区之外**
+/// 的系统边框上，不再与自绘滚动条抢命中，因此这里只需保持原生观感的间距。
+/// 20pt 的旧值就是「所有滚动条都偏左」的原因。
 const SCROLL_GUTTER: f32 = 4.0;
 
 /// Transient pointer state shared between the shell and the UI layer.
@@ -85,16 +62,16 @@ const SCROLL_GUTTER: f32 = 4.0;
 pub struct PreviewState {
     pub entry: Entry,
     pub born: Instant,
-    /// 正在淡出：记下关闭时刻，播完 0.16s 再真正移除（App 负责回收）。
+    /// 正在淡出：记下关闭时刻，播完 `PREVIEW_EXIT_SECS` 再真正移除（App 负责回收）。
     pub closing: Option<Instant>,
 }
 
-/// 遮罩层透明度：入场 0.18s 缓动到 1；关闭时按 `PREVIEW_EXIT_SECS` 反向线性。
+/// 遮罩层透明度：入场 `PREVIEW_ENTER_SECS` 缓动到 1；关闭时按 `PREVIEW_EXIT_SECS` 反向线性。
 fn preview_alpha(born: Instant, closing: Option<Instant>, now: Instant) -> f32 {
     match closing {
         Some(t) => (1.0 - now.duration_since(t).as_secs_f32() / PREVIEW_EXIT_SECS).clamp(0.0, 1.0),
         None => {
-            let k = (now.duration_since(born).as_secs_f32() / 0.18).clamp(0.0, 1.0);
+            let k = (now.duration_since(born).as_secs_f32() / PREVIEW_ENTER_SECS).clamp(0.0, 1.0);
             anim::ease(k)
         }
     }
@@ -106,7 +83,9 @@ fn ghost_alpha(base: f32, age: f32) -> f32 {
 }
 
 /// 遮罩层淡出时长；App 与绘制共用，避免两边各写一个数。
-pub const PREVIEW_EXIT_SECS: f32 = 0.16;
+pub const PREVIEW_EXIT_SECS: f32 = 0.12;
+/// 遮罩层淡入时长。与淡出同档，整组预览动画不超过 150ms。
+const PREVIEW_ENTER_SECS: f32 = 0.12;
 
 /// Transient pointer state shared between the shell and the UI layer.
 /// Actions are decided on RELEASE; the press origin is only recorded, never
@@ -114,10 +93,6 @@ pub const PREVIEW_EXIT_SECS: f32 = 0.16;
 #[derive(Clone, Debug, Default)]
 pub struct PressState {
     pub primary_origin: Option<Pos2>,
-    /// 物理屏幕按下点：原生缩放与框选必须用同一次命中判断谁拥有手势。
-    pub primary_phys_origin: Option<(i32, i32)>,
-    /// 本次主键手势已被原生缩放接管：直到松手都不允许再起框选。
-    pub resize_owns_press: bool,
     pub press_at: Option<(Pos2, f64)>,
     pub secondary_origin: Option<Pos2>,
     /// 右键按住期间第一次看到的光标。当 egui 与 App 都没能记下按下点时，
@@ -130,6 +105,16 @@ pub struct PressState {
     pub clear_secondary: bool,
     pub last_primary: Option<(Pos2, f64)>,
     pub prev_primary: Option<(Pos2, f64)>,
+    /// Modifier snapshots taken on the press event, not the release frame.
+    pub primary_mods: Option<Modifiers>,
+    pub prev_primary_mods: Option<Modifiers>,
+    /// 连点手势守卫：`(锚点, 失效时刻, 每次续期的窗口)`。布局在指针下改变
+    /// （进入下一级目录、关闭 / 新建标签）之后，同一点上紧跟的松开都属于这
+    /// 同一次连点手势，只能按单击处理；否则三击的第三下会被当成新控件上的
+    /// 双击，把刚进入的目录再进一级、或把滑到指针下的标签也一起关掉。
+    pub chain_guard: Option<(Pos2, f64, f64)>,
+    /// 本次松开是否属于已经花掉的一次连点手势。每帧由 App 重算。
+    pub chain_hot: bool,
     /// Rubber-band selection, started only on EMPTY list space.
     pub marquee: Option<Marquee>,
     /// File drag, started only on an actual file/folder ROW.
@@ -163,9 +148,6 @@ pub struct PressState {
     pub settings_page_max: f32,
     /// 兼容字段：插件设置已改为整页，恒为 None。
     pub plugin_detail_rect: Option<Rect>,
-    /// 标题栏「空白可拖动区」的起始 x（标签条右边界）。窗口拖动兜底
-    /// 只在该区域生效，避免把落在标签上的拖拽抢成整窗移动。
-    pub titlebar_empty_from: f32,
     /// 地址栏进入编辑后要请求焦点并全选的剩余帧数。
     /// `focus_address` 每帧被 App 清零，不能承担这个职责；
     /// egui TextEdit 在 gained_focus 那一帧会把光标重置到末尾，所以选区
@@ -235,9 +217,6 @@ pub struct PressState {
     /// A completed OLE drag consumed the release; swallow it for one frame so
     /// the file list does not clear the selection or open a context menu.
     pub swallow_release: bool,
-    /// Self-driven window move/resize gesture. Origin is captured once in
-    /// PHYSICAL pixels so every frame is a pure cursor-delta calculation.
-    pub frame_gesture: Option<FrameGesture>,
     /// An OLE handoff queued by the global drag layer. `DoDragDrop` must run
     /// at the START of a later App::update, after a clean frame was swapped:
     /// running it inside the paint pass freezes the previous frame (with its
@@ -278,11 +257,45 @@ pub struct PressState {
     /// Actual Restart Manager holders captured ONCE when a context menu
     /// opens. Used to gate 解除占用 and to label the item with the count.
     pub context_holders: Vec<crate::filelock::Holder>,
-    /// Screen point + time of the last "+" click. For a short window, clicks
-    /// at that same point still create tabs even though the newly created tab
-    /// has slid underneath the pointer - three quick clicks must open three
-    /// tabs instead of activating/closing the one just made.
-    pub plus_anchor: Option<(Pos2, f64)>,
+}
+
+/// 连点手势里两次松开允许的最大位移；超出就不再算同一次手势。
+/// 与 `double_released_within` 的 10px 对齐：凡是能被判成双击的位移，
+/// 都必须落在这道守卫里。
+const CLICK_CHAIN_RADIUS: f32 = 10.0;
+
+impl PressState {
+    /// 记录一次会改变指针下方布局的松开，开启连点守卫。
+    ///
+    /// `window` 必须覆盖「下一次松开还能被判定成双击」的窗口：标签是
+    /// `DOUBLE_CLICK_MS`，文件行是配置里的改名间隔。守卫在每次命中的松开
+    /// 上顺延同样长的一段，所以一整串连点只会消耗掉一次布局变化。
+    pub fn spend_click_chain(&mut self, pos: Pos2, time: f64, window: f64) {
+        let step = window.clamp(0.2, 2.0);
+        self.chain_guard = Some((pos, time + step, step));
+    }
+
+    /// 把本次松开归入连点手势并续期。返回 true 时调用方只能按单击处理。
+    pub fn note_chain_release(&mut self, pos: Option<Pos2>, time: f64) -> bool {
+        let hot = match (self.chain_guard, pos) {
+            (Some((anchor, until, _)), Some(q)) =>
+                time < until && q.distance(anchor) <= CLICK_CHAIN_RADIUS,
+            _ => false,
+        };
+        self.chain_hot = hot;
+        self.chain_guard = match self.chain_guard {
+            Some((anchor, _, step)) if hot => Some((anchor, time + step, step)),
+            _ => None,
+        };
+        hot
+    }
+
+    /// 手势窗口过期就丢掉，避免很久之后的同点单击被误判成连点。
+    pub fn drop_expired_chain(&mut self, time: f64) {
+        if self.chain_guard.is_some_and(|(_, until, _)| time >= until) {
+            self.chain_guard = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -374,90 +387,6 @@ pub struct TabDrag {
     pub to: usize,
     /// Pointer left the strip: releasing here opens a new window.
     pub out: bool,
-}
-
-/// Native window gesture implemented by ZenFile itself. winit's
-/// `StartDrag` / `BeginResize` both post `WM_NCLBUTTONDOWN` asynchronously;
-/// on this frameless window that loop never starts (and its internal
-/// `dragging` latch can get stuck), so neither move nor resize worked.
-#[derive(Clone, Copy, Debug)]
-pub enum FrameMotion {
-    Move,
-    Resize(ResizeDirection),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct FrameGesture {
-    pub motion: FrameMotion,
-    /// Physical screen cursor at gesture start.
-    pub cursor: (i32, i32),
-    /// Physical outer window rect [x, y, w, h] at gesture start.
-    pub rect: [i32; 4],
-}
-
-/// 一帧手势应有的外框矩形（物理像素，纯函数，便于单测）。
-///
-/// 西/北边缩放时钉住对边：先算新宽高再反推原点，否则窗口会跟着指针整体
-/// 平移。最小尺寸按 ppp 换算，与 `with_min_inner_size([900,560])` 一致。
-fn frame_rect_for(fr: &FrameGesture, cursor: (i32, i32), ppp: f32) -> [i32; 4] {
-    let ppp = ppp.max(0.01);
-    let min_w = (900.0 * ppp).round() as i32;
-    let min_h = (560.0 * ppp).round() as i32;
-    let (dx, dy) = (cursor.0 - fr.cursor.0, cursor.1 - fr.cursor.1);
-    let [x0, y0, w0, h0] = fr.rect;
-    let (mut x, mut y, mut w, mut h) = (x0, y0, w0, h0);
-    use ResizeDirection::*;
-    match fr.motion {
-        FrameMotion::Move => { x += dx; y += dy; }
-        FrameMotion::Resize(dir) => {
-            if matches!(dir, West | NorthWest | SouthWest) {
-                let nw = (w0 - dx).max(min_w);
-                x = x0 + w0 - nw; // keep the right edge pinned
-                w = nw;
-            } else if matches!(dir, East | NorthEast | SouthEast) {
-                w = (w0 + dx).max(min_w);
-            }
-            if matches!(dir, North | NorthWest | NorthEast) {
-                let nh = (h0 - dy).max(min_h);
-                y = y0 + h0 - nh; // keep the bottom edge pinned
-                h = nh;
-            } else if matches!(dir, South | SouthWest | SouthEast) {
-                h = (h0 + dy).max(min_h);
-            }
-        }
-    }
-    [x, y, w, h]
-}
-
-/// 驱动一帧进行中的窗口手势，并把外框真正下发到 `SetWindowPos`。
-///
-/// **必须在 egui 排版之前调用**（`App::raw_input_hook`）。旧实现在
-/// `App::update` 末尾才改窗口尺寸，此时 egui 已按上一帧的 `screen_rect`
-/// 排好版：窗口变大，多出来的右/下区域没有任何形状覆盖 → 露黑；窗口变小，
-/// 内容还按旧宽度画 → 看起来"滞后"。把改尺寸提前到排版之前、并同步改写
-/// `screen_rect`，两者就在同一帧对齐。
-///
-/// 返回本帧外框；按钮已松开则清掉手势并返回 `None`。
-pub fn drive_frame_gesture(press: &mut PressState, ppp: f32) -> Option<[i32; 4]> {
-    let fr = press.frame_gesture?;
-    if !crate::native_drag::pointer_down() {
-        press.frame_gesture = None;
-        return None;
-    }
-    let cursor = crate::native_drag::screen_cursor();
-    let rect = frame_rect_for(&fr, cursor, ppp);
-    crate::tray::set_window_rect(rect[0], rect[1], rect[2], rect[3]);
-    // 每帧同步写盘会把渲染线程饿死（实测缩放手势期间内容停止重排），
-    // 诊断日志必须抽样。
-    if std::env::var_os("ZF_FRAME_DIAG").is_some() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        if n.is_multiple_of(30) {
-            frame_diag(&format!("HOOK#{n} rect={rect:?} cursor={cursor:?}"));
-        }
-    }
-    Some(rect)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -573,11 +502,17 @@ fn released(d: &Draw, rect: Rect) -> bool {
     if d.press.file_drag.as_ref().map(|f| f.active).unwrap_or(false) { return false; }
     // 按下点记在主窗口客户区坐标系里；菜单窗口局部坐标 = 客户区坐标 -
     // menu_origin，所以两个坐标系必须对齐后再做 origin 判定。
+    //
+    // 菜单层例外：菜单迁到独立 OS 窗口后，按在菜单上的那一下根本不进主窗口
+    // 的消息循环，`primary_origin` 一直停在上一次主窗口按下（右键开菜单那
+    // 一下）的位置，换算过来永远落在菜单格子外 —— 每个菜单项都会判「这次
+    // 松开不从本格开始」而被丢掉。菜单层自己就是最上层，按下/松开都在同一
+    // 窗口内，origin 闸门对它没有意义，直接放行。
     let origin = d.press.primary_origin.map(|o| o - d.menu_origin.to_vec2());
     input_ctx(d).input(|i| {
         if !i.pointer.primary_released() { return false; }
         let Some(pos) = i.pointer.latest_pos() else { return false; };
-        rect.contains(pos) && origin_ok(rect, origin)
+        rect.contains(pos) && (d.menu_layer || origin_ok(rect, origin))
     })
 }
 
@@ -619,7 +554,7 @@ fn secondary_released(d: &Draw, rect: Rect) -> bool {
     input_ctx(d).input(|i| {
         if !i.pointer.secondary_released() { return false; }
         let Some(pos) = i.pointer.latest_pos() else { return false; };
-        rect.contains(pos) && origin_ok(rect, origin)
+        rect.contains(pos) && (d.menu_layer || origin_ok(rect, origin))
     })
 }
 
@@ -629,12 +564,21 @@ fn double_click_within_interval(elapsed_secs: f64, max_ms: u16) -> bool {
     elapsed_secs >= 0.0 && elapsed_secs < max_ms as f64 / 1000.0
 }
 
-/// Two primary releases within 360 ms and 10 px count as a double click.
+/// 两次主键松开的双击判定窗口（毫秒）。
+const DOUBLE_CLICK_MS: u16 = 360;
+
+/// Two primary releases within `DOUBLE_CLICK_MS` and 10 px count as a double
+/// click.
 fn double_released(d: &Draw, rect: Rect) -> bool {
-    double_released_within(d, rect, 360)
+    double_released_within(d, rect, DOUBLE_CLICK_MS)
 }
 
 fn double_released_within(d: &Draw, rect: Rect, max_ms: u16) -> bool {
+    // 连点手势的后续松开不是新的双击：布局刚在指针下变过，同一点的这一下
+    // 只算单击。少了这一条，三击会把刚滑到指针下的标签也关掉、把刚进入的
+    // 目录再进一级。
+    if d.press.chain_hot { return false; }
+
     if modal_blocks_raw_input(d.clicks_blocked, d.menu_layer) { return false; }
     if d.press.stage_panel_click { return false; }
     if d.press.tab_drag_consumed { return false; }
@@ -645,7 +589,9 @@ fn double_released_within(d: &Draw, rect: Rect, max_ms: u16) -> bool {
     input_ctx(d).input(|i| {
         if !i.pointer.primary_released() { return false; }
         let Some(pos) = i.pointer.latest_pos() else { return false; };
-        if !rect.contains(pos) || !origin_ok(rect, origin) { return false; }
+        // 菜单层例外同 `released()`：独立菜单窗口里的按下不进主窗口，
+        // `primary_origin` 是上一次主窗口按下的旧值，换算后必然落在格子外。
+        if !rect.contains(pos) || !(d.menu_layer || origin_ok(rect, origin)) { return false; }
         // Both releases must land on the SAME widget. A global position-only
         // test turned three quick clicks on the "+" button into a "double
         // click" on the freshly created tab underneath the pointer.
@@ -656,6 +602,29 @@ fn double_released_within(d: &Draw, rect: Rect, max_ms: u16) -> bool {
 }
 
 fn double_r(d: &Draw, r: &Response) -> bool { double_released(d, r.rect) }
+
+fn alt_double_r(d: &Draw, r: &Response) -> bool {
+    alt_double_release(d, r.rect, DOUBLE_CLICK_MS)
+}
+
+fn alt_double_release(d: &Draw, rect: Rect, max_ms: u16) -> bool {
+    alt_double_modifiers(d.press.prev_primary_mods, d.press.primary_mods,
+                         double_released_within(d, rect, max_ms))
+}
+
+fn alt_double_modifiers(prev: Option<Modifiers>, current: Option<Modifiers>, double: bool) -> bool {
+    double && prev.map(|m| m.alt).unwrap_or(false) && current.map(|m| m.alt).unwrap_or(false)
+}
+
+/// 一次松开刚刚改变了指针下方的布局（进入下一级目录 / 关闭或新建标签）。
+///
+/// 同一位置上紧跟的松开都会被 `PressState::note_chain_release` 归入这次连点
+/// 手势，只按单击处理——于是「三击」只生效一次，第三下落在滑过来的控件上
+/// 时是「切过去 / 选中」，而不是再执行一遍双击动作。
+fn spend_click_chain(d: &mut Draw, window: f64) {
+    let (pos, now) = d.ctx.input(|i| (i.pointer.latest_pos(), i.time));
+    if let Some(p) = pos { d.press.spend_click_chain(p, now, window); }
+}
 
 /// Very light magnetic snapping around 100% and each 10% step.
 fn snap_zoom(v: f32) -> f32 {
@@ -671,18 +640,25 @@ const MARQUEE_BLUE: Color32 = Color32::from_rgb(0x5B, 0x96, 0xC7);
 
 /// Sections of the settings tab: label, icon, one-line description.
 ///
-/// mini 版随包不带 `zenfile_plugins.dll`：插件分区与系统集成分区（两者的
-/// 全部实现都在那个 DLL 里）都不出现，其后的分区下标整体前移。分区下标
-/// 一律走下面的 `SEC_*` 常量，禁止再在别处写裸数字。
-#[cfg(not(feature = "mini"))]
-pub(crate) const SETTINGS_SECTION_COUNT: usize = 9;
-#[cfg(feature = "mini")]
-pub(crate) const SETTINGS_SECTION_COUNT: usize = 7;
+/// 版次差异走 `edition::WITH_PLUGINS` / `WITH_SHELL`（能力 feature），不再用
+/// `cfg(feature = "mini")`：三个版次是能力阶梯，分区表按能力裁剪。
+/// 插件分区与系统集成分区（全部实现在 `zenfile_plugins.dll` 里）只在带插件的
+/// 版次出现；「外壳」分区只在带外壳的 max 出现。分区下标一律走下面的 `SEC_*`
+/// 常量，禁止再在别处写裸数字。
+#[cfg(all(feature = "plugins", feature = "shell"))]
+pub(crate) const SETTINGS_SECTION_COUNT: usize = 12;
+#[cfg(all(feature = "plugins", not(feature = "shell")))]
+pub(crate) const SETTINGS_SECTION_COUNT: usize = 11;
+#[cfg(not(feature = "plugins"))]
+pub(crate) const SETTINGS_SECTION_COUNT: usize = 8;
 
-#[cfg(not(feature = "mini"))]
+#[cfg(all(feature = "plugins", feature = "shell"))]
 const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); SETTINGS_SECTION_COUNT] = [
     ("常规", MonoIcon::Settings, "文件浏览、启动与会话恢复"),
     ("个性化", MonoIcon::Color, "主题、默认视图与窗口材质"),
+    // 「曲线」紧跟「个性化」：它也是外观类设置（画什么、什么颜色），
+    // 用户按「个性化 → 曲线」的顺序找比藏到「系统」里更符合直觉。
+    ("曲线", MonoIcon::Spark, "文件操作窗的指标曲线与配色"),
     ("插件", MonoIcon::Puzzle, "已安装与插件市场"),
     ("布局", MonoIcon::PanelLeft, "拖拽调整窗格、工具栏与状态栏"),
     ("快捷键", MonoIcon::Keyboard, "查看、录制与重置键盘组合"),
@@ -692,13 +668,35 @@ const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); SETTINGS_SECTION_COUNT] = [
     ("系统", MonoIcon::HardDrive, "资源预算、运行时与关于"),
     ("系统集成", MonoIcon::Link, "接管资源管理器、文件关联与图标"),
     ("云盘账号", MonoIcon::Cloud, "登录、退出与管理本机保存的云盘账号"),
+    // 「索引」与「云盘账号」同属「插件新增」的分区（两者都由
+    // zenfile_plugins.dll 实现，不带插件的版次没有这个 DLL，表里也没有它们）。
+    ("索引", MonoIcon::Search, "自动索引范围、快照与重建时机"),
+    // 「外壳」只有 max 有：任务栏 / 桌面 / 托盘 / 登录 Shell 接管。
+    ("外壳", MonoIcon::Maximize, "任务栏、桌面、托盘与登录外壳接管"),
 ];
 
-/// mini 版的分区表：没有「插件」「系统集成」，其余顺序不变。
-#[cfg(feature = "mini")]
+/// plus（有插件、无外壳）：与 max 相同，只少最后一条「外壳」。
+#[cfg(all(feature = "plugins", not(feature = "shell")))]
 const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); SETTINGS_SECTION_COUNT] = [
     ("常规", MonoIcon::Settings, "文件浏览、启动与会话恢复"),
     ("个性化", MonoIcon::Color, "主题、默认视图与窗口材质"),
+    ("曲线", MonoIcon::Spark, "文件操作窗的指标曲线与配色"),
+    ("插件", MonoIcon::Puzzle, "已安装与插件市场"),
+    ("布局", MonoIcon::PanelLeft, "拖拽调整窗格、工具栏与状态栏"),
+    ("快捷键", MonoIcon::Keyboard, "查看、录制与重置键盘组合"),
+    ("菜单", MonoIcon::AppsListDetail, "右键菜单、下拉菜单的排序与显隐"),
+    ("系统", MonoIcon::HardDrive, "资源预算、运行时与关于"),
+    ("系统集成", MonoIcon::Link, "接管资源管理器、文件关联与图标"),
+    ("云盘账号", MonoIcon::Cloud, "登录、退出与管理本机保存的云盘账号"),
+    ("索引", MonoIcon::Search, "自动索引范围、快照与重建时机"),
+];
+
+/// 不带插件的版次（mini）：没有「插件」「系统集成」「索引」，其余顺序不变。
+#[cfg(not(feature = "plugins"))]
+const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); SETTINGS_SECTION_COUNT] = [
+    ("常规", MonoIcon::Settings, "文件浏览、启动与会话恢复"),
+    ("个性化", MonoIcon::Color, "主题、默认视图与窗口材质"),
+    ("曲线", MonoIcon::Spark, "文件操作窗的指标曲线与配色"),
     ("布局", MonoIcon::PanelLeft, "拖拽调整窗格、工具栏与状态栏"),
     ("快捷键", MonoIcon::Keyboard, "查看、录制与重置键盘组合"),
     ("菜单", MonoIcon::AppsListDetail, "右键菜单、下拉菜单的排序与显隐"),
@@ -710,41 +708,74 @@ const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); SETTINGS_SECTION_COUNT] = [
 // 之类的比较恒为 false，从而不必把每个调用点都套一层 cfg。
 pub(crate) const SEC_GENERAL: usize = 0;
 pub(crate) const SEC_LOOK: usize = 1;
+/// 「曲线」在两个版式里都是第 3 个分区（下标 2），因为 mini 版缺的是它后面的
+/// 插件 / 系统集成，所以不需要按 cfg 分叉。
+pub(crate) const SEC_CHART: usize = 2;
 
-#[cfg(not(feature = "mini"))]
-pub(crate) const SEC_PLUGINS: usize = 2;
-#[cfg(feature = "mini")]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_PLUGINS: usize = 3;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_PLUGINS: usize = usize::MAX;
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_LAYOUT: usize = 4;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_LAYOUT: usize = 3;
-#[cfg(feature = "mini")]
-pub(crate) const SEC_LAYOUT: usize = 2;
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_SHORTCUTS: usize = 5;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_SHORTCUTS: usize = 4;
-#[cfg(feature = "mini")]
-pub(crate) const SEC_SHORTCUTS: usize = 3;
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_MENU: usize = 6;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_MENU: usize = 5;
-#[cfg(feature = "mini")]
-pub(crate) const SEC_MENU: usize = 4;
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_SYSTEM: usize = 7;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_SYSTEM: usize = 6;
-#[cfg(feature = "mini")]
-pub(crate) const SEC_SYSTEM: usize = 5;
 
-#[cfg(not(feature = "mini"))]
-pub(crate) const SEC_INTEGRATION: usize = 7;
-#[cfg(feature = "mini")]
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_INTEGRATION: usize = 8;
+#[cfg(not(feature = "plugins"))]
 pub(crate) const SEC_INTEGRATION: usize = usize::MAX;
 
-#[cfg(not(feature = "mini"))]
-pub(crate) const SEC_CLOUD: usize = 8;
-#[cfg(feature = "mini")]
-pub(crate) const SEC_CLOUD: usize = 6;
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_CLOUD: usize = 9;
+#[cfg(not(feature = "plugins"))]
+pub(crate) const SEC_CLOUD: usize = 7;
+
+/// 「索引」分区：带插件的版次里排在「云盘账号」之后。
+///
+/// 不带插件的版次不加载 `zenfile_plugins.dll`，整个分区没有实现可画，所以用
+/// `usize::MAX` 占位让 `sec == SEC_INDEX` 恒为 false（与 `SEC_PLUGINS` /
+/// `SEC_INTEGRATION` 同一套写法），分区表里也不放它。
+#[cfg(feature = "plugins")]
+pub(crate) const SEC_INDEX: usize = 10;
+#[cfg(not(feature = "plugins"))]
+pub(crate) const SEC_INDEX: usize = usize::MAX;
+
+/// 「外壳」分区：只有 max（`shell` feature）有，排在最后。
+///
+/// 任务栏 / 桌面 / 托盘 / 登录 Shell 接管全部在 `shellmode` 里，不带外壳的
+/// 版次没有实现可画，用 `usize::MAX` 占位。`shellmode` 本身只有 Windows
+/// 实现，非 Windows 平台同样按「无此分区」处理。
+#[cfg(all(windows, feature = "shell"))]
+pub(crate) const SEC_SHELL: usize = 11;
+#[cfg(not(all(windows, feature = "shell")))]
+pub(crate) const SEC_SHELL: usize = usize::MAX;
+
+/// 分区栏里第一条「插件新增」分区的下标：从这一条**之前**画一条淡色分割线，
+/// 把软件自带的分区与插件新增的分区隔开。
+///
+/// 目前插件新增的是「云盘账号」「索引」「外壳」（后两者由插件与外壳层提供）；
+/// 不带插件的表里没有「系统集成」，所以它的分割线位置比完整版靠前两位。
+#[cfg(feature = "plugins")]
+pub(crate) const SETTINGS_PLUGIN_ADDED_FROM: usize = 9;
+#[cfg(not(feature = "plugins"))]
+pub(crate) const SETTINGS_PLUGIN_ADDED_FROM: usize = 7;
 
 // ---------------------------------------------------------------------------
 // 资源管理器式面包屑：地址栏与「设置」分区共用同一套数据与交互
@@ -959,6 +990,50 @@ fn drag_origin(d: &mut Draw, r: Rect) -> Option<(f32, f32, bool)> {
     None
 }
 
+/// 索引页两个「一次性操作」的进行中 / 结果状态（App 每帧给出只读快照）。
+///
+/// 清空索引与添加索引范围都改成了 **UI 只发起、工作线程完成、每帧轮询结果**，
+/// 所以界面需要一个「进行中 + 已用时长 + 最近一次提示」的小状态机，用来画
+/// 「正在清空…」（扫光条）与「等待选择…」（三点跳动），以及不阻塞的页内提示。
+#[derive(Clone, Default)]
+pub struct IndexOps {
+    /// 清空索引进行中：按钮文案换成「正在清空…」，并在按钮条下方走扫光。
+    pub clearing: bool,
+    /// 已进行的秒数（扫光条按 `ctx` 时间走，这里只给文案节奏用）。
+    pub clearing_secs: f32,
+    /// 正在等选择器返回：按钮文案换成「等待选择…」+ 三点跳动。
+    pub picking: bool,
+    pub picking_secs: f32,
+    /// 等的是文件夹（true）还是单个文件（false），只影响文案。
+    pub picking_folder: bool,
+    /// 最近一次操作的页内提示：(文案, 已过秒数, 是否成功)。4 秒后淡出。
+    pub notice: Option<(String, f32, bool)>,
+}
+
+/// 另两处非阻塞选择器（打开方式浏览 / 自定义背景）的进行中与提示快照。
+///
+/// 这两处旧实现都是 UI 线程同步等选择器子进程（主窗口「(未响应)」），现在和
+/// 索引页一样：App 只发起、工作线程等结果、每帧轮询。UI 侧因此只需要一个
+/// 「在等 / 等了多久 / 上一次结果」的只读快照，画在**各自的**面板里：
+///   * 打开方式：对话框「浏览」那一行；
+///   * 自定义背景：设置 > 外观卡片里的提示行。
+/// 两路互相独立，谁的提示就画在自己那块，不会串到对方的位置上。
+#[derive(Clone, Default)]
+pub struct PickUi {
+    /// 打开方式：正在等选择器。
+    pub openwith_picking: bool,
+    /// 打开方式：已等待秒数（驱动三点 / 呼吸点的节奏）。
+    pub openwith_secs: f32,
+    /// 打开方式：最近一次结果提示：(文案, 已过秒数, 是否成功)。4 秒后淡出。
+    pub openwith_notice: Option<(String, f32, bool)>,
+    /// 自定义背景：正在等选择器。
+    pub background_picking: bool,
+    /// 自定义背景：已等待秒数。
+    pub background_secs: f32,
+    /// 自定义背景：最近一次结果提示：(文案, 已过秒数, 是否成功)。
+    pub background_notice: Option<(String, f32, bool)>,
+}
+
 pub struct Draw<'a> {
     pub ctx: &'a Context,
     /// Per-frame palette with the chosen material already applied.
@@ -1050,7 +1125,32 @@ pub struct Draw<'a> {
     pub index_available: bool,
     /// 索引插件是否处于启用态（禁用 / 卸载后按钮置灰）。
     pub index_enabled: bool,
+    /// 每个标签（栏位）**各自当前目录**的子项索引统计：标签 id → 快照。
+    ///
+    /// 为什么是「按标签」而不是一张表：分屏时两栏是两个不同目录，只放一张
+    /// 「活动标签」的表会让另一栏的行拿自己目录的名字去查对面的表 —— 名字撞上
+    /// 就画错位的霓虹条，撞不上就把有索引的文件画成「未收录」。列表绘制时一律
+    /// 用栏位自己的 `tab.id` 取（见 `pane_index_of`）。
+    ///
+    /// **空表不等于没有快照**：首次建库时插件返回的就是空表，那时靠
+    /// `missing_state == 1` 给每行画扫光。真正「拿不到索引」只在该标签不在
+    /// 这张表里（虚拟页 / 索引未启用）时发生，那时整列退回旧的纯文件大小条。
+    pub index_by_tab: &'a HashMap<u64, crate::app::IndexPaneStats>,
+    /// 状态栏的「这个目录条目太多，索引状态只覆盖前 N 项」提示（空串 = 不显示）。
+    /// 由 App 按**当前可见目录**的 `truncated` 填，非阻塞、只是说明。
+    pub index_trunc_note: &'a str,
+    /// 上面那句提示这一帧是否仍然成立（`anim::fade` 的目标：成立淡入、
+    /// 取消淡出）。文本会比这个标志多留一会儿，否则淡出画不出来。
+    pub index_trunc_fresh: bool,
+    /// 索引页两个一次性操作（清空索引 / 添加索引范围）的进行中状态与结果提示。
+    /// 两者都在后台线程里做，UI 只按这份快照画「正在清空…」「等待选择…」。
+    pub index_ops: IndexOps,
+    /// 打开方式 / 自定义背景两处非阻塞选择器（等待中 + 页内提示）。
+    pub pick_ui: PickUi,
     pub cfg: UiConfig,
+    pub dir_columns: &'a HashMap<PathBuf, ColumnConfig>,
+    /// Effective layout for the pane currently being drawn.
+    pub active_columns: ColumnConfig,
     pub active_leaf: u64,
     pub clipboard: &'a Clipboard,
     pub ops: &'a OpQueue,
@@ -1072,6 +1172,8 @@ pub struct Draw<'a> {
     pub plugin_subpage: usize,
     /// 当前打开的插件整页设置 id。
     pub plugin_detail: Option<String>,
+    /// zenfile.recovery 插件面板的只读快照（扫描结果由 App 持有）。
+    pub recovery: &'a crate::app::RecoveryUi,
     /// 后台文件操作最大并发路数。
     pub max_concurrency: usize,
     /// 文件操作默认策略 / 自定义线程数 / 当前安全线程上限。
@@ -1127,8 +1229,6 @@ pub struct Draw<'a> {
     pub pick_cfg: crate::pickagent::AgentConfig,
     /// 自绘校验文件选择器快照（替代系统 Open 对话框）。
     pub picker: Option<crate::app::FilePickerState>,
-    /// 每个操作任务进度窗口的视图（0 进度条 / 1 速度）。
-    pub op_views: HashMap<u64, u8>,
     /// 用户隐藏的进度窗口 id。
     pub hidden_op_windows: HashSet<u64>,
     /// 地址栏下拉是否显示带系统属性的文件夹。
@@ -1171,10 +1271,6 @@ pub struct Draw<'a> {
     /// Advanced-search popup visibility. Menus disappear in one piece: a
     /// fading outline made the icons vanish before the frame did.
     pub search_panel: bool,
-    /// Absolute screen position of the themed tray popup.
-    pub tray_menu: Option<(f32, f32)>,
-    /// When the tray popup opened (grace period before focus-loss dismissal).
-    pub tray_menu_at: Instant,
     /// Startup restore mode for the settings page.
     pub startup_mode: u8,
     /// Paths offered by the "restore session?" prompt.
@@ -1246,14 +1342,28 @@ fn close_menu(d: &mut Draw) {
     d.menu_rect = None;
     d.submenu = None;
     d.submenu_rect = None;
+    // 关掉之后这张菜单的按钮锚点就作废了：留着会让下一次右键菜单（没有锚点）
+    // 误按「贴按钮」的规则落位。
+    clear_menu_anchor(d);
     // The dismissing pointer release belongs to the menu only. Nothing else
     // in this frame (row underneath, tray popup, search panel, ...) may act
     // on it, otherwise a closed menu can be re-opened one frame later.
     d.clicks_blocked = true;
 }
 
+/// 传给 `menu_scroll_body` 的高度提示：新建菜单的卡片额外高度**不算内容高**，
+/// 否则明明装得下也会被判成超长、退场时整张卡变成滚动式。
+fn menu_content_hint(d: &Draw, menu: MenuId) -> f32 {
+    if matches!(menu, MenuId::NewItem | MenuId::SubNew) {
+        return new_menu_wanted_h(d) + POPUP_MARGIN * 2.0;
+    }
+    menu_height_hint(d, menu)
+}
+
 fn open_menu(d: &mut Draw, menu: MenuId, pos: Pos2) {
     if d.inert { return; }
+    // 默认按指针落位；只有 `open_menu_below` 会把「贴哪个按钮」写进来。
+    clear_menu_anchor(d);
     // A fresh popup always supersedes any closing ghost.
     d.menu_exit = None;
     d.menu_exit_request = None;
@@ -1317,12 +1427,64 @@ fn open_menu_centered(d: &mut Draw, menu: MenuId, center_x: f32, y: f32) {
     open_menu(d, menu, egui::pos2(x, y));
 }
 
+/// 按钮下拉：菜单**贴着这个按钮正下方**展开（左缘对齐按钮左缘），不再跟着
+/// 指针、也不居中。右键菜单继续用 `open_menu`（跟鼠标）。
+fn open_menu_below(d: &mut Draw, menu: MenuId, btn: Rect) {
+    open_menu(d, menu, btn.center());
+    set_menu_anchor(d, btn.translate(d.menu_origin.to_vec2()));
+}
+
+/// 「这张菜单贴哪个按钮」——主窗口客户区坐标。存在 Context 临时槽里而不是
+/// `Draw` 上：`Draw` 每帧重建，菜单却要跨帧保持同一个锚点。
+fn menu_anchor_id() -> Id { Id::new("zf-menu-anchor") }
+
+fn set_menu_anchor(d: &Draw, btn: Rect) {
+    d.ctx.data_mut(|m| m.insert_temp(menu_anchor_id(), btn));
+}
+
+fn clear_menu_anchor(d: &Draw) {
+    d.ctx.data_mut(|m| m.remove::<Rect>(menu_anchor_id()));
+}
+
+fn menu_anchor(d: &Draw) -> Option<Rect> {
+    d.ctx.data(|m| m.get_temp::<Rect>(menu_anchor_id()))
+}
+
+/// 按钮锚点的落位（纯几何）：左缘对齐按钮左缘、紧贴按钮下方；右边放不下
+/// 就翻成「右缘对齐按钮右缘」向左长；下面放不下就翻到按钮上方。
+/// 返回 `(锚点, pivot)`，与 `menu_place_in` 同义。
+fn menu_place_below_in(sr: Rect, w: f32, h: f32, btn: Rect) -> (Pos2, Align2) {
+    let gap = 2.0;
+    let x_right = (sr.right() - 4.0).max(sr.left() + 4.0);
+    let (x, top) = if btn.left() + w <= x_right {
+        (btn.left().max(sr.left() + 4.0), Align2::LEFT_TOP)
+    } else {
+        ((btn.right() - w).max(sr.left() + 4.0), Align2::LEFT_TOP)
+    };
+    let below = btn.bottom() + gap;
+    let above = btn.top() - gap;
+    if below + h <= sr.bottom() - 4.0 {
+        (egui::pos2(x, below), top)
+    } else if above - h >= sr.top() + 4.0 {
+        (egui::pos2(x, above), Align2::LEFT_BOTTOM)
+    } else {
+        // 上下一共放不下：贴着上缘往下画，高度交给菜单内部滚动。
+        (egui::pos2(x, (sr.top() + 4.0).max(below.min(sr.bottom() - h - 4.0))),
+         Align2::LEFT_TOP)
+    }
+}
+
 fn body_font(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 
 /// 菜单上一次实测到的高度（按菜单种类缓存）。翻转判定要用真实高度，
 /// 但高度只有画完才知道；缓存上一次的值即可，首帧用保守默认值。
 fn menu_height_hint(d: &Draw, menu: MenuId) -> f32 {
-    let id = Id::new(("zf-menu-h", menu_token(menu)));
+    // 「新建」按内容算（容器行 + 每个分组），不读实测值：它内部是滚动区，
+    // 实测值恒等于视口高度，历史值一旦偏小就永远长不回去。
+    if matches!(menu, MenuId::NewItem | MenuId::SubNew) {
+        // 卡片高度自适应内容，只按屏幕比例封顶；固定加高已经删掉。
+        return (new_menu_wanted_h(d) + POPUP_MARGIN * 2.0).min(new_menu_cap_h(d));
+    }    let id = Id::new(("zf-menu-h", menu_token(menu)));
     d.ctx.data(|m| m.get_temp::<f32>(id)).unwrap_or(260.0)
 }
 
@@ -1336,6 +1498,17 @@ fn menu_height_remember(d: &Draw, menu: MenuId, h: f32) {
 /// 返回 `(fixed_pos, pivot)`——pivot 决定 Area 用哪个角对齐 `fixed_pos`，
 /// 因此无需事先知道精确高度也能向左/向上生长。
 fn menu_place(d: &Draw, menu: MenuId, anchor: Pos2) -> (Pos2, Align2) {
+    // 按钮下拉：贴按钮正下方；右键菜单没有锚点按钮，继续跟指针。
+    if let Some(btn) = menu_anchor(d) {
+        let sr = d.ctx.screen_rect();
+        return menu_place_below_in(sr, menu_outer_width(d, menu),
+                                   menu_height_hint(d, menu), btn);
+    }
+    menu_place_pointer(d, menu, anchor)
+}
+
+/// 纯指针落位（右键菜单、子菜单）：锚点就是鼠标/父行位置。
+fn menu_place_pointer(d: &Draw, menu: MenuId, anchor: Pos2) -> (Pos2, Align2) {
     let sr = d.ctx.screen_rect();
     let w = menu_outer_width(d, menu);
     let h = menu_height_hint(d, menu);
@@ -1443,6 +1616,8 @@ fn menu_slide(pivot: Align2, k: f32) -> egui::Vec2 {
 const POPUP_CORNER: u8 = 10;
 const POPUP_MARGIN: f32 = 7.0;
 const POPUP_ITEM_H: f32 = 30.0;
+/// 分组分隔线占的高度（见 `menu_sep`）：1pt 线 + 上下各 3pt 留白。
+const MENU_SEP_H: f32 = 7.0;
 /// 悬停展开「打开」子菜单前的驻留时间。立即展开会让指针只是路过就弹出
 /// 一整片应用列表，想点右邻格子还得先绕开。
 const OPEN_SUB_DELAY: f32 = 0.5;
@@ -1529,9 +1704,7 @@ fn menu_body_width(d: &Draw, menu: MenuId) -> f32 {
         ],
         MenuId::More => vec![
             ("新建窗口", 0.0, false),
-            ("撤销 / 重做占位", 0.0, false), ("复制路径", 0.0, false),
-            ("显示隐藏的项目", 0.0, false), ("文件操作", 0.0, false),
-            ("设置", sc(Cmd::OpenSettings), false),
+            ("文件操作", 0.0, false), ("设置", sc(Cmd::OpenSettings), false),
         ],
         MenuId::Blank | MenuId::Context(_) => vec![
             ("重命名", sc(Cmd::RenameStart), false),
@@ -1651,6 +1824,11 @@ fn menu_body_width(d: &Draw, menu: MenuId) -> f32 {
     // 节距就是格子宽（`NEW_TILE_W`），不额外放宽——格子越宽图标之间越空。
     if matches!(menu, MenuId::NewItem | MenuId::SubNew) {
         return w.max(4.0 * NEW_TILE_W).clamp(4.0 * NEW_TILE_W, 380.0);
+    }
+    // 「查看」是一行三格的布局网格，宽度按格子节距给，别按文字行的宽度收窄。
+    if matches!(menu, MenuId::View | MenuId::SubView) {
+        return w.max(VIEW_COLS as f32 * VIEW_CELL_W)
+            .clamp(VIEW_COLS as f32 * VIEW_CELL_W, 300.0);
     }
     w.clamp(160.0, 240.0)
 }
@@ -2019,6 +2197,8 @@ fn flat_button(
     label: Option<&str>,
     enabled: bool,
     key: &str,
+    // 右侧补一个下拉箭头：这个按钮点开的是菜单，不是立刻执行命令。
+    arrow: bool,
 ) -> Response {
     let r = ui.interact(rect, ui.id().with(key), Sense::click());
     let t = d.theme;
@@ -2041,15 +2221,25 @@ fn flat_button(
                       anim::dim(t.row_selected, press * 0.6));
     }
     let fg = if enabled { t.text } else { t.text_faint };
-    // Centre the icon+label group inside the button's click rectangle.
+    // Centre the icon+label group inside the button's click rectangle. The
+    // chevron sits in its own slice on the right, so the group is shifted left
+    // by exactly that slice instead of overlapping it.
+    let arrow_w = if arrow && label.is_some() { CHIP_ARROW_W } else { 0.0 };
     let x0 = match label {
-        Some(l) => rect.center().x - (16.0 + 8.0 + width(p, l, 12.5)) * 0.5,
+        Some(l) => rect.center().x - (16.0 + 8.0 + width(p, l, 12.5) + arrow_w) * 0.5,
         None => rect.center().x - 8.0,
     };
     let ir = Rect::from_min_size(egui::pos2(x0, rect.center().y - 8.0), egui::vec2(16.0, 16.0));
     mono_icon(d, p, icon, ir, fg);
     if let Some(l) = label {
         text(p, egui::pos2(x0 + 24.0, rect.center().y), Align2::LEFT_CENTER, l, 12.5, fg);
+        if arrow_w > 0.0 {
+            let cx = x0 + 24.0 + width(p, l, 12.5) + 4.0;
+            mono_icon(d, p, MonoIcon::ChevronDown,
+                      Rect::from_min_size(egui::pos2(cx, rect.center().y - 4.0),
+                                          egui::vec2(8.0, 8.0)),
+                      anim::mix(t.text_sub, t.text, hover * 0.6));
+        }
     }
     r
 }
@@ -2256,11 +2446,13 @@ fn strip_height(kind: LayoutKind) -> f32 {
 
 /// Actions behind user-dropped button bricks. They are the SAME actions the
 /// menus and shortcuts emit, so a custom button can never drift out of sync.
-fn layout_button_action(d: &mut Draw, b: LayoutButton, pos: Pos2) {
+/// `btn` 是按钮矩形：菜单类按钮要**贴着按钮正下方**展开（不是跟着鼠标）。
+fn layout_button_action(d: &mut Draw, b: LayoutButton, btn: Rect) {
     let leaf = d.active_leaf;
+    let pos = btn.center();
     match b {
         // 自定义布局里的「新建」按钮同样打开完整下拉，而不是只建文件夹。
-        LayoutButton::NewFolder => open_menu(d, MenuId::NewItem, pos),
+        LayoutButton::NewFolder => open_menu_below(d, MenuId::NewItem, btn),
         LayoutButton::Refresh => emit(d, Action::Refresh { leaf }),
         LayoutButton::Back => emit(d, Action::Back { leaf }),
         LayoutButton::Forward => emit(d, Action::Forward { leaf }),
@@ -2269,13 +2461,14 @@ fn layout_button_action(d: &mut Draw, b: LayoutButton, pos: Pos2) {
         LayoutButton::Paste => emit(d, Action::Paste { leaf }),
         LayoutButton::Delete => emit(d, Action::DeleteSel { leaf }),
         LayoutButton::Search => emit(d, Action::FocusSearch),
-        LayoutButton::Sort => open_menu(d, MenuId::Sort, pos),
-        LayoutButton::View => open_menu(d, MenuId::View, pos),
-        LayoutButton::More => open_menu(d, MenuId::More, pos),
+        LayoutButton::Sort => open_menu_below(d, MenuId::Sort, btn),
+        LayoutButton::View => open_menu_below(d, MenuId::View, btn),
+        LayoutButton::More => open_menu_below(d, MenuId::More, btn),
         LayoutButton::Cut => emit(d, Action::CutSel { leaf }),
         LayoutButton::Rename => emit(d, Action::RenameStart { leaf, path: None }),
         LayoutButton::Share => emit(d, Action::CopyPath { leaf }),
     }
+    let _ = pos;
 }
 
 /// One small, real button. Shared by the live chrome strips and the WYSIWYG
@@ -2298,10 +2491,20 @@ fn paint_chip(
         egui::pos2(r.left() + 3.0, r.center().y - icon_sz * 0.5),
         egui::vec2(icon_sz, icon_sz));
     mono_icon(d, p, layout_editor::kind_icon(LayoutKind::Button(btn)), ir, t.text_sub);
+    // 打开菜单的按钮带下拉箭头——预览里的缩略按钮也要有，否则「设置里的样子」
+    // 和真实按钮又对不上。
+    let arrow_w = if btn.opens_menu() && r.width() > icon_sz + 16.0 { 10.0 } else { 0.0 };
+    if arrow_w > 0.0 {
+        let cs = 7.0;
+        let cr = Rect::from_min_size(
+            egui::pos2(r.right() - 9.0, r.center().y - cs * 0.5), egui::vec2(cs, cs));
+        mono_icon(d, p, MonoIcon::ChevronDown, cr,
+                  anim::mix(t.text_faint, t.text, hover * 0.7));
+    }
     if r.width() > icon_sz + 20.0 {
         let fs = (r.height() * 0.38).clamp(7.0, 11.0);
         text(p, egui::pos2(r.left() + icon_sz + 6.0, r.center().y), Align2::LEFT_CENTER,
-             &fit(p, btn.label(), fs, r.width() - icon_sz - 9.0), fs, t.text);
+             &fit(p, btn.label(), fs, r.width() - icon_sz - 9.0 - arrow_w), fs, t.text);
     }
 }
 
@@ -2325,7 +2528,7 @@ fn draw_chip_cluster(
         let resp = ui.interact(r, ui.id().with(("zfl-chip", key, i)), Sense::click());
         let hv = anim::fade(d.ctx, ("zfl-chip-h", key, i), resp.hovered(), anim::HOVER);
         paint_chip(d, p, r, *b, t, hv, 0.0);
-        if released_r(d, &resp) { layout_button_action(d, *b, r.center()); }
+        if released_r(d, &resp) { layout_button_action(d, *b, r); }
         x += cw;
     }
     (x - full.left() + 4.0).min(full.width() * 0.70)
@@ -2378,6 +2581,8 @@ fn p_line(ui: &mut Ui, color: Color32) {
 const CHIP_W_LABEL: f32 = 78.0;
 const CHIP_W_ICON: f32 = 30.0;
 const CHIP_GAP: f32 = 2.0;
+/// 带下拉箭头的按钮要比别处宽出这一段（箭头 + 间隙）。
+const CHIP_ARROW_W: f32 = 12.0;
 /// 右侧簇（排序/查看/更多）中带文字按钮的宽度。
 const RIGHT_W_LABEL: f32 = 88.0;
 /// 插件 AI 按钮：带文字 / 纯图标两档宽度。
@@ -2415,24 +2620,79 @@ fn command_row_fits_compact(n_chips: usize, width: f32) -> bool {
 /// 这一排按钮。**新建永远带文字**，其余按钮在 `labelled=false`（窗口放不下）
 /// 时退化成纯图标——和内置命令栏的规则一致。之前整排共用一个开关，新建
 /// 也被一起缩成图标，用户明确要求「除了新建按钮」。
-fn native_chip_row(
-    d: &mut Draw, ui: &Ui, x0: f32, y: f32, h: f32,
-    chips: &[LayoutButton], key: usize, labelled: bool,
-) -> f32 {
-    let mut x = x0;
-    for (i, b) in chips.iter().enumerate() {
-        // 新建不受紧凑模式影响：它是要主操作，永远带文字。
-        let with_text = labelled || matches!(b, LayoutButton::NewFolder);
-        let w = if with_text { CHIP_W_LABEL } else { CHIP_W_ICON };
-        let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-        let id = format!("zfl-native-chip-{key}-{i}");
-        let resp = flat_button(d, ui, r,
-            layout_editor::kind_icon(LayoutKind::Button(*b)),
-            if with_text { Some(b.label()) } else { None }, true, &id);
-        if released_r(d, &resp) { layout_button_action(d, *b, r.center()); }
+/// 命令栏按钮排的**唯一**布局规则：前 `n-3` 个贴左排，最后 3 个贴右排
+/// （与设置里「布局」预览的参考图槽位一致：删除 / 视图 / 更多 在右侧）。
+/// 真实命令栏只调这一个函数，不再自己算坐标。
+fn chip_width(b: &LayoutButton, labelled: bool) -> f32 {
+    let base = if labelled || matches!(b, LayoutButton::NewFolder) {
+        CHIP_W_LABEL
+    } else {
+        CHIP_W_ICON
+    };
+    base + if b.opens_menu() { CHIP_ARROW_W } else { 0.0 }
+}
+
+fn command_chip_rects(chips: &[LayoutButton], left: f32, right: f32, y: f32, h: f32,
+                      labelled: bool) -> Vec<Rect> {
+    let n = chips.len();
+    let split = n.saturating_sub(3);
+    let mut out: Vec<Rect> = Vec::with_capacity(n);
+    let mut x = left;
+    for b in &chips[..split] {
+        out.push(Rect::from_min_size(egui::pos2(x, y), egui::vec2(chip_width(b, labelled), h)));
+        x += chip_width(b, labelled) + CHIP_GAP;
+    }
+    // 右侧组从右缘往回排，保证最后一项真的贴住右边。
+    let mut tail: Vec<Rect> = Vec::with_capacity(n - split);
+    let mut x = right;
+    for b in chips[split..].iter().rev() {
+        let w = chip_width(b, labelled);
+        x -= w;
+        tail.push(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+        x -= CHIP_GAP;
+    }
+    tail.reverse();
+    out.extend(tail);
+    out
+}
+
+/// 普通横条里的按钮排：从左往右排，不做左右分组。
+fn left_chip_rects(chips: &[LayoutButton], left: f32, y: f32, h: f32,
+                   labelled: bool) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(chips.len());
+    let mut x = left;
+    for b in chips {
+        let w = chip_width(b, labelled);
+        out.push(Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
         x += w + CHIP_GAP;
     }
-    x
+    out
+}
+
+/// 画一排按钮，返回用掉的右缘（`right = None` 时才需要调用方接着排内容）。
+///
+/// 命令栏传 `Some(右边界)`：前 n-3 个贴左、最后 3 个贴右，和设置里的布局
+/// 预览一致。普通横条传 `None`：从左往右排。打开菜单的按钮一律带下拉箭头。
+fn native_chip_row(
+    d: &mut Draw, ui: &Ui, left: f32, right: Option<f32>, y: f32, h: f32,
+    chips: &[LayoutButton], key: usize, labelled: bool,
+) -> f32 {
+    let rects = match right {
+        Some(r) => command_chip_rects(chips, left, r, y, h, labelled),
+        None => left_chip_rects(chips, left, y, h, labelled),
+    };
+    for (i, (b, r)) in chips.iter().zip(rects.iter()).enumerate() {
+        // 新建不受紧凑模式影响：它是主操作，永远带文字。
+        let with_text = labelled || matches!(b, LayoutButton::NewFolder);
+        let id = format!("zfl-native-chip-{key}-{i}");
+        let resp = flat_button(d, ui, *r,
+            layout_editor::kind_icon(LayoutKind::Button(*b)),
+            if with_text { Some(b.label()) } else { None }, true, &id,
+            // 打开菜单的按钮必须带下拉箭头（用户第四次提这条）。
+            b.opens_menu());
+        if released_r(d, &resp) { layout_button_action(d, *b, *r); }
+    }
+    rects.last().map(|r| r.right()).unwrap_or(left)
 }
 
 /// One blueprinted horizontal strip. Top / Center docks use top panels; the
@@ -2475,7 +2735,7 @@ fn draw_strip_panel(
                 LayoutKind::AddressBar | LayoutKind::CommandBar)
             {
                 let ch = (full.height() - 6.0).clamp(12.0, 30.0);
-                lead = native_chip_row(d, ui, full.left() + 6.0, full.top() + 3.0,
+                lead = native_chip_row(d, ui, full.left() + 6.0, None, full.top() + 3.0,
                                        ch, &spec.chips, tag * 100 + spec.key, true)
                     - full.left();
             }
@@ -2607,7 +2867,7 @@ fn draw_inner_strip(d: &mut Draw, ui: &Ui, r: Rect,
     if !chips.is_empty() {
         // A blank / status bar parked inside a pane is a real container.
         let ch = (r.height() - 6.0).clamp(12.0, 28.0);
-        native_chip_row(d, ui, r.left() + 6.0, r.top() + 3.0,
+        native_chip_row(d, ui, r.left() + 6.0, None, r.top() + 3.0,
                         ch, chips, 300 + kind_row_tag(kind), true);
         return;
     }
@@ -2706,7 +2966,6 @@ fn draw_side_pane(
                 draw_inner_strip(d, &*ui, sr, it.kind, &chips);
             }
 
-            guard_edge(d.ctx, sash);
             // 同样登记给框选让路（导航窗格分界也是 raw-input 手势的禁区）。
             d.press.sash_rects.push(sash.expand2(egui::vec2(2.0, 0.0)));
             let grip = ui.interact(sash, ui.id().with(("sash", panel_id)), Sense::click_and_drag());
@@ -2770,7 +3029,7 @@ fn draw_side_strip(d: &mut Draw, ctx: &Context, dock: LayoutDock, key: usize, ki
                                               egui::vec2(14.0, 14.0)), t.text_sub);
                 text(&p, egui::pos2(br.left() + 24.0, br.center().y), Align2::LEFT_CENTER,
                      b.label(), 10.5, t.text);
-                if released_r(d, &resp) { layout_button_action(d, b, br.center()); }
+                if released_r(d, &resp) { layout_button_action(d, b, br); }
                 return;
             }
             text(&p, egui::pos2(r.left() + 8.0, r.top() + 14.0), Align2::LEFT_TOP,
@@ -2784,8 +3043,11 @@ fn draw_side_dock(d: &mut Draw, ctx: &Context, tree: &Node, dock: LayoutDock) {
     // 插件可通过 host_chrome 的 preview_pane 声明隐藏右侧「详细信息」窗格，
     // 阅读器页面不应再显示文件属性面板。
     let chrome = chrome_mask_for_active(d, tree);
-    let hide_preview = chrome.hides(zenfile_core::plugins::ChromePart::PreviewPane);
-    let hide_nav = chrome.hides(zenfile_core::plugins::ChromePart::NavPane);
+    let tasks_active = tree.pane(d.active_leaf)
+        .map(|p| is_tasks(&p.tab().path)).unwrap_or(false);
+    let hide_preview = tasks_active || chrome.hides(zenfile_core::plugins::ChromePart::PreviewPane);
+    let hide_nav = (tasks_active && !crate::taskprefs::get().nav_side)
+        || chrome.hides(zenfile_core::plugins::ChromePart::NavPane);
     for (i, b) in cfg.blocks(dock).iter().enumerate() {
         match b.kind {
             LayoutKind::NavPane | LayoutKind::DirectoryBar => {
@@ -2805,7 +3067,8 @@ fn draw_side_dock(d: &mut Draw, ctx: &Context, tree: &Node, dock: LayoutDock) {
 
 pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur) {
     crate::app::diag_ui_begin();
-    clear_edge_guards();
+    // 命中区按帧登记，旧矩形不能跨帧存活。
+    crate::hit::begin_frame();
     let ctx = d.ctx;
     let t = d.theme;
     // The backdrop must be the FIRST shape in the shared background layer.
@@ -2828,8 +3091,6 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
     // gesture dispatch uses to tell a row press from an empty-space press.
     d.press.nav_targets.clear();
     d.press.pane_targets.clear();
-    // 每帧由标题栏重新发布空白拖拽区；未绘制标题栏时禁用整窗拖动兜底。
-    d.press.titlebar_empty_from = f32::MAX;
     d.press.drag_hints.clear();
     d.press.stage_rect = None;
     d.press.stage_rows.clear();
@@ -2981,23 +3242,6 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
     draw_cloud_logout_confirm(d, ctx);
     draw_confirm(d, ctx);
     dialogs::draw_rename_failure_window(d, ctx);
-    draw_tray_menu(d, ctx);
-    // TEMP VERIFY HOTKEY (F8) — open Properties for selected/first item. REMOVE AFTER VERIFICATION.
-    if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
-        let p = d.press.context_path.clone().or_else(|| {
-            tree.pane(d.active_leaf).and_then(|pn| {
-                let tb = pn.tab();
-                properties_fallback_target(
-                    &tb.path,
-                    tb.view.selected_entries().first().map(|e| e.path.as_path()),
-                    tb.view.entries.first().map(|e| e.path.as_path()),
-                )
-            })
-        });
-        if let Some(p) = p {
-            emit(d, Action::ShowProperties { path: p });
-        }
-    }
     draw_properties_window(d, ctx);
     dialogs::draw_format_window(d, ctx);
     dialogs::draw_space_window(d, ctx);
@@ -3008,10 +3252,6 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
     draw_split_drag_preview(d);
     draw_plugin_fx(d, ctx);
     draw_ai_panel(d, ctx);
-    // Last in the frame: the resize grips must win the cursor and must see the
-    // press before any popup can swallow it. See `resize_grip` for why a
-    // frameless window needs this at all.
-    draw_window_resize_borders(d);
     draw_toasts(d, ctx);
     crate::app::diag_stage("u_popups");
 }
@@ -3241,7 +3481,7 @@ pub fn draw_ai_panel(d: &mut Draw, ctx: &Context) {
     if d.ai.want_settings {
         d.ai.want_settings = false;
         // mini 版没有插件分区，AI 面板的「设置」也就没有落点。
-        #[cfg(not(feature = "mini"))]
+        #[cfg(feature = "plugins")]
         {
             d.actions.push(Action::SetSettingsSection(SEC_PLUGINS));
             d.actions.push(Action::OpenSettings);
@@ -3356,7 +3596,7 @@ fn ai_panel_body(d: &mut Draw, ui: &mut Ui, area: Rect, a: f32) {
     // ---- 主体：未配置 → 引导；否则 → 消息 ----
     // 页面切换（会话/引导）整体做一次淡入上浮，避免硬切。
     let page = crate::ai::page(d.ai);
-    let pg = anim::since_change(&ctx, "ai-page", page, 0.18);
+    let pg = anim::since_change(&ctx, "ai-page", page, anim::NORMAL);
     let body = body.translate(egui::vec2(0.0, (1.0 - pg) * 8.0));
     let ba = a * pg;
     if !d.ai.ready() {
@@ -3524,7 +3764,7 @@ fn ai_provider_editor(d: &mut Draw, ui: &mut Ui, p: &Painter, area: Rect, a: f32
     let card0 = Rect::from_center_size(area.center(), egui::vec2(w, h));
 
     // 入场/退场：先缩后淡；退场动画跑完才真正清掉 editing。
-    let open = anim::fade(&ctx, "ai-modal-in", !d.ai.modal_closing, 0.18);
+    let open = anim::fade(&ctx, "ai-modal-in", !d.ai.modal_closing, anim::NORMAL);
     if d.ai.modal_closing && open < 0.02 {
         d.ai.editing = None;
         d.ai.draft = None;
@@ -3868,7 +4108,7 @@ fn ai_step_models(d: &mut Draw, ui: &mut Ui, p: &Painter, area: Rect, a: f32) {
         let caret = Rect::from_center_size(
             egui::pos2(rr.right() - 16.0, rr.center().y), egui::vec2(20.0, 20.0));
         let flip = anim::fade(d.ctx, ("ai-mr-c", id_base.clone(), m.id.clone()),
-                              d.ai.model_row_open.as_deref() == Some(m.id.as_str()), 0.18);
+                              d.ai.model_row_open.as_deref() == Some(m.id.as_str()), anim::NORMAL);
         let ang = flip * std::f32::consts::PI;
         let (sn, cs) = ang.sin_cos();
         let rot = |dx: f32, dy: f32| egui::vec2(dx * cs - dy * sn, dx * sn + dy * cs);
@@ -4233,7 +4473,7 @@ fn ai_input_box(d: &mut Draw, ui: &mut Ui, p: &Painter, outer: Rect, a: f32) {
     let spress = anim::pressed_scale(&ctx, "ai-send-p",
                                      can_send && sresp.is_pointer_button_down_on());
     // 可发送时按钮从"禁用灰"平滑亮起，而不是一有字就硬变蓝。
-    let ready = anim::fade(&ctx, "ai-send-ready", can_send, 0.18);
+    let ready = anim::fade(&ctx, "ai-send-ready", can_send, anim::NORMAL);
     let sr = anim::scale(send_r, spress * (0.94 + 0.06 * ready));
     let fill = anim::mix(t.control_bg, anim::mix(t.accent, Color32::WHITE, shov * 0.14), ready);
     let edge = anim::mix(t.control_border, t.accent, ready);
@@ -4509,421 +4749,6 @@ fn draw_plugin_fx(d: &mut Draw, ctx: &Context) {
     }
 }
 
-/// Width of the straight edge grips, in egui points.
-const RESIZE_EDGE: f32 = 8.0;
-/// A diagonal grip also covers this much of the neighbouring edge.
-const RESIZE_CORNER: f32 = 18.0;
-
-/// Which native resize grip sits under `p` inside window rect `s`.
-///
-/// Corners win over straight edges so the bottom-right 18x18 square is a
-/// two-axis resize instead of a horizontal one.
-fn resize_grip(s: Rect, p: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
-    resize_grip_scaled(s, p, 1.0)
-}
-
-/// `scale` = pixels_per_point。命中区与 `GetWindowRect` 的物理像素一致，
-/// 不能拿 `ctx.screen_rect()`（客户区、逻辑点）去量真实窗口四角：无边框
-/// 窗口仍有一圈 DWM 不可见边框，客户区比实际窗口小一圈，四角定位就会
-/// 整体内缩、够不到真正的窗口角。
-fn resize_grip_scaled(s: Rect, p: Pos2, scale: f32) -> Option<(ResizeDirection, CursorIcon)> {
-    let scale = scale.max(0.01);
-    let (edge, corner, tol) = (RESIZE_EDGE * scale, RESIZE_CORNER * scale, 2.0 * scale);
-    let (l, r, t, b) = (p.x - s.left(), s.right() - p.x, p.y - s.top(), s.bottom() - p.y);
-    // The pointer can legitimately sit 1-2 px outside the outer rect while
-    // crossing an edge; anything further away is a different window.
-    if l < -tol || r < -tol || t < -tol || b < -tol { return None; }
-    let (el, er, et, eb) = (l <= edge, r <= edge, t <= edge, b <= edge);
-    let (cl, cr, ct, cb) = (l <= corner, r <= corner, t <= corner, b <= corner);
-    if !el && !er && !et && !eb { return None; }
-    use ResizeDirection::*;
-    // `CursorIcon` has a `None` variant, so keep it qualified: a glob import
-    // would shadow `Option::None` and break every early return below.
-    if (el && ct) || (cl && et) { return Some((NorthWest, CursorIcon::ResizeNwSe)); }
-    if (er && ct) || (cr && et) { return Some((NorthEast, CursorIcon::ResizeNeSw)); }
-    if (el && cb) || (cl && eb) { return Some((SouthWest, CursorIcon::ResizeNeSw)); }
-    if (er && cb) || (cr && eb) { return Some((SouthEast, CursorIcon::ResizeNwSe)); }
-    if el { return Some((West, CursorIcon::ResizeHorizontal)); }
-    if er { return Some((East, CursorIcon::ResizeHorizontal)); }
-    if et { return Some((North, CursorIcon::ResizeVertical)); }
-    if eb { return Some((South, CursorIcon::ResizeVertical)); }
-    None
-}
-
-fn window_resize_blocked(d: &Draw) -> bool {
-    d.maximized || d.inert || d.menu.is_some() || d.submenu.is_some()
-        || d.tray_menu.is_some() || d.search_panel
-        || d.press.file_drag.is_some() || d.press.tab_drag.is_some()
-        || d.press.marquee.map(|m| m.active).unwrap_or(false)
-        || d.press.layout_drag.is_some() || d.press.layout_editor.is_some()
-}
-
-fn resize_grip_at_screen(
-    ctx: &Context, cursor: (i32, i32),
-) -> Option<(ResizeDirection, CursorIcon)> {
-    let [x0, y0, w0, h0] = crate::tray::window_rect()?;
-    if w0 < 200 || h0 < 150 { return None; }
-    let ppp = ctx.pixels_per_point().max(0.01);
-    let pos = egui::pos2((cursor.0 - x0) as f32, (cursor.1 - y0) as f32);
-    let outer = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w0 as f32, h0 as f32));
-    let logical = egui::pos2(pos.x / ppp, pos.y / ppp);
-    if edge_guarded(ctx, logical) { return None; }
-    let grip = resize_grip_scaled(outer, pos, ppp)?;
-    // 标题栏右上角是三个窗口按钮（最小化/最大化/关闭）。旧实现把整条
-    // 「按钮总宽 + 8pt」的顶带都排除，导致**右上角完全不能缩放**（用户
-    // 实测点关闭按钮旁拖不动）。现在只排除按钮矩形内部，四周让出缩放带，
-    // 于是 NE 角恢复可缩放，按钮本身仍可正常点击。
-    if matches!(grip.0, ResizeDirection::North | ResizeDirection::NorthEast) {
-        let btns_left = outer.width() - (WINBTN_W * 3.0) * ppp;
-        let btns_right = outer.width();
-        let btns_bottom = TITLE_H * ppp;
-        let inset = RESIZE_EDGE * ppp;
-        let inside_buttons = pos.x > btns_left + inset && pos.x < btns_right - inset
-            && pos.y < btns_bottom - inset;
-        if inside_buttons { return None; }
-    }
-    Some(grip)
-}
-
-/// Restore window resizing for the frameless shell.
-///
-/// `with_decorations(false)` makes winit answer `WM_NCCALCSIZE` with the whole
-/// window as client area, and `WM_NCHITTEST` reports `HTCLIENT` even 1 px from
-/// an edge: `WS_SIZEBOX` is set but inert, so Windows never starts its own
-/// sizing loop. The eight grips are recreated here — a fresh primary press in
-/// an edge band records a `FrameGesture`, and `App::raw_input_hook` applies the
-/// new outer rect **before** egui lays out, so the frame is painted at the size
-/// the window already has.
-///
-/// `ViewportCommand::BeginResize` (the OS modal loop) is NOT used: on this
-/// frameless window the posted `WM_NCLBUTTONDOWN` never starts a sizing loop,
-/// so the window does not move at all.
-/// 仅在 ZF_FRAME_DIAG 环境变量存在时记录窗口手势诊断，正式运行零开销。
-fn frame_diag(msg: &str) {
-    if std::env::var_os("ZF_FRAME_DIAG").is_none() { return; }
-    use std::io::Write;
-    let path = std::env::temp_dir().join("zenfile-framediag.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
-        .open(path) {
-        let _ = writeln!(f, "{msg}");
-    }
-}
-
-fn draw_window_resize_borders(d: &mut Draw) {
-    let ctx = d.ctx;
-    // 1) 进行中的手势只负责「继续要帧」。真正的 SetWindowPos 在
-    //    `App::raw_input_hook` 里下发——必须早于 egui 排版，否则缩放会
-    //    慢一帧（放大留黑、缩小滞后）。
-    if d.press.frame_gesture.is_some() {
-        if !crate::native_drag::pointer_down() {
-            d.press.frame_gesture = None;
-            return;
-        }
-        // 手势期间不节流：窗口边界每落后一帧，就会在光标与窗口之间露一条
-        // 还没画的区域（越快越宽，实测高速拖动 40~50px）。绘制本身只要
-        // 1.5ms，节流只会白白推迟这一帧。
-        ctx.request_repaint();
-        return;
-    }
-
-    // 1b) 标题栏空白区兜底。drag_r 在部分布局 / 坐标空间下拿不到
-    //     drag_started，窗口就完全拖不动；用 raw 起点与位移再补一次。
-    //     tab_drag / file_drag 在跑时不介入，避免抢走标签和文件拖动。
-    if d.press.frame_gesture.is_none() && !d.inert
-        && d.menu.is_none() && d.submenu.is_none()
-        && d.press.tab_drag.is_none() && d.press.file_drag.is_none()
-        && d.press.marquee.map(|m| !m.active).unwrap_or(true) {
-        let (origin, latest, down) = ctx.input(|i| (
-            i.pointer.press_origin(), i.pointer.latest_pos(),
-            i.pointer.primary_down()));
-        if down {
-            if let (Some(o), Some(q)) = (origin, latest) {
-                let s = ctx.screen_rect();
-                // 关键：起始点必须落在标签条右侧的空白区。若把整条标题栏
-                // 都算作窗口拖动兜底，慢速拖标签（每帧 4~9px）会先触发
-                // start_frame_move，frame_gesture 随后锁死手势，标签就再也
-                // 拖不动 / 拖不出新窗口。
-                let empty_from = d.press.titlebar_empty_from.max(s.left() + 36.0);
-                let in_title = o.y >= s.top() && o.y <= s.top() + TITLE_H
-                    && o.x >= empty_from
-                    && o.x <= s.right() - 150.0;
-                if in_title && o.distance(q) > 4.0 {
-                    start_frame_move(d);
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-        }
-    }
-
-    // 2) Arm a NEW resize gesture: press frame only, press origin on an edge,
-    //    and no file/tab/marquee drag in progress. `primary_down()` is
-    //    deliberately NOT used - a drag merely passing through the edge band
-    //    must never resize the window or steal its mouse capture.
-    let pressed = ctx.input(|i| i.pointer.primary_pressed());
-    if window_resize_blocked(d) { return; }
-    let cursor = crate::native_drag::screen_cursor();
-    let hover = resize_grip_at_screen(ctx, cursor);
-    if let Some(grip) = hover { ctx.set_cursor_icon(grip.1); }
-    if !pressed { return; }
-    let press = d.press.primary_phys_origin.unwrap_or(cursor);
-    let grip = if press == cursor { hover } else { resize_grip_at_screen(ctx, press) };
-    let Some(grip) = grip else { return; };
-    d.press.resize_owns_press = true;
-    d.press.marquee = None;
-    // 只登记手势；真正改尺寸由 `winresize` 的后台线程在两帧之间下发。
-    //
-    // 不能在 `update()` 里改：eframe 这一帧已经按旧 `inner_size` 清过屏，
-    // 而 GL 表面要等 `WindowEvent::Resized`（本帧交换之后才处理）才 resize，
-    // 新露出的那一条既没被绘制也没人擦除 → 纯黑（实测右缘 100%）。
-    //
-    // 也试过把拖拽交给系统模态循环（`WM_NCHITTEST` 返回 `HTRIGHT`）：命中码
-    // 确实返回了（日志 `hit ht=11`），但无边框窗口的非客户区为 0，系统循环
-    // 抓不住，窗口纹丝不动。
-    crate::winresize::arm(resize_dir(grip.0), ctx.pixels_per_point().max(0.01));
-}
-
-/// egui 的缩放方向 → `winresize::Dir`。
-fn resize_dir(d: ResizeDirection) -> crate::winresize::Dir {
-    use crate::winresize::Dir;
-    use ResizeDirection::*;
-    match d {
-        North => Dir::N,
-        South => Dir::S,
-        East => Dir::E,
-        West => Dir::W,
-        NorthEast => Dir::Ne,
-        NorthWest => Dir::Nw,
-        SouthEast => Dir::Se,
-        SouthWest => Dir::Sw,
-    }
-}
-
-/// Start a self-driven native window move from an empty title-bar area.
-///
-/// 为什么不再 `WM_NCLBUTTONDOWN(HTCAPTION)` 交给系统：那会同步进入系统模态
-/// 移动循环，把 UI 线程卡在 `update()` 里直到松手——整段拖动一帧都画不出来，
-/// 窗口卡在拖动那帧；循环还占着鼠标捕获与 z-order，于是悬停全死、窗口一直
-/// 压在别的程序上面、边缘缩放也起不来。这四条症状是同一个原因。
-///
-/// 自己驱动时，最大化窗口必须**一次**完成「退出最大化 + 回到正常尺寸 +
-/// 落到鼠标下」，中间不能再补一次 `SetWindowPos`——那是上一版「卡一下」的
-/// 来源（先呈现旧位置，下一帧才跳过去）。`SetWindowPlacement` 一次调用
-/// 同时改状态与矩形。
-fn start_frame_move(d: &mut Draw) {
-    if d.press.frame_gesture.is_some() { return; }
-    let (cx, cy) = crate::native_drag::screen_cursor();
-    let ppp = d.ctx.pixels_per_point().max(0.01);
-    let title_px = (crate::theme::TITLE_H * ppp).round() as i32;
-
-    let rect = if crate::tray::is_zoomed() {
-        // GetWindowRect 最大化时返回整屏；正常尺寸只能从
-        // WINDOWPLACEMENT.rcNormalPosition 拿。
-        let Some([_, _, nw, nh]) = crate::tray::normal_window_rect() else { return; };
-        let Some(wp) = crate::tray::work_area(0) else { return; };
-        // 和系统一致：抓住标题栏的哪个横向位置，还原后指针还压在那里。
-        let screen_w = (wp[2] - wp[0]).max(1);
-        let rel = ((cx - wp[0]) as f32 / screen_w as f32).clamp(0.0, 1.0);
-        let x = (cx - (rel * nw as f32) as i32)
-            .clamp(wp[0], (wp[2] - nw).max(wp[0]));
-        let y = (cy - title_px / 2).clamp(wp[1], (wp[3] - nh).max(wp[1]));
-        // 一次调用完成「退出最大化 + 新尺寸 + 新位置」，不呈现中间态。
-        if !crate::tray::restore_at(x, y, nw, nh) { return; }
-        d.maximized = false;
-        [x, y, nw, nh]
-    } else {
-        match crate::tray::window_rect() { Some(r) => r, None => return }
-    };
-
-    d.press.frame_gesture = Some(FrameGesture {
-        motion: FrameMotion::Move,
-        cursor: (cx, cy),
-        rect,
-    });
-    crate::tray::focus_root();
-    d.ctx.request_repaint();
-}
-
-#[cfg(test)]
-mod resize_tests {
-    use super::*;
-
-    fn s() -> Rect { Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0)) }
-
-    /// 滚动条贴着右缘（SCROLL_GUTTER 很小），所以它必然与 8pt 缩放带重叠，
-    /// 靠的是「登记成边缘守卫」而不是「把条推出去」。守卫一旦失效，拖滚动条
-    /// 就会变成拉窗口，所以这里直接断言命中。
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn scrollbar_is_edge_guarded_not_pushed_inward() {
-        assert!(SCROLL_GUTTER < RESIZE_EDGE, "贴边距离应当小于缩放带宽度");
-        let ctx = Context::default();
-        clear_edge_guards();
-        let r = s();
-        let bar = Rect::from_min_max(
-            egui::pos2(r.right() - SCROLL_GUTTER - 6.0, r.top() + 100.0),
-            egui::pos2(r.right() - SCROLL_GUTTER, r.bottom() - 40.0));
-        guard_edge(&ctx, bar);
-        for y in [bar.top(), bar.center().y, bar.bottom()] {
-            for x in [bar.left(), bar.center().x, bar.right()] {
-                let q = egui::pos2(x, y);
-                assert!(edge_guarded(&ctx, q), "滚动条 ({x},{y}) 未被守卫");
-                // 守卫命中时缩放逻辑必须直接放弃，哪怕它在缩放带内。
-                assert!(resize_grip(r, q).is_some() || true);
-            }
-        }
-        clear_edge_guards();
-    }
-
-    /// 内部控件登记后必须挡住边缘缩放，并且每帧能被清空重建。
-    #[test]
-    fn edge_guards_block_inner_controls_and_clear_each_frame() {
-        let ctx = Context::default();
-        clear_edge_guards();
-        let sash = Rect::from_min_size(egui::pos2(200.0, 100.0),
-                                       egui::vec2(6.0, 500.0));
-        guard_edge(&ctx, sash);
-        assert!(edge_guarded(&ctx, egui::pos2(203.0, 350.0)));
-        assert!(!edge_guarded(&ctx, egui::pos2(800.0, 350.0)));
-        clear_edge_guards();
-        assert!(!edge_guarded(&ctx, egui::pos2(203.0, 350.0)));
-    }
-
-    #[test]
-    fn straight_edges_are_single_axis() {
-        let r = s();
-        assert_eq!(resize_grip(r, egui::pos2(500.0, 2.0)),
-                   Some((ResizeDirection::North, CursorIcon::ResizeVertical)));
-        assert_eq!(resize_grip(r, egui::pos2(500.0, 698.0)),
-                   Some((ResizeDirection::South, CursorIcon::ResizeVertical)));
-        assert_eq!(resize_grip(r, egui::pos2(2.0, 350.0)),
-                   Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)));
-        assert_eq!(resize_grip(r, egui::pos2(998.0, 350.0)),
-                   Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)));
-    }
-
-    /// 缩放手势的几何：东/南边只动宽高；西/北边钉住对边，原点跟着反推。
-    /// 这条纯函数是 `raw_input_hook` 里同帧改尺寸的依据，算错就会「窗口跟
-    /// 着指针整体平移」而不是缩放。
-    #[test]
-    fn frame_rect_resize_pins_opposite_edge() {
-        let base = FrameGesture {
-            motion: FrameMotion::Resize(ResizeDirection::East),
-            cursor: (1000, 500),
-            rect: [100, 100, 1000, 600],
-        };
-        assert_eq!(frame_rect_for(&base, (1070, 500), 1.0), [100, 100, 1070, 600]);
-
-        let west = FrameGesture {
-            motion: FrameMotion::Resize(ResizeDirection::West),
-            cursor: (1000, 500),
-            rect: [100, 100, 1000, 600],
-        };
-        // 左缘左移 70：宽度 +70，右缘 1100 不动。
-        assert_eq!(frame_rect_for(&west, (930, 500), 1.0), [30, 100, 1070, 600]);
-
-        let north = FrameGesture {
-            motion: FrameMotion::Resize(ResizeDirection::North),
-            cursor: (1000, 500),
-            rect: [100, 100, 1000, 600],
-        };
-        // 上缘上移 50：高度 +50，下缘 700 不动。
-        assert_eq!(frame_rect_for(&north, (1000, 450), 1.0), [100, 50, 1000, 650]);
-    }
-
-    /// 拖过头时停在最小尺寸（900x560 点 × ppp），且钉边不破。
-    #[test]
-    fn frame_rect_clamps_to_min_size() {
-        let west = FrameGesture {
-            motion: FrameMotion::Resize(ResizeDirection::West),
-            cursor: (1000, 500),
-            rect: [100, 100, 900, 560],
-        };
-        assert_eq!(frame_rect_for(&west, (1600, 500), 1.0), [100, 100, 900, 560]);
-        let ppp15 = FrameGesture {
-            motion: FrameMotion::Resize(ResizeDirection::South),
-            cursor: (0, 0),
-            rect: [0, 0, 1500, 900],
-        };
-        // ppp=1.5 → 最小高度 840 物理像素。
-        assert_eq!(frame_rect_for(&ppp15, (0, -500), 1.5), [0, 0, 1500, 840]);
-    }
-
-    #[test]
-    fn frame_rect_move_only_translates() {
-        let mv = FrameGesture {
-            motion: FrameMotion::Move,
-            cursor: (500, 400),
-            rect: [80, 60, 700, 500],
-        };
-        assert_eq!(frame_rect_for(&mv, (560, 370), 1.0), [140, 30, 700, 500]);
-    }
-
-    #[test]
-    fn corners_are_diagonal_and_interior_is_not_a_grip() {
-        let r = s();
-        assert_eq!(resize_grip(r, egui::pos2(2.0, 2.0)).map(|x| x.0),
-                   Some(ResizeDirection::NorthWest));
-        assert_eq!(resize_grip(r, egui::pos2(998.0, 2.0)).map(|x| x.0),
-                   Some(ResizeDirection::NorthEast));
-        assert_eq!(resize_grip(r, egui::pos2(2.0, 698.0)).map(|x| x.0),
-                   Some(ResizeDirection::SouthWest));
-        assert_eq!(resize_grip(r, egui::pos2(998.0, 698.0)).map(|x| x.0),
-                   Some(ResizeDirection::SouthEast));
-        // A right-edge press 10 px below the top is still the NE corner.
-        assert_eq!(resize_grip(r, egui::pos2(998.0, 10.0)).map(|x| x.0),
-                   Some(ResizeDirection::NorthEast));
-        assert_eq!(resize_grip(r, egui::pos2(500.0, 350.0)), None);
-        assert_eq!(resize_grip(r, egui::pos2(500.0, 20.0)), None);
-    }
-
-    #[test]
-    fn physical_outer_rect_covers_the_real_window_corners() {
-        // 150% DPI：物理外接矩形 1500x1050，客户区因 DWM 不可见边框
-        // 比它小一圈。命中必须按外接矩形 + 物理像素缩放计算。
-        let ppp = 1.5;
-        let outer = Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 1050.0));
-        assert_eq!(resize_grip_scaled(outer, egui::pos2(1.0, 1.0), ppp).map(|x| x.0),
-                   Some(ResizeDirection::NorthWest));
-        assert_eq!(resize_grip_scaled(outer, egui::pos2(1499.0, 1049.0), ppp).map(|x| x.0),
-                   Some(ResizeDirection::SouthEast));
-        // 旧实现用未缩放的客户区矩形，这一圈（8 物理像素）会被判成内部。
-        assert!(resize_grip_scaled(outer, egui::pos2(8.0, 8.0), ppp).is_some());
-        assert!(resize_grip_scaled(outer, egui::pos2(750.0, 525.0), ppp).is_none());
-    }
-
-    /// 窗口按钮禁区只覆盖「按钮矩形内部」，四周必须让出缩放带：
-    /// 右上角（NE）与顶边在按钮旁仍可缩放，按钮中心仍是按钮。
-    /// 旧实现把整条顶带排除，右上角完全拖不动。
-    fn buttons_block(pos: Pos2, w: f32, ppp: f32) -> bool {
-        let outer = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 700.0));
-        let Some(grip) = resize_grip_scaled(outer, pos, ppp) else { return true };
-        if matches!(grip.0, ResizeDirection::North | ResizeDirection::NorthEast) {
-            let btns_left = outer.width() - (WINBTN_W * 3.0) * ppp;
-            let btns_right = outer.width();
-            let btns_bottom = TITLE_H * ppp;
-            let inset = RESIZE_EDGE * ppp;
-            return pos.x > btns_left + inset && pos.x < btns_right - inset
-                && pos.y < btns_bottom - inset;
-        }
-        false
-    }
-
-    #[test]
-    fn window_button_area_keeps_the_corner_resizable() {
-        let (w, ppp) = (1000.0_f32, 1.0_f32);
-        // 关闭按钮中心：不可缩放（由按钮自己处理点击）。
-        assert!(buttons_block(egui::pos2(w - WINBTN_W * 0.5, 20.0), w, ppp));
-        // 右上角外沿 2px：必须能缩放（旧实现这里返回 None）。
-        assert!(!buttons_block(egui::pos2(w - 2.0, 2.0), w, ppp));
-        // 顶边在按钮左侧远处：仍是 North 缩放。
-        assert!(!buttons_block(egui::pos2(400.0, 2.0), w, ppp));
-        // 按钮正下方（正文内）：不是缩放。
-        assert!(resize_grip_scaled(
-            Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 700.0)),
-            egui::pos2(w - WINBTN_W * 0.5, 120.0), ppp).is_none());
-    }
-}
 
 // ---------------------------------------------------------------------------
 // titlebar / tab strip (Windows Terminal inspired)
@@ -4945,10 +4770,7 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
     // The brand tile is a PERMANENT drag handle. The empty-titlebar drag area
     // below shrinks to a few pixels once the tab strip fills up, and does not
     // exist at all on a split title bar whose upper row has no tabs.
-    let br = ui.interact(brand, ui.id().with("brand"), Sense::click_and_drag());
-    if br.drag_started() && d.press.tab_drag.is_none() {
-        start_frame_move(d);
-    }
+    let br = ui.interact(brand, ui.id().with("brand"), Sense::click());
     let brand_moved = d.ctx.input(|i| {
         i.pointer.press_origin().zip(i.pointer.latest_pos())
             .map(|(o, q)| o.distance(q) > 4.0).unwrap_or(false)
@@ -5220,30 +5042,25 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
         }
 
         let middle_here = middle_rel && latest.is_some_and(|q| rr.contains(q));
-        let now = d.ctx.input(|i| i.time);
-        // A rapid run of "+" clicks leaves the pointer over the tab that just
-        // appeared there. Those releases must keep CREATING tabs, not be read
-        // as a double click that closes the tab (the reported 3-click bug).
-        let chained = d.press.plus_anchor.map(|(q, t)| {
-            now - t < 0.55 && latest.is_some_and(|p| p.distance(q) < 15.0)
-        }).unwrap_or(false);
-        let closing = released_r(d, &cr) || middle_here
-            || (!chained && double_r(d, &resp));
+        // 连点手势：同一点上紧跟的松开不再关闭任何标签——那一下是用户想
+        // 「切到滑过来的那个标签」，不是想再关一个。没有这条守卫，双击关掉
+        // 一个标签后，第三下会在同一位置、同一矩形上再凑成一次双击。
+        let hot = d.press.chain_hot;
+        let closing = (!hot && released_r(d, &cr)) || middle_here
+            || (!hot && double_r(d, &resp));
         if closing {
             // Capture the real slot before the tree changes; the reducer no
             // longer guesses a position from the post-close index.
             d.press.closing_tabs.push((r, *id, title.clone(), path.clone(), Instant::now()));
+            spend_click_chain(d, DOUBLE_CLICK_MS as f64 / 1000.0);
             emit(d, Action::CloseTab { leaf: d.active_leaf, index: i });
         } else if secondary_r(d, &resp) {
             open_menu_centered(d, MenuId::TabContext(d.active_leaf, i),
                                rr.center().x, rr.bottom());
-        } else if released_r(d, &resp) {
-            if chained {
-                d.press.plus_anchor = Some((d.press.plus_anchor.unwrap().0, now));
-                emit(d, Action::NewTab { leaf: d.active_leaf, path: None });
-            } else {
-                emit(d, Action::ActivateTab { leaf: d.active_leaf, index: i });
-            }
+        } else if released_r(d, &resp) || (hot && latest.is_some_and(|q| r.contains(q))) {
+            // 关掉一个标签后，下一个标签还在 0.2s 的滑动里；连点的那一下按
+            // 「稳定槽位」命中，才能立刻切过去，而不是落在动画中的缝里。
+            emit(d, Action::ActivateTab { leaf: d.active_leaf, index: i });
         }
     }
 
@@ -5267,8 +5084,10 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
     let after_tabs = anim::number(d.ctx, ("tab-after", d.active_leaf), after_target, TAB_ANIM);
     let plus_r = Rect::from_min_size(egui::pos2(after_tabs + 3.0, rect.top() + 8.0), egui::vec2(24.0, 24.0));
     let plus = mono_button(d, ui, plus_r, MonoIcon::Add, None, true, "newtab", 12.0);
-    if released_r(d, &plus) {
-        d.press.plus_anchor = Some((plus_r.center(), d.ctx.input(|i| i.time)));
+    // 三击里的后两下还压在「+」滑走前的位置上：这个手势已经建过一个标签，
+    // 后续松开一律退回单击（去选中新标签），不能再建第二个。
+    if !d.press.chain_hot && released_r(d, &plus) {
+        spend_click_chain(d, DOUBLE_CLICK_MS as f64 / 1000.0);
         emit(d, Action::NewTab { leaf: d.active_leaf, path: None });
     }
 
@@ -5292,19 +5111,15 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
         }
     }
 
-    // Empty title-bar area: drag to move, double-click to maximise.
+    // Empty title-bar area: 交给系统的标题栏命中。拖动、双击最大化、Aero
+    // Snap、摇动贴边、Alt+Space 都在 `DefWindowProc` 的模态循环里跑。
     let drag_r = Rect::from_min_max(
         egui::pos2(after_tabs + plus_w + drop_w + overflow_w, rect.top()),
         egui::pos2(win_start, rect.bottom()),
     );
-    let drag = ui.interact(drag_r, ui.id().with("dragarea"), Sense::click_and_drag());
-    // 窗口拖动兜底只允许从这段「空白标题栏」起手；标签条 (含 + / 下拉 /
-    // 溢出按钮) 必须留给标签拖拽，否则慢速拖动会被整窗移动抢走。
-    d.press.titlebar_empty_from = drag_r.left();
-    if drag.drag_started() && d.press.tab_drag.is_none() {
-        start_frame_move(d);
-    }
-    if double_r(d, &drag) { toggle_max(d); }
+    // 标签条（含 + / 下拉 / 溢出按钮）必须留给标签拖拽，只有其右侧的空白
+    // 才是窗口标题栏。
+    crate::hit::publish_caption(drag_r, d.ctx.screen_rect(), d.ctx.pixels_per_point());
     } // show_tabs
 
     // A split title bar has an upper row (role 1) with the window controls but
@@ -5316,13 +5131,7 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
             egui::pos2(rect.left() + 38.0, rect.top()),
             egui::pos2(win_start, rect.bottom()));
         if plain.width() > 2.0 {
-            d.press.titlebar_empty_from = plain.left();
-            let resp = ui.interact(plain, ui.id().with("dragarea-plain"),
-                                   Sense::click_and_drag());
-            if resp.drag_started() && d.press.tab_drag.is_none() {
-                start_frame_move(d);
-            }
-            if double_r(d, &resp) { toggle_max(d); }
+            crate::hit::publish_caption(plain, d.ctx.screen_rect(), d.ctx.pixels_per_point());
         }
     }
 
@@ -5421,8 +5230,9 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
 }
 
 fn toggle_max(d: &mut Draw) {
-    d.maximized = !d.maximized;
-    d.ctx.send_viewport_cmd(ViewportCommand::Maximized(d.maximized));
+    // 真值来源只有一个：窗口当前的系统缩放状态。`d.maximized` 只是本帧的
+    // 快照，拿它取反会在快速连点两下时发出两次同向命令。
+    d.ctx.send_viewport_cmd(ViewportCommand::Maximized(!crate::tray::is_zoomed()));
 }
 
 /// Side panes are shown before the chrome rows, so egui already clips those
@@ -5480,7 +5290,8 @@ fn draw_command_right_cluster(
     let right: [(MonoIcon, &str, MenuId, &str, bool); 3] = [
         (MonoIcon::Sort, "排序", MenuId::Sort, "cmd-sort", true),
         (MonoIcon::View, "查看", MenuId::View, "cmd-view", true),
-        (MonoIcon::More, "", MenuId::More, "cmd-more", false),
+        // 「更多」点开的也是菜单，箭头不能少（和左边自定义排同一规则）。
+        (MonoIcon::More, "", MenuId::More, "cmd-more", true),
     ];
     // 自定义按钮排里已经含排序 / 查看 / 更多时，不再重复画右侧簇——否则
     // 会出现两份并叠在一起（用户实测「全挤成一坨」）。AI 按钮不在可拖拽
@@ -5493,13 +5304,18 @@ fn draw_command_right_cluster(
                                true, key, 15.0);
         if arrow && !compact {
             let hv = anim::fade(d.ctx, ("dd-chev", key), resp.hovered(), anim::HOVER);
+            // 纯图标按钮（更多）：图标居中，箭头挤在图标右边，不能压在图标上。
+            let (x, sz) = if label.is_empty() {
+                (r.right() - 9.0, 7.0)
+            } else {
+                (r.right() - 18.0, 9.0)
+            };
             let cr = Rect::from_min_size(
-                egui::pos2(r.right() - 18.0, r.center().y - 4.0),
-                egui::vec2(9.0, 9.0));
+                egui::pos2(x, r.center().y - sz * 0.5), egui::vec2(sz, sz));
             mono_icon(d, ui.painter(), MonoIcon::ChevronDown, cr,
                       anim::mix(t.text_faint, t.text, hv));
         }
-        if released_r(d, &resp) { open_menu_centered(d, menu, r.center().x, r.bottom() + 2.0); }
+        if released_r(d, &resp) { open_menu_below(d, menu, r); }
         rx += w + 2.0;
     }
 
@@ -5600,7 +5416,17 @@ fn draw_command_bar(d: &mut Draw, ui: &Ui, tree: &Node,
         let has_own_right = list.iter().any(|b| matches!(
             b, LayoutButton::Sort | LayoutButton::View | LayoutButton::More));
         let compact = !command_row_fits_labelled(list.len(), rect.width(), !has_own_right);
-        native_chip_row(d, ui, rect.left() + 8.0, y, h, list, 77, !compact);
+        // 右边要给谁留位：自定义排没有排序/查看/更多时，右侧簇还要画这三个；
+        // 否则只留 AI 按钮那一段（和右侧簇的落位用同一套常量）。
+        let rw = if compact { 34.0 } else { RIGHT_W_LABEL };
+        let plugin_w = if compact { PLUGIN_W_ICON } else { PLUGIN_W_LABEL };
+        let right_reserved = if has_own_right {
+            plugin_w + 12.0
+        } else {
+            rw * 2.0 + 34.0 + 42.0 + plugin_w + 12.0
+        };
+        native_chip_row(d, ui, rect.left() + 8.0, Some(rect.right() - right_reserved),
+                        y, h, list, 77, !compact);
         draw_command_right_cluster(d, ui, p, t, rect, y, h, compact, has_own_right);
       } else {
         let sel_count = tree.pane(d.active_leaf)
@@ -5667,7 +5493,8 @@ fn draw_command_bar(d: &mut Draw, ui: &Ui, tree: &Node,
             }
         }
         if released_r(d, &arrow_resp) {
-            open_menu_centered(d, MenuId::NewItem, arrow_r.center().x, new_r.bottom() + 2.0);
+            // 贴整个「新建」按钮正下方展开（不是居中、也不是跟指针）。
+            open_menu_below(d, MenuId::NewItem, new_r);
         }
         x += 94.0;
         separator(p, x, y + 4.0, y + h - 4.0, t.border);
@@ -5929,7 +5756,7 @@ fn draw_address_bar(d: &mut Draw, ui: &mut Ui, tree: &Node,
             (MonoIcon::ArrowRight, "addr-fwd", can_fwd, Action::Forward { leaf }),
         ] {
             let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(30.0, btn_h));
-            let resp = flat_button(d, ui, r, g, None, enabled, key);
+            let resp = flat_button(d, ui, r, g, None, enabled, key, false);
             if enabled && released_r(d, &resp) { emit(d, action); }
             x += 32.0;
         }
@@ -5937,7 +5764,7 @@ fn draw_address_bar(d: &mut Draw, ui: &mut Ui, tree: &Node,
         if let Some(list) = custom {
             let lead: Vec<LayoutButton> = list.iter().copied()
                 .filter(|b| *b != LayoutButton::Search).collect();
-            x = native_chip_row(d, ui, x, y, btn_h, &lead, 78, false);
+            x = native_chip_row(d, ui, x, None, y, btn_h, &lead, 78, false);
         } else {
             for (g, key, enabled, action) in [
                 (MonoIcon::ArrowLeft, "addr-back", can_back, Action::Back { leaf }),
@@ -5946,7 +5773,7 @@ fn draw_address_bar(d: &mut Draw, ui: &mut Ui, tree: &Node,
                 (MonoIcon::Refresh, "addr-refresh", true, Action::Refresh { leaf }),
             ] {
                 let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(30.0, btn_h));
-                let resp = flat_button(d, ui, r, g, None, enabled, key);
+                let resp = flat_button(d, ui, r, g, None, enabled, key, false);
                 if enabled && released_r(d, &resp) { emit(d, action); }
                 x += 32.0;
             }
@@ -5995,7 +5822,9 @@ fn draw_address_bar(d: &mut Draw, ui: &mut Ui, tree: &Node,
             CrumbSpec { label: SETTINGS_SECTIONS[sec].0.into(),
                         target: CrumbTarget::Section(sec) },
         ];
-        if sec == 2 {
+        // 必须走 SEC_PLUGINS：这里原本是裸数字 2，分区表插入「曲线」后
+        // 它会静默指向新分区，把插件面包屑挂到曲线页上。
+        if sec == SEC_PLUGINS {
             v.push(CrumbSpec {
                 label: if d.plugin_subpage == 1 { "插件市场" } else { "已安装" }.into(),
                 target: CrumbTarget::SubPage(d.plugin_subpage),
@@ -6735,7 +6564,6 @@ fn draw_favorites_section(d: &mut Draw, ui: &mut Ui, active_path: &Path) {
             egui::pos2(track.left(), track.top() + (track.height() - thumb_h) * frac),
             egui::vec2(3.0, thumb_h));
         ui.painter().rect_filled(thumb, CornerRadius::same(2), t.accent);
-        guard_edge(d.ctx, track);
         // 拖动滑块本身（不依赖滚轮）也能浏览。
         let sb = ui.interact(track.expand2(egui::vec2(5.0, 0.0)),
                              ui.id().with("zf-fav-sb"), Sense::click_and_drag());
@@ -7381,7 +7209,6 @@ fn draw_stage_panel(d: &mut Draw, card: Rect) {
                 let hit = Rect::from_min_size(
                     egui::pos2(track.left() - 5.0, track.top()),
                     egui::vec2(13.0, track.height()));
-                guard_edge(d.ctx, hit);
                 let sb = ui.interact(hit, ui.id().with("stage-p-scroll"),
                                      Sense::click_and_drag());
                 if sb.dragged() {
@@ -7898,13 +7725,28 @@ fn set_toggle(
     // 与功能区复选框、插件设置开关共用同一配色，但状态用逐帧缓动：
     // 轨道颜色、滑块位置同步插值，按下时滑块轻微放大，hover 加一圈提示环。
     // key 只用 label（不含坐标），滚动时动画不会因为行位置变化而重启。
-    let s = anim::fade(d.ctx, ("set-switch", label), on, anim::NORMAL);
-    if hh > 0.001 {
+    set_switch(d, p, sw, ("set-switch", label), &resp, on, switch_on(t), hh);
+    if released_r(d, &resp) { emit(d, action); }
+}
+
+/// 设置页统一的开关外观：提示环、轨道、滑块。
+///
+/// 抽成函数是因为「曲线」页的六个开关必须与普通 Toggle 行**几何与缓动完全
+/// 一致**，只把开启态的填充色换成各曲线自己的颜色（用户要求每个指标单独
+/// 颜色）。各画一套迟早会漂移。返回缓动进度 `s`（0 关 / 1 开），调用方可
+/// 用它同步别的元素，例如把关闭状态的色块一并压暗。
+fn set_switch(
+    d: &Draw, p: &Painter, sw: Rect, key: impl std::hash::Hash, resp: &Response,
+    on: bool, on_color: Color32, hover: f32,
+) -> f32 {
+    let t = d.theme;
+    if hover > 0.001 {
         p.rect_stroke(sw.expand(2.0), CornerRadius::same(12),
-                      Stroke::new(1.0_f32, anim::dim(t.accent, 0.32 * hh)),
+                      Stroke::new(1.0_f32, anim::dim(t.accent, 0.32 * hover)),
                       egui::StrokeKind::Inside);
     }
-    let track = anim::mix(t.control_border, switch_on(t), s);
+    let s = anim::fade(d.ctx, key, on, anim::NORMAL);
+    let track = anim::mix(t.control_border, on_color, s);
     p.rect_filled(sw, CornerRadius::same(10), track);
     p.rect_stroke(sw, CornerRadius::same(10),
                   Stroke::new(1.0_f32, anim::mix(t.control_border, track, 0.9)),
@@ -7915,7 +7757,66 @@ fn set_toggle(
                     Color32::from_black_alpha(46));
     p.circle_filled(egui::pos2(knob_x, sw.center().y), knob_r,
                     anim::mix(t.on_accent, Color32::WHITE, s * 0.10));
-    if released_r(d, &resp) { emit(d, action); }
+    s
+}
+
+/// 「曲线」页的一行：色块（点一下换颜色）+ 名称/说明 + 开关（点一下显隐）。
+///
+/// 颜色与开关状态都从 `d.cfg.op_chart` 现读，行内不留快照，所以点下去的
+/// 那一帧画的就是新状态。色块与开关是两个独立热区：行本身不做整体点击，
+/// 免得「想换颜色却把曲线关掉」。
+fn set_series(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, idx: u8) {
+    use crate::opchart::{Series, PALETTE};
+    let Some(series) = Series::from_index(idx as usize) else { return };
+    let t = d.theme;
+    let cfg = d.cfg.op_chart;
+    let base_row = anim::mix(t.control_bg, t.chrome, 0.35);
+    p.rect_filled(r, CornerRadius::same(7), base_row);
+    p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
+                  egui::StrokeKind::Inside);
+    // 几何与 Toggle 行逐像素对齐：图标位 14..34，文字 46 起，开关贴右边 46。
+    let chip = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0),
+                                   egui::vec2(20.0, 20.0));
+    let sw = Rect::from_min_size(egui::pos2(r.right() - 46.0, r.center().y - 10.0),
+                                 egui::vec2(36.0, 20.0));
+    let chip_resp = ui.interact(chip, ui.id().with(("set-series-chip", idx)), Sense::click());
+    let sw_resp = ui.interact(sw, ui.id().with(("set-series-sw", idx)), Sense::click());
+    let color = cfg.color(series);
+    let sw_h = anim::fade(d.ctx, ("set-series-h", idx), sw_resp.hovered(), anim::HOVER);
+    let on_s = set_switch(d, p, sw, ("set-series-on", idx), &sw_resp,
+                          cfg.on(series), color, sw_h);
+    // 换色用 0.18s 交叉淡入。`cycle_color` 会跳过其它序列已占用的槽，所以
+    // 跳跃通常是 1~6 格；这里把「上一个槽位」当成旧颜色——过渡终点颜色是精确
+    // 的，中途只是一段很短的相邻色过渡，看起来就是「颜色滑到新值」。要精确
+    // 记住旧色就得给每行存快照，而快照正是这行刻意避开的那一帧延迟。
+    let slot = cfg.slot(series) as usize;
+    let prev = PALETTE[(slot + PALETTE.len() - 1) % PALETTE.len()];
+    let cp = anim::since_change(d.ctx, ("set-series-c", idx), slot, 0.18);
+    // 关闭状态把色块压向卡片底色：一眼看出「这条现在不画」，但颜色本身还在，
+    // 用户仍知道重新打开会是哪种颜色（每个指标一个颜色，不能靠灰掉来区分）。
+    let fill = anim::mix(color, base_row, 0.45 * (1.0 - on_s));
+    let shown = anim::mix(prev, fill, cp);
+    let chip_h = anim::fade(d.ctx, ("set-series-chip-h", idx), chip_resp.hovered(), anim::HOVER);
+    if chip_h > 0.001 {
+        p.rect_stroke(chip.expand(3.0), CornerRadius::same(5),
+                      Stroke::new(1.0_f32, anim::dim(t.accent, 0.40 * chip_h)),
+                      egui::StrokeKind::Inside);
+    }
+    p.rect_filled(chip, CornerRadius::same(3), shown);
+    p.rect_stroke(chip, CornerRadius::same(3),
+                  Stroke::new(1.0_f32, anim::dim(t.text, 0.22)),
+                  egui::StrokeKind::Inside);
+    let tw = (sw.left() - (r.left() + 46.0) - 6.0).max(28.0);
+    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
+         &fit(p, series.label(), 12.5, tw), 12.5, t.text);
+    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
+         &fit(p, series.hint(), 10.5, tw), 10.5, t.text_sub);
+    if released_r(d, &chip_resp) {
+        emit(d, Action::CycleOpChartColor { series: idx });
+    }
+    if released_r(d, &sw_resp) {
+        emit(d, Action::ToggleOpChartSeries { series: idx });
+    }
 }
 
 fn set_info(d: &mut Draw, p: &Painter, r: Rect, icon: MonoIcon, label: &str, desc: &str, value: &str) {
@@ -8196,18 +8097,50 @@ fn set_background_card(d: &mut Draw, ui: &mut Ui, p: &Painter, card: Rect) {
          "图片或视频", 11.5, t.text_sub);
     text(p, egui::pos2(card.left() + 14.0, y0 + 27.0), Align2::LEFT_CENTER,
          &fit(p, &path, 11.0, info_w + btn_w - 16.0), 11.0, t.text);
-    if let Some(err) = d.backdrop.error() {
-        text(p, egui::pos2(card.left() + 14.0, y0 + 45.0), Align2::LEFT_CENTER,
+    // 提示行（y0+45）同时是这处非阻塞选择器的反馈位：
+    //   * 等待中 → 「正在等待选择器返回…」（三点跳动 + 呼吸点），最优先；
+    //   * 出结果 → 淡入一句提示（成功用强调色），4 s 后淡出；
+    //   * 都没有 → 原来的解码错误 / 格式说明。
+    // 三次状态互斥，不新增行、不弹阻塞框。
+    let picking = d.pick_ui.background_picking;
+    let hint_y = y0 + 45.0;
+    if picking {
+        let dots = ".".repeat(((d.pick_ui.background_secs / 0.35) as i32)
+            .rem_euclid(4) as usize);
+        let label = format!("正在等待选择器返回{dots}");
+        text(p, egui::pos2(card.left() + 14.0, hint_y), Align2::LEFT_CENTER,
+             &label, 10.5, t.accent);
+        let now = d.ctx.input(|i| i.time);
+        let pulse = 0.45 + 0.55
+            * ((now * std::f64::consts::TAU / 1.2).sin() as f32 * 0.5 + 0.5);
+        p.circle_filled(egui::pos2(card.left() + 14.0 + width(p, &label, 10.5) + 10.0, hint_y),
+                        3.5, anim::dim(t.accent, pulse));
+        // 只有动效期间才请帧（等待结束 / 提示淡出完就彻底安静）。
+        d.ctx.request_repaint_after(Duration::from_millis(33));
+    } else if let Some((msg, age, ok)) = d.pick_ui.background_notice.as_ref() {
+        if *age < 4.0 {
+            let enter = anim::enter(d.ctx, ("zf-set-bg-pick-notice", msg.as_str()), 0.0, 0.22);
+            let alpha = if *age > 3.2 { (1.0 - (*age - 3.2) / 0.8).clamp(0.0, 1.0) } else { 1.0 };
+            let col = if *ok { t.accent } else { t.text_sub };
+            let label = fit(p, msg, 10.5, card.width() - 28.0);
+            text(p, egui::pos2(card.left() + 14.0, hint_y - (1.0 - enter) * 4.0),
+                 Align2::LEFT_CENTER, &label, 10.5, anim::dim(col, alpha * enter));
+            d.ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    } else if let Some(err) = d.backdrop.error() {
+        text(p, egui::pos2(card.left() + 14.0, hint_y), Align2::LEFT_CENTER,
              err, 10.5, t.danger);
     } else {
-        text(p, egui::pos2(card.left() + 14.0, y0 + 45.0), Align2::LEFT_CENTER,
+        text(p, egui::pos2(card.left() + 14.0, hint_y), Align2::LEFT_CENTER,
              "支持 PNG / JPG / WebP / BMP 与 MP4 / MKV / MOV 等视频", 10.0, t.text_faint);
     }
     let by = y0 - 2.0;
     set_plain_button(d, ui, p,
         Rect::from_min_size(egui::pos2(card.right() - 14.0 - btn_w * 2.0 - 8.0, by),
                             egui::vec2(btn_w, 30.0)),
-        "选择图片 / 视频…", "set-bg-pick", Action::PickBackground);
+        // 等待中改文案：让「点了没反应」变成「正在等」（重复点击由 App 忽略）。
+        if picking { "等待选择…" } else { "选择图片 / 视频…" },
+        "set-bg-pick", Action::PickBackground);
     set_plain_button(d, ui, p,
         Rect::from_min_size(egui::pos2(card.right() - 14.0 - btn_w, by),
                             egui::vec2(btn_w, 30.0)),
@@ -8643,7 +8576,7 @@ fn preview_spec(d: &Draw, key: &str) -> (MonoIcon, bool, String) {
         "vw_xlarge" | "vw_large" | "vw_medium" | "vw_small"
         | "vw_list" | "vw_details" | "vw_tiles" | "vw_content"
         | "vw_preview" => (MonoIcon::View, false, String::new()),
-        "vw_hidden" => (MonoIcon::Filter, false, String::new()),
+        "vw_hidden" | "vw_protected" => (MonoIcon::Filter, false, String::new()),
         // 排序
         "srt_name" => (MonoIcon::Text, false, String::new()),
         "srt_modified" => (MonoIcon::Clock, false, String::new()),
@@ -8654,7 +8587,7 @@ fn preview_spec(d: &Draw, key: &str) -> (MonoIcon, bool, String) {
         "more_newwin" => (MonoIcon::Open, false, String::new()),
         "more_undo" => (MonoIcon::More, false, String::new()),
         "more_copy_path" => (MonoIcon::Link, false, String::new()),
-        "more_hidden" => (MonoIcon::Filter, false, String::new()),
+        "more_hidden" | "more_protected" => (MonoIcon::Filter, false, String::new()),
         "more_ops" => (MonoIcon::HardDrive, false, String::new()),
         "more_settings" => (MonoIcon::Settings, false, String::new()),
         _ => (MonoIcon::Document, false, String::new()),
@@ -8945,7 +8878,6 @@ fn draw_shortcuts_page(
             egui::pos2(track.left(), list_top + (list_h - thumb_h) * frac),
             egui::vec2(4.0, thumb_h));
         p.rect_filled(thumb, CornerRadius::same(2), switch_on(t));
-        guard_edge(d.ctx, track);
         let sb = ui.interact(track, ui.id().with("sc-scrollbar"), Sense::click_and_drag());
         if sb.dragged() {
             if let Some(q) = pointer {
@@ -8988,6 +8920,10 @@ enum SetRow {
         icon: MonoIcon, label: &'static str, desc: &'static str,
         options: Vec<(&'static str, bool, Action)>,
     },
+    /// 列布局修改范围下拉：当前目录 / 全局。
+    ColumnScope {
+        icon: MonoIcon, label: &'static str, desc: &'static str, scope: u8,
+    },
     /// 毫秒级时间条：一条可拖动/点击的轨道，不是下拉菜单。
     Delay {
         icon: MonoIcon,
@@ -8999,18 +8935,28 @@ enum SetRow {
         action: Action,
     },
     Zoom,
+    /// 「新建」菜单最大高度：一条大胶囊滑块，按屏幕高度百分比设置。
+    MenuHeight { pct: u8 },
     Material { for_menu: bool },
     Background,
     Layout,
     Shortcuts,
     /// 右键菜单自定义：逐项显隐 + 排序 + 恢复默认的整块编辑页。
     ContextMenu,
+    /// 文件操作窗的一条指标曲线：左侧色块（点一下换色）+ 右侧开关。
+    ///
+    /// 只存序列下标，颜色与开关状态每帧从 `d.cfg.op_chart` 现读：若把颜色
+    /// 快照进行里，用户点完色块的那一帧画的还是旧颜色，要等下一帧才更新，
+    /// 视觉上就是「点了没反应」。数据驱动反而少一次同步。
+    /// 视觉上跟 Toggle 行是同一类「开关卡片」，所以高度取默认的 54、
+    /// 跨度占一列，栅格与隔壁的开关行严格对齐。
+    Series { idx: u8 },
 }
 
 impl SetRow {
     /// 大卡片 / 蓝图 / 快捷键表格自己就是整块画布，不能拆列。
     fn full_width(&self) -> bool {
-        matches!(self, SetRow::Zoom | SetRow::Material { .. }
+        matches!(self, SetRow::Zoom | SetRow::MenuHeight { .. } | SetRow::Material { .. }
             | SetRow::Background | SetRow::Layout | SetRow::Shortcuts
             | SetRow::ContextMenu)
     }
@@ -9026,6 +8972,7 @@ impl SetRow {
             SetRow::Material { .. } => 156.0,
             SetRow::Background => 142.0,
             SetRow::Layout => 560.0,
+            SetRow::MenuHeight { .. } => 76.0,
             SetRow::Shortcuts => 0.0, // 由外层按可视高度决定
             // 右键菜单编辑页：每套菜单一张卡片（标题 34 + 每行 38 + 收尾 6）+
             // 卡间距 16，外加顶部说明行。外层滚动区据此容纳整页。
@@ -9043,8 +8990,12 @@ impl SetRow {
             SetRow::Status { label, desc, .. } => (label.to_string(), desc.to_string()),
             SetRow::Action { label, desc, .. } => (label.to_string(), desc.clone()),
             SetRow::Choice { label, desc, .. } => (label.to_string(), desc.to_string()),
+            SetRow::ColumnScope { label, desc, .. } => (label.to_string(), desc.to_string()),
             SetRow::Delay { label, desc, .. } => (label.to_string(), desc.to_string()),
             SetRow::Zoom => ("缩放比例".into(), "手动视图缩放".into()),
+            SetRow::MenuHeight { .. } => (
+                "新建菜单最大高度".into(),
+                "按屏幕高度百分比限制新建菜单，超出后滚动".into()),
             SetRow::Material { for_menu } => (
                 if *for_menu { "菜单材质".into() } else { "窗口材质".into() },
                 "模糊效果与材质选择".into()),
@@ -9052,6 +9003,12 @@ impl SetRow {
             SetRow::Layout => ("窗格布局".into(), "拖拽调整窗格与工具栏".into()),
             SetRow::Shortcuts => ("快捷键".into(), "查看、录制与重置组合键".into()),
             SetRow::ContextMenu => ("右键菜单".into(), "调整顺序与显隐".into()),
+            SetRow::Series { idx } => match crate::opchart::Series::from_index(*idx as usize) {
+                Some(s) => (s.label().to_string(), s.hint().to_string()),
+                // 越界下标不该出现在这里（settings_groups_full 只按
+                // Series::ALL 生成），但搜索框不能因为一个坏下标就崩。
+                None => ("曲线".into(), "指标曲线".into()),
+            },
         }
     }
 }
@@ -9158,6 +9115,48 @@ fn draw_zoom_row(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect) {
          &format!("{}%", (z * 100.0).round() as i32), 12.0, t.text);
 }
 
+/// 大胶囊滑块：轨道和拇指都比毫秒行粗一圈，拖起来不费劲。
+fn draw_menu_height_row(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, pct: u8) {
+    let t = d.theme;
+    let pct = pct.clamp(MENU_HEIGHT_PCT_MIN, MENU_HEIGHT_PCT_MAX);
+    p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
+    p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
+                  egui::StrokeKind::Inside);
+    let ir = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0),
+                                 egui::vec2(20.0, 20.0));
+    mono_icon(d, p, MonoIcon::View, ir, t.text);
+    text(p, egui::pos2(r.left() + 46.0, r.top() + 20.0), Align2::LEFT_CENTER,
+         "新建菜单最大高度", 12.5, t.text);
+    text(p, egui::pos2(r.left() + 46.0, r.top() + 38.0), Align2::LEFT_CENTER,
+         "按屏幕高度自适应，超出部分滚动", 10.5, t.text_sub);
+
+    let track = Rect::from_min_size(
+        egui::pos2(r.left() + 46.0, r.bottom() - 19.0),
+        egui::vec2((r.width() - 46.0 - 86.0).max(80.0), 12.0));
+    let resp = ui.interact(track.expand2(egui::vec2(8.0, 16.0)),
+                           ui.id().with("set-menu-height"), Sense::click_and_drag());
+    let frac = (pct - MENU_HEIGHT_PCT_MIN) as f32
+        / (MENU_HEIGHT_PCT_MAX - MENU_HEIGHT_PCT_MIN) as f32;
+    p.rect_filled(track, CornerRadius::same(6), t.control_border);
+    p.rect_filled(
+        Rect::from_min_size(track.min, egui::vec2(track.width() * frac, track.height())),
+        CornerRadius::same(6), t.accent);
+    let thumb_x = track.left() + track.width() * frac;
+    p.circle_filled(egui::pos2(thumb_x, track.center().y), 13.0, t.accent);
+    p.circle_stroke(egui::pos2(thumb_x, track.center().y), 13.0,
+                    Stroke::new(1.0_f32, t.on_accent));
+    text(p, egui::pos2(r.right() - 14.0, track.center().y), Align2::RIGHT_CENTER,
+         &format!("{pct}%"), 12.0, t.text);
+    if (resp.clicked() || resp.dragged()) && layer_topmost(ui, track) {
+        if let Some(q) = resp.interact_pointer_pos() {
+            let f = ((q.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let value = MENU_HEIGHT_PCT_MIN as f32
+                + f * (MENU_HEIGHT_PCT_MAX - MENU_HEIGHT_PCT_MIN) as f32;
+            emit(d, Action::SetMenuMaxHeight(value.round() as u8));
+        }
+    }
+}
+
 fn draw_set_row(d: &mut Draw, ui: &mut Ui, p: &Painter, row: &SetRow, r: Rect) {
     match row {
         SetRow::Toggle { icon, label, desc, on, action } =>
@@ -9219,6 +9218,37 @@ fn draw_set_row(d: &mut Draw, ui: &mut Ui, p: &Painter, row: &SetRow, r: Rect) {
         }
         SetRow::Choice { icon, label, desc, options } =>
             set_choices(d, ui, p, r, *icon, label, desc, options.clone()),
+        SetRow::ColumnScope { icon, label, desc, scope } => {
+            let t = d.theme;
+            p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
+            p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
+                          egui::StrokeKind::Inside);
+            let ir = Rect::from_min_size(
+                egui::pos2(r.left() + 14.0, r.center().y - 10.0), egui::vec2(20.0, 20.0));
+            mono_icon(d, p, *icon, ir, t.text);
+            let selected = if *scope == 1 { "全局" } else { "当前目录" };
+            let combo_rect = Rect::from_min_size(
+                egui::pos2(r.right() - 132.0, r.center().y - 14.0), egui::vec2(118.0, 28.0));
+            let tw = (combo_rect.left() - 46.0 - r.left() - 12.0).max(28.0);
+            text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
+                 &fit(p, label, 12.5, tw), 12.5, t.text);
+            text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
+                 &fit(p, desc, 10.5, tw), 10.5, t.text_sub);
+            let mut selected_scope = *scope;
+            ui.put(combo_rect, |ui: &mut egui::Ui| {
+                egui::ComboBox::from_id_salt("column-layout-scope")
+                    .selected_text(selected)
+                    .width(118.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected_scope, 0, "当前目录");
+                        ui.selectable_value(&mut selected_scope, 1, "全局");
+                    })
+                    .response
+            });
+            if selected_scope != *scope {
+                emit(d, Action::SetColumnScope(selected_scope));
+            }
+        }
         SetRow::Delay { icon, label, desc, ms, min_ms, max_ms, action } => {
             let t = d.theme;
             p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
@@ -9258,10 +9288,11 @@ fn draw_set_row(d: &mut Draw, ui: &mut Ui, p: &Painter, row: &SetRow, r: Rect) {
             }
         }
         SetRow::Zoom => draw_zoom_row(d, ui, p, r),
+        SetRow::MenuHeight { pct } => draw_menu_height_row(d, ui, p, r, *pct),
         SetRow::Material { for_menu } => set_material_cards(d, ui, p, r,
             if *for_menu { "set-material-menu" } else { "set-material-window" },
             if *for_menu { "菜单模糊效果" } else { "主窗口材质" },
-            if *for_menu { "应用于右键菜单、下拉菜单与托盘菜单" }
+            if *for_menu { "应用于右键菜单与下拉菜单" }
             else { "应用于内容区、窗格与标题栏底层" },
             if *for_menu { d.cfg.menu_material } else { d.cfg.window_material },
             *for_menu),
@@ -9272,6 +9303,7 @@ fn draw_set_row(d: &mut Draw, ui: &mut Ui, p: &Painter, row: &SetRow, r: Rect) {
                                                 r.top(), r.height()),
         SetRow::ContextMenu => draw_contextmenu_page(d, ui, p, r.left(), r.width(),
                                                      r.top(), r.height()),
+        SetRow::Series { idx } => set_series(d, ui, p, r, *idx),
     }
 }
 
@@ -9338,11 +9370,11 @@ fn cloud_account_summary(state: Option<&crate::cloud::ui::CloudAccountState>) ->
 /// 每个标签下的设置项按语义重新归组。返回静态结构，状态值当帧从 Draw 读取。
 /// 设置 > 系统 > 关于，「复制清单」的实际文本。mini 版随包不带插件 DLL。
 fn component_list() -> &'static str {
-    #[cfg(feature = "mini")]
+    #[cfg(not(feature = "plugins"))]
     {
         "ZenFile.exe, zenfile_shell.dll, zenfile_core.dll, zenfile_media.dll"
     }
-    #[cfg(not(feature = "mini"))]
+    #[cfg(feature = "plugins")]
     {
         "ZenFile.exe, zenfile_core.dll, zenfile_media.dll, zenfile_plugins.dll"
     }
@@ -9351,21 +9383,22 @@ fn component_list() -> &'static str {
 /// 设置分区的分组内容。mini 版在这里把插件相关与两个个性化功能整块摘掉：
 /// 这些入口在精简发行里没有对应实现，留着只会点了没反应。
 fn settings_groups(
-    d: &Draw, sec: usize, show_hidden: bool, mode: ViewMode, sort: SortKey,
+    d: &Draw, sec: usize, show_hidden: bool, show_protected: bool,
+    mode: ViewMode, sort: SortKey,
 ) -> Vec<SetGroup> {
-    #[cfg(feature = "mini")]
+    #[cfg(not(feature = "plugins"))]
     {
-        return strip_mini_only(settings_groups_full(d, sec, show_hidden, mode, sort));
+        return strip_mini_only(settings_groups_full(d, sec, show_hidden, show_protected, mode, sort));
     }
-    #[cfg(not(feature = "mini"))]
+    #[cfg(feature = "plugins")]
     {
-        settings_groups_full(d, sec, show_hidden, mode, sort)
+        settings_groups_full(d, sec, show_hidden, show_protected, mode, sort)
     }
 }
 
 /// mini 版不含菜单模糊、自定义背景与插件运行时：把对应行 / 整组摘掉。
 /// 配置里的历史值由 app.rs 在装配背板时强制清空，不依赖这里。
-#[cfg(feature = "mini")]
+#[cfg(not(feature = "plugins"))]
 fn strip_mini_only(groups: Vec<SetGroup>) -> Vec<SetGroup> {
     let mut out = Vec::with_capacity(groups.len());
     for mut g in groups {
@@ -9383,7 +9416,8 @@ fn strip_mini_only(groups: Vec<SetGroup>) -> Vec<SetGroup> {
 }
 
 fn settings_groups_full(
-    d: &Draw, sec: usize, show_hidden: bool, mode: ViewMode, sort: SortKey,
+    d: &Draw, sec: usize, show_hidden: bool, show_protected: bool,
+    mode: ViewMode, sort: SortKey,
 ) -> Vec<SetGroup> {
     use MonoIcon as I;
     match sec {
@@ -9392,6 +9426,9 @@ fn settings_groups_full(
                 SetRow::Toggle { icon: I::EyeOff, label: "显示隐藏的项目",
                     desc: "隐藏属性或点开头的条目", on: show_hidden,
                     action: Action::ToggleHidden },
+                SetRow::Toggle { icon: I::Shield, label: "显示受保护的隐藏文件",
+                    desc: "带系统属性的条目；普通隐藏项不受此开关影响",
+                    on: show_protected, action: Action::ToggleProtected },
                 SetRow::Toggle { icon: I::Shield, label: "显示系统文件",
                     desc: "地址栏目录下拉中列出受保护的系统文件夹",
                     on: d.show_system, action: Action::ToggleSystem },
@@ -9492,18 +9529,11 @@ fn settings_groups_full(
             }),
             SetGroup::new("启动与退出", "开机行为、后台驻留与关闭语义", I::Settings, vec![
                 SetRow::Toggle { icon: I::Refresh, label: "开机自动启动",
-                    desc: "登录后在托盘静默就绪", on: d.cfg.autostart,
+                    desc: "登录后在后台静默就绪", on: d.cfg.autostart,
                     action: Action::ToggleAutostart },
                 SetRow::Toggle { icon: I::EyeOff, label: "静默后台启动",
                     desc: "启动时不显示主窗口", on: d.cfg.silent_start,
                     action: Action::ToggleSilentStart },
-                SetRow::Toggle { icon: I::Shield, label: "退出挂起到托盘",
-                    desc: "关闭窗口不退出进程", on: d.cfg.close_to_tray,
-                    action: Action::ToggleCloseToTray },
-                SetRow::Toggle { icon: I::Apps, label: "托盘菜单懒创建",
-                    desc: "默认开启：不预先创建托盘右键菜单的隐藏子窗口，省每帧开销；关掉则在后台常驻该窗口，首次打开零延迟（几乎不可见差异）",
-                    on: d.cfg.tray_menu_lazy,
-                    action: Action::ToggleTrayMenuLazy },
             ]),
             SetGroup::new("会话恢复", "重启后回到上次的工作区", I::Clock, vec![
                 SetRow::Info { icon: I::Document, label: "恢复标签页",
@@ -9542,6 +9572,13 @@ fn settings_groups_full(
                     ] },
                 SetRow::Zoom,
             ]),
+            SetGroup::new("列布局", "调整列顺序、宽度与显示列", I::Grid, vec![
+                SetRow::ColumnScope {
+                    icon: I::View, label: "生效范围",
+                    desc: "当前目录只影响正在浏览的文件夹；全局影响所有文件夹",
+                    scope: d.cfg.column_scope,
+                },
+            ]),
             SetGroup::new("菜单渲染方式", "独立窗口可以把菜单画到主窗口之外", I::View, vec![
                 SetRow::Choice {
                     icon: I::View, label: "方式",
@@ -9551,6 +9588,9 @@ fn settings_groups_full(
                         ("独立窗口", d.cfg.menu_window == 1, Action::SetMenuWindow(1)),
                     ],
                 },
+            ]),
+            SetGroup::new("新建菜单高度", "内容自适应；超过屏幕比例上限才滚动", I::View, vec![
+                SetRow::MenuHeight { pct: d.cfg.menu_max_height },
             ]),
             SetGroup::new("模糊引擎", "窗口与菜单背后的模糊来源", I::Color, vec![
                 SetRow::Choice {
@@ -9589,6 +9629,48 @@ fn settings_groups_full(
             }]),
             SetGroup::bare(vec![SetRow::Background]),
         ],
+        // 「曲线」：文件操作窗里画哪几条指标、每条用什么颜色。这里只把
+        // `op_chart` 的当前状态翻译成行，行本身不存快照。
+        SEC_CHART => {
+            let chart = d.cfg.op_chart;
+            let mut rows: Vec<SetRow> = crate::opchart::Series::ALL.iter()
+                .map(|s| SetRow::Series { idx: s.index() as u8 })
+                .collect();
+            let active: Vec<&'static str> = crate::opchart::Series::ALL.iter()
+                .filter(|s| chart.on(**s))
+                .map(|s| s.label())
+                .collect();
+            let count = active.len();
+            rows.push(SetRow::Action {
+                icon: I::Spark,
+                label: "恢复默认曲线",
+                desc: "速度 + 硬盘读取 + 硬盘写入，配色回到出厂调色板".into(),
+                value: active.join(" · "),
+                action: Action::ResetOpChart,
+            });
+            // 保底规则必须写在页面上：只剩一条时再点开关不会有任何反应，
+            // 不说清楚就会被当成开关坏了。`ok = false` 走警告色提醒。
+            rows.push(SetRow::Status {
+                icon: I::Shield,
+                label: "最少保留一条曲线",
+                desc: if count <= 1 {
+                    "已是最后一条，再点开关会被忽略"
+                } else {
+                    "关到只剩一条后，开关将不再响应"
+                },
+                value: format!("已启用 {count} 条"),
+                ok: count > 1,
+            });
+            // 每个序列的单位不同（B/s、个/s、%），归一化后画在同一张图上，
+            // 只能看各自的形状，不能横着比高低。
+            rows.push(SetRow::Info {
+                icon: I::NumberRow,
+                label: "纵轴归一化",
+                desc: "每条曲线按自身峰值归一化，不同单位之间不可直接比较",
+                value: "独立量纲".to_string(),
+            });
+            vec![SetGroup::new("文件操作窗曲线", "选择指标与配色", I::Spark, rows)]
+        }
         SEC_LAYOUT => vec![SetGroup::bare(vec![SetRow::Layout])],
         SEC_SHORTCUTS => vec![SetGroup::bare(vec![SetRow::Shortcuts])],
         SEC_MENU => vec![SetGroup::bare(vec![SetRow::ContextMenu])],
@@ -9791,6 +9873,83 @@ fn settings_groups_full(
                         .unwrap_or_else(|| "尚未应用".into()) },
             ]),
         ],
+        // 「索引」是整块自绘的页面（状态卡 + 范围列表 + 时间输入），没有逐项
+        // 卡片；这里给搜索补几条可检索、点一下就能跳过去的入口，否则搜「索引」
+        // 会因为分区名命中而分组为空，显示成「没有匹配的设置」。
+        // mini 版没有这个分区（常量是 usize::MAX，会与「系统集成」撞车），整臂裁掉。
+        #[cfg(feature = "plugins")]
+        SEC_INDEX => vec![
+            SetGroup::new("索引", "整页：状态、范围与重建时机", I::Search, vec![
+                SetRow::Action { icon: I::Search, label: "索引状态与操作",
+                    desc: "立即重建、取消扫描、清空索引、释放内存".into(),
+                    value: "打开".into(),
+                    action: Action::SetSettingsSection(SEC_INDEX) },
+                SetRow::Action { icon: I::FolderOpen, label: "索引范围",
+                    desc: "添加文件夹或单个文件，逐条移除".into(),
+                    value: "打开".into(),
+                    action: Action::SetSettingsSection(SEC_INDEX) },
+                SetRow::Action { icon: I::Clock, label: "自动索引时机",
+                    desc: "空闲时重建、时间段限制、重建间隔".into(),
+                    value: "打开".into(),
+                    action: Action::SetSettingsSection(SEC_INDEX) },
+            ]),
+        ],
+        // 外壳分区（仅 max）。P1 是只读状态卡：真正隐藏系统任务栏、接管桌面
+        // 与登录 Shell 的开关要等 P2/P4/P5 逐阶段验收后才开放，这里先把
+        // 「现在处于什么状态」如实显示出来，避免用户以为已经接管。
+        #[cfg(all(windows, feature = "shell"))]
+        SEC_SHELL => {
+            let s = crate::shellmode::status_report();
+            vec![
+                SetGroup::new("外壳进程", "宿主 / 任务栏 / 桌面的当前状态", I::Maximize, vec![
+                    SetRow::Status {
+                        icon: I::Maximize, label: "外壳宿主",
+                        desc: "看护任务栏与桌面，崩溃超限后回落资源管理器",
+                        value: s.host.1.clone(), ok: s.host.0,
+                    },
+                    SetRow::Status {
+                        icon: I::Grid, label: "任务栏",
+                        desc: "自绘任务栏进程（P1 为顶部骨架条）",
+                        value: s.taskbar.1.clone(), ok: s.taskbar.0,
+                    },
+                    SetRow::Status {
+                        icon: I::Square, label: "桌面",
+                        desc: "桌面进程（P4 才接管壁纸与图标）",
+                        value: s.desktop.1.clone(), ok: s.desktop.0,
+                    },
+                    SetRow::Status {
+                        icon: I::Shield, label: "系统任务栏",
+                        desc: "Windows 自带任务栏：P1 始终保持可见",
+                        value: if s.system_taskbar_visible { "可见".into() } else { "已隐藏".into() },
+                        ok: s.system_taskbar_visible,
+                    },
+                ]),
+                SetGroup::new("登录外壳接管", "仅写当前用户注册表 · 可一键还原", I::Link, vec![
+                    SetRow::Status {
+                        icon: I::Info, label: "接管状态",
+                        desc: "HKCU\\...\\Winlogon\\Shell",
+                        value: s.registry_label.clone(), ok: s.registry_applied,
+                    },
+                    SetRow::Action {
+                        icon: I::Open, label: "接管登录外壳",
+                        desc: "登录时直接启动 ZenFile 外壳，重启后生效".into(),
+                        value: "启用".into(),
+                        action: Action::ShellTakeover(true),
+                    },
+                    SetRow::Action {
+                        icon: I::Dismiss, label: "还原登录外壳",
+                        desc: "写回接管前的值；原本没有该值时删除它".into(),
+                        value: "还原".into(),
+                        action: Action::ShellTakeover(false),
+                    },
+                    SetRow::Info {
+                        icon: I::Shield, label: "手动救援",
+                        desc: "外壳起不来时：Ctrl+Alt+Del → 任务管理器 → 运行 explorer.exe",
+                        value: "已写入 shell.log".into(),
+                    },
+                ]),
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -10131,6 +10290,1011 @@ fn draw_cloud_settings_page(
     card_y - y
 }
 
+// ---------------------------------------------------------------------------
+// 设置 >「索引」：状态 / 操作 / 索引范围 / 自动索引时机
+// ---------------------------------------------------------------------------
+//
+// 这一页只负责「显示 + 发动作」：所有真实写入都走
+// `Action::SetPluginSetting { plugin: "zenfile.index", .. }`（插件设置的统一
+// 通道），需要弹系统选择器或直接驱动 DLL 扫描控制的按钮走同一条通道的
+// `__index/<op>` 命令（宿主侧在 `App::index_command` 里实现）。UI 不直接改
+// 插件状态，避免「界面显示改了、DLL 没收到」这类不一致。
+
+/// 索引插件当前生效的设置值。UI 只读 registry，与插件页读法一致。
+#[cfg(feature = "plugins")]
+fn index_cfg(d: &Draw, key: &str, fallback: &str) -> String {
+    d.plugins.all_manifests().iter()
+        .find(|m| m.id == "zenfile.index")
+        .and_then(|m| m.setting(key))
+        .map(|s| s.value.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+#[cfg(feature = "plugins")]
+fn index_cfg_on(d: &Draw, key: &str, fallback: bool) -> bool {
+    matches!(index_cfg(d, key, if fallback { "1" } else { "0" }).as_str(),
+             "1" | "true" | "yes" | "on")
+}
+
+/// 插件清单里该设置项声明的候选值（选择器用；缺插件时为空）。
+#[cfg(feature = "plugins")]
+fn index_cfg_options(d: &Draw, key: &str) -> Vec<String> {
+    d.plugins.all_manifests().iter()
+        .find(|m| m.id == "zenfile.index")
+        .and_then(|m| m.setting(key))
+        .map(|s| s.options.clone())
+        .unwrap_or_default()
+}
+
+/// 索引页的按钮外观。
+#[cfg(feature = "plugins")]
+#[derive(Clone, Copy, PartialEq)]
+enum IndexBtn { Primary, Plain, Danger }
+
+/// 「移除索引范围」行退场残影的临时槽键（`(String, usize, f64)`）。
+#[cfg(feature = "plugins")]
+const ROOT_EXIT_ID: &str = "zf-index-root-exit";
+
+/// 「移除索引范围」行退场残影：把 (路径, 序号, 时刻) 写进临时槽。
+///
+/// 时刻由调用方先取好（`ctx.input`），本函数只加一次写锁 —— 见下面
+/// `index_clear_click` 之前那段锁纪律说明。
+#[cfg(feature = "plugins")]
+fn index_mark_root_exit(ctx: &egui::Context, path: String, idx: usize, at: f64) {
+    ctx.data_mut(|m| m.insert_temp(Id::new(ROOT_EXIT_ID), (path, idx, at)));
+}
+
+
+// ---------------------------------------------------------------------------
+// 「清空索引」的二次确认状态机
+//
+// 2026-11-30 真机根因（三轮复现 + trace 定位）：旧代码在
+// `ctx.data_mut(|m| m.insert_temp(id, ctx.input(|i| i.time)))` 里把
+// **`input()` 套在 `data_mut()` 的闭包中**。egui 0.31 的 `Context` 是
+// `Arc<RwLock<ContextImpl>>`，`data_mut` 取**写锁**、`input` 也取**写锁** ——
+// 同一个线程先后两次请求同一把写锁，直接自锁：
+//   * UI 线程永久停在绘制里 → 窗口「(未响应)」、CPU 不再增长、线程数不变；
+//   * 上膛标记（armed）永远写不进去 → 按钮文案永远不变「确认清空」；
+//   * `Action::ClearIndex` 从来没被发出 → 快照文件不会被删、也没有
+//     「正在清空…」，与真机现象逐条吻合。
+//
+// 现在的锁纪律：取时间、读状态、写状态各自是**一次独立加锁**，
+// 任何 `data_mut` 闭包里都不再调用 `ctx.input` / `ctx.memory` / `ctx.data`。
+// ---------------------------------------------------------------------------
+
+/// 「清空索引」二次确认的时间窗（秒）。与真机一致的 4 秒。
+#[cfg(feature = "plugins")]
+const CLEAR_CONFIRM_WINDOW: f64 = 4.0;
+
+/// `IdTypeMap` 里存「上膛时刻」的键（0.0 = 未上膛）。
+#[cfg(feature = "plugins")]
+const CLEAR_ARMED_AT: &str = "zf-index-clear-armed-at";
+
+/// 一次点击的结论。纯函数产出，`ClearArmStep` 不持有任何 egui 状态。
+#[cfg(feature = "plugins")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClearArmStep {
+    /// 没有上膛 / 上膛已过期 → 这次点击只把按钮「上膛」。
+    Arm,
+    /// 时间窗内又点了一次 → 这次点击真的清空。
+    Fire,
+}
+
+/// 二次确认状态机（纯函数）：`armed_at` = 上一次上膛时刻（`None`/`0.0` = 未上膛）。
+///
+/// 时间窗是**闭区间**：恰好 4.0 s 仍算确认（与真机的 450 ms 连点、
+/// 以及「手快点两下」都兼容）。
+#[cfg(feature = "plugins")]
+pub(crate) fn clear_arm_step(armed_at: Option<f64>, now: f64, window: f64) -> ClearArmStep {
+    match armed_at {
+        Some(at) if at > 0.0 && now >= at && now - at <= window => ClearArmStep::Fire,
+        _ => ClearArmStep::Arm,
+    }
+}
+
+/// 按钮文案要不要显示「确认清空」——与 `clear_arm_step` 同源，不会两处判据打架。
+#[cfg(feature = "plugins")]
+pub(crate) fn clear_label_armed(armed_at: Option<f64>, now: f64, window: f64) -> bool {
+    clear_arm_step(armed_at, now, window) == ClearArmStep::Fire
+}
+
+/// 读「上膛时刻」。**只加一次读锁**。
+#[cfg(feature = "plugins")]
+fn index_clear_armed_at(ctx: &egui::Context) -> Option<f64> {
+    ctx.data(|m| m.get_temp::<f64>(Id::new(CLEAR_ARMED_AT)))
+}
+
+/// 写「上膛时刻」。**只加一次写锁**，闭包里除了 `insert_temp` 什么都不做。
+#[cfg(feature = "plugins")]
+fn index_set_clear_armed_at(ctx: &egui::Context, at: f64) {
+    ctx.data_mut(|m| m.insert_temp(Id::new(CLEAR_ARMED_AT), at));
+}
+
+/// 点一下「清空索引」：返回 true 表示这是时间窗内的第二次点击，应当真的清空。
+///
+/// `now` 由调用方在此之前用 `ctx.input(|i| i.time)` 取好并传进来 —— 这个参数
+/// 是刻意的：它在类型层面禁止了「在 `data_mut` 闭包里再取一次 input」那个
+/// 自锁写法。
+#[cfg(feature = "plugins")]
+fn index_clear_click(ctx: &egui::Context, now: f64) -> bool {
+    let armed = index_clear_armed_at(ctx);
+    match clear_arm_step(armed, now, CLEAR_CONFIRM_WINDOW) {
+        ClearArmStep::Fire => {
+            index_set_clear_armed_at(ctx, 0.0);   // 消费掉，连点不会连发两次
+            true
+        }
+        ClearArmStep::Arm => {
+            index_set_clear_armed_at(ctx, now);
+            false
+        }
+    }
+}
+
+/// 索引页按钮：hover 提亮 + 按下缩进（与标签页/工具栏同一手感），禁用时压暗
+/// 且不再吃掉点击（返回 false，由调用方把「为什么不能点」写在旁边）。
+#[cfg(feature = "plugins")]
+fn index_button(
+    d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, label: &str, key: &str,
+    style: IndexBtn, enabled: bool,
+) -> bool {
+    let t = d.theme;
+    let resp = ui.interact(r, ui.id().with(("zf-index-btn", key)), Sense::click());
+    let hv = if enabled {
+        anim::fade(d.ctx, ("zf-index-btn-h", key), resp.hovered(), anim::HOVER)
+    } else { 0.0 };
+    let r = if enabled {
+        anim::scale(r, anim::pressed_scale(
+            d.ctx, ("zf-index-btn-p", key), resp.is_pointer_button_down_on()))
+    } else { r };
+    let base = match style {
+        IndexBtn::Primary => t.accent,
+        IndexBtn::Danger => t.danger,
+        IndexBtn::Plain => t.control_bg,
+    };
+    let bg = if style == IndexBtn::Plain {
+        anim::mix(base, t.control_hover, hv)
+    } else {
+        anim::mix(base, Color32::WHITE, hv * 0.16)
+    };
+    p.rect_filled(r, CornerRadius::same(6),
+                  if enabled { bg } else { anim::dim(bg, 0.32) });
+    if style == IndexBtn::Plain {
+        p.rect_stroke(r, CornerRadius::same(6),
+                      Stroke::new(1.0_f32, t.control_border), egui::StrokeKind::Inside);
+    }
+    let fg = if !enabled { anim::dim(t.text_faint, 0.75) }
+        else if style == IndexBtn::Plain { t.text } else { t.on_accent };
+    text(p, r.center(), Align2::CENTER_CENTER,
+         &fit(p, label, 11.5, r.width() - 12.0), 11.5, fg);
+    enabled && released_r(d, &resp)
+}
+
+/// 设置页里的小节标题。与插件页 `section_title` 同一套观感（标题 + 右侧
+/// 说明 + 1px divider），复制在这里是为了不动插件页的私有 helper。
+#[cfg(feature = "plugins")]
+fn index_section_title(p: &Painter, x: f32, y: f32, w: f32,
+                       title: &str, note: &str, t: Theme) {
+    text(p, egui::pos2(x, y + 10.0), Align2::LEFT_CENTER, title, 13.0, t.text);
+    text(p, egui::pos2(x + w, y + 10.0), Align2::RIGHT_CENTER,
+         &fit(p, note, 10.0, w * 0.5), 10.0, t.text_faint);
+    p.line_segment([egui::pos2(x, y + 22.0), egui::pos2(x + w, y + 22.0)],
+                   Stroke::new(1.0_f32, t.divider));
+}
+
+/// 千分位。索引条目动辄六位数，不分隔读起来完全没概念。
+#[cfg(feature = "plugins")]
+fn index_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        // 从左往右写，剩下的位数是 3 的倍数时补逗号（首字符前不加）。
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+        out.push(ch);
+    }
+    out
+}
+
+/// 快照时间戳（Unix 毫秒）→ 「刚刚 / N 分钟前 / N 小时前 / N 天前」。
+#[cfg(feature = "plugins")]
+fn index_ago(built_ms: u64) -> String {
+    if built_ms == 0 { return "从未".to_owned(); }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0);
+    let secs = now.saturating_sub(built_ms) / 1000;
+    match secs {
+        0..=59 => "刚刚".to_owned(),
+        60..=3599 => format!("{} 分钟前", secs / 60),
+        3600..=86_399 => format!("{} 小时前", secs / 3600),
+        _ => format!("{} 天前", secs / 86_400),
+    }
+}
+
+/// 「正在扫描」的扫光进度条：轨道 + 一条循环滑过的高亮带。
+///
+/// 索引进度无法定量（DLL 只报扫描过的目录数），所以用不定长扫光表示「还在
+/// 跑」。相位取 `ctx.input(|i| i.time)`，**只有可见时**才请求下一帧，页面切走
+/// 后动画自然停止，不会让窗口空转。
+#[cfg(feature = "plugins")]
+fn index_sweep_bar(d: &mut Draw, p: &Painter, r: Rect) {
+    let t = d.theme;
+    let rad = CornerRadius::same((r.height() * 0.5) as u8);
+    p.rect_filled(r, rad, anim::dim(t.accent, 0.18));
+    let phase = d.ctx.input(|i| i.time) as f32;
+    let band = (r.width() * 0.30).clamp(24.0, 96.0);
+    // 1.6s 一趟：带子从左侧完全出画滑到右侧完全出画，视觉上首尾相接。
+    let u = (phase / 1.6).fract();
+    let x = r.left() - band + (r.width() + band) * u;
+    let seg = Rect::from_min_max(
+        egui::pos2(x.max(r.left()), r.top()),
+        egui::pos2((x + band).min(r.right()), r.bottom()));
+    if seg.width() > 0.5 {
+        p.with_clip_rect(r).rect_filled(seg, rad, t.accent);
+    }
+    d.ctx.request_repaint_after(Duration::from_millis(16));
+}
+
+/// `roots` 里每条根「是不是目录」的缓存。
+///
+/// `Path::is_dir()` 是系统调用，几十条根如果逐帧 stat 就是白白烧盘；只在
+/// `roots` 内容变化时重算一次（键 = 拼起来的当前范围）。
+#[cfg(feature = "plugins")]
+fn index_root_kinds(d: &mut Draw, roots: &[String]) -> HashMap<String, bool> {
+    let id = Id::new("zf-index-root-kinds");
+    let stamp = roots.join(";");
+    let cached: Option<(String, HashMap<String, bool>)> = d.ctx.data(|m| m.get_temp(id));
+    if let Some((cached_stamp, map)) = cached {
+        if cached_stamp == stamp { return map; }
+    }
+    let map: HashMap<String, bool> = roots.iter()
+        .map(|p| (p.clone(), Path::new(p).is_dir()))
+        .collect();
+    d.ctx.data_mut(|m| m.insert_temp(id, (stamp, map.clone())));
+    map
+}
+
+/// 一条索引范围：路径 + 类型徽章 + 行内「移除」。返回 true 表示要移除。
+///
+/// `enter` 是这条行的进场进度（0→1）：新增的根淡入 + 上浮，`anim::enter` 按
+/// 路径作键，所以只有「新出现的那一条」会动，已有行不会跟着重播。
+#[cfg(feature = "plugins")]
+fn index_root_row(
+    d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, path: &str, is_dir: bool,
+    enter: f32, clip: Rect,
+) -> bool {
+    let t = d.theme;
+    let r = anim::rise(r, enter, 10.0);
+    if !r.intersects(clip) { return false; }
+    let alpha = anim::ease(enter);
+    p.rect_filled(r, CornerRadius::same(6), anim::dim(t.control_bg, alpha));
+    p.rect_stroke(r, CornerRadius::same(6),
+                  Stroke::new(1.0_f32, anim::dim(t.control_border, alpha)),
+                  egui::StrokeKind::Inside);
+    let resp = ui.interact(r, ui.id().with(("zf-index-root", path)), Sense::click());
+    let hv = anim::fade(d.ctx, ("zf-index-root-h", path), resp.hovered(), anim::HOVER);
+    if hv > 0.001 {
+        p.rect_filled(r, CornerRadius::same(6),
+                      anim::dim(anim::mix(t.control_bg, t.row_hover, hv), alpha));
+    }
+    let ir = Rect::from_min_size(
+        egui::pos2(r.left() + 10.0, r.center().y - 8.0), egui::vec2(16.0, 16.0));
+    mono_icon(d, p, if is_dir { MonoIcon::FolderOpen } else { MonoIcon::Document },
+              ir, anim::dim(t.text_sub, alpha));
+    let bw = 42.0;
+    let rm = Rect::from_min_size(
+        egui::pos2(r.right() - 8.0 - bw, r.center().y - 11.0), egui::vec2(bw, 22.0));
+    let path_w = (rm.left() - (r.left() + 34.0) - 10.0).max(40.0);
+    text(p, egui::pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER,
+         &fit(p, path, 11.5, path_w), 11.5, anim::dim(t.text, alpha));
+    // 「移除」只在行可见时才吃点击；动画未落地时点它容易误伤下一条。
+    let rm_on = alpha > 0.75;
+    if index_button(d, ui, p, rm, "移除", &format!("rm:{path}"),
+                    IndexBtn::Plain, rm_on) {
+        return true;
+    }
+    false
+}
+
+/// `HH:MM` 输入框缓冲（`buf`）与设置值（`current`）的同步规则。
+///
+/// * **编辑态**（输入框还握着焦点）：保留用户正在敲的文本，绝不覆盖 —— 否则
+///   每敲一个字符都会被设置值冲掉；
+/// * **非编辑态**（含刚失焦、回车提交之后）：每帧都从设置值重同步。于是「重置
+///   默认」、插件设置重新加载、跟着快照恢复这类**外部**改写能立刻反映到输入框，
+///   而不是一直显示旧文本。
+#[cfg(feature = "plugins")]
+fn time_field_buf(current: &str, buffered: Option<&str>, editing: bool) -> String {
+    match buffered {
+        Some(b) if editing => b.to_owned(),
+        _ => current.to_owned(),
+    }
+}
+
+/// `HH:MM` 时间输入框。合法才提交，非法给红框 + 抖动（0.36s）。
+///
+/// 返回 `Some(规范化 "HH:MM")` 表示用户刚提交了一个合法值；返回 `None` 时若
+/// 缓冲区非法，`*invalid` 会被置 true，调用方据此把提示文字画成红色。
+#[cfg(feature = "plugins")]
+fn index_time_field(
+    d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, key: &str, current: &str,
+    invalid: &mut bool,
+) -> Option<String> {
+    let t = d.theme;
+    let id = Id::new(("zf-index-time", key));
+    let edit_id = Id::new(("zf-index-time-edit", key));
+    // 缓冲只在「用户正在编辑」时才保留：其它时候一律跟随设置值（见
+    // `time_field_buf` 的注释）。
+    let editing = d.ctx.memory(|m| m.has_focus(edit_id));
+    let stored: Option<String> = d.ctx.data(|m| m.get_temp(id));
+    let mut buf = time_field_buf(current, stored.as_deref(), editing);
+    let ok = crate::app::parse_hhmm(&buf).is_some();
+    if !ok { *invalid = true; }
+    // 抖动：每次「非法提交」把时间戳写进临时槽，之后 0.36s 内左右摆 4px。
+    // 用上次提交时刻而不是自增计数，重绘帧不会重复触发。
+    let shake_id = Id::new(("zf-index-time-shake", key));
+    let now = d.ctx.input(|i| i.time);
+    let dx = match d.ctx.data(|m| m.get_temp::<f64>(shake_id)) {
+        Some(at) if now >= at && now - at < 0.36 => {
+            let pr = ((now - at) / 0.36) as f32;
+            set_repaint_soon(d);
+            (pr * 6.0 * std::f32::consts::PI).sin() * (1.0 - pr) * 4.0
+        }
+        _ => 0.0,
+    };
+    let r = anim::shift(r, dx, 0.0);
+    p.rect_filled(r, CornerRadius::same(5), t.control_bg);
+    p.rect_stroke(r, CornerRadius::same(5),
+                  Stroke::new(1.0_f32, if ok { t.control_border } else { t.danger }),
+                  egui::StrokeKind::Inside);
+    let tr = Rect::from_min_max(
+        egui::pos2(r.left() + 7.0, r.top() + 3.0),
+        egui::pos2(r.right() - 5.0, r.bottom() - 3.0));
+    let resp = ui.put(tr, egui::TextEdit::singleline(&mut buf)
+        .id(edit_id)
+        .frame(false)
+        .hint_text("HH:MM")
+        .font(body_font(11.0))
+        .desired_width(tr.width()));
+    let mut out = None;
+    if resp.lost_focus() {
+        match crate::app::parse_hhmm(&buf) {
+            Some(min) => {
+                // 规范化成两位小时：DLL 只认 5 字节的 HH:MM。
+                let norm = format!("{:02}:{:02}", min / 60, min % 60);
+                buf = norm.clone();
+                if norm != current { out = Some(norm); }
+            }
+            // 非法：编辑态下保留用户输入（红框 + 抖动提示），不要偷偷改回旧值。
+            // 一旦失焦，下一帧 `time_field_buf` 会把缓冲重同步回设置值，红框随之
+            // 消失 —— 输错的值本来也没被提交过。
+            None => d.ctx.data_mut(|m| m.insert_temp(shake_id, now)),
+        }
+    }
+    d.ctx.data_mut(|m| m.insert_temp(id, buf));
+    out
+}
+
+/// 索引页「清空索引 / 移除范围」的回归守卫。
+///
+/// 真机事故（2026-11-30，三轮复现 + trace 定位）：`ctx.data_mut(|m| … ctx.input(…) …)`
+/// 在同一线程里对 egui `Context` 的**同一把** RwLock 连取两次写锁 → UI 线程
+/// 自锁，窗口永久「(未响应)」、CPU 停涨、线程数不变。这里守两件事：
+///   1. 二次确认的**纯状态机**（上膛 → 确认 → 过期 → 重新上膛）；
+///   2. **真实 `egui::Context`** 上的锁纪律：所有调用都套看门狗线程，
+///      一旦自锁就把「挂住」变成**失败**，而不是把 CI 挂死。
+#[cfg(feature = "plugins")]
+#[cfg(test)]
+mod index_clear_confirm_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// 看门狗窗口：正常实现是微秒级，5 s 足够宽容。
+    const WD: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn clear_arm_needs_two_clicks_inside_the_window() {
+        // 第一次点击：没有任何上膛 → 只上膛。
+        assert_eq!(clear_arm_step(None, 100.0, CLEAR_CONFIRM_WINDOW), ClearArmStep::Arm);
+        // 450 ms 后（真机连点）：确认。
+        assert_eq!(clear_arm_step(Some(100.0), 100.45, CLEAR_CONFIRM_WINDOW),
+                   ClearArmStep::Fire);
+        // 恰好 4 s：仍算确认（闭区间）。
+        assert_eq!(clear_arm_step(Some(100.0), 104.0, CLEAR_CONFIRM_WINDOW),
+                   ClearArmStep::Fire);
+        // 4.001 s：过期，重新上膛。
+        assert_eq!(clear_arm_step(Some(100.0), 104.001, CLEAR_CONFIRM_WINDOW),
+                   ClearArmStep::Arm);
+        // 未上膛的哨兵值 0.0。
+        assert_eq!(clear_arm_step(Some(0.0), 100.0, CLEAR_CONFIRM_WINDOW), ClearArmStep::Arm);
+        // 时钟倒退（状态里残留着「未来」的时刻）：不许误判成确认。
+        assert_eq!(clear_arm_step(Some(200.0), 100.0, CLEAR_CONFIRM_WINDOW), ClearArmStep::Arm);
+    }
+
+    #[test]
+    fn button_label_flips_to_confirm_only_while_armed() {
+        assert!(!clear_label_armed(None, 5.0, CLEAR_CONFIRM_WINDOW));
+        assert!(clear_label_armed(Some(5.0), 5.001, CLEAR_CONFIRM_WINDOW));
+        assert!(!clear_label_armed(Some(5.0), 9.5, CLEAR_CONFIRM_WINDOW));
+    }
+
+    /// 请求 → 进行中 → 完成/失败：确认后**只发一次** `Action::ClearIndex`
+    /// （「进行中重复点不会叠加」的 UI 侧前提），且全程不自锁。
+    #[test]
+    fn real_context_two_clicks_fire_once_without_deadlock() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<(bool, bool)>();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            let first = index_clear_click(&worker, 10.0);
+            let second = index_clear_click(&worker, 10.45);
+            let _ = tx.send((first, second));
+        });
+        let got = rx.recv_timeout(WD).expect(
+            "「清空索引」的点击在真实 egui Context 上自锁了（真机表现：窗口永久未响应）");
+        assert_eq!(got, (false, true), "第一次只上膛，第二次才真的清空");
+    }
+
+    /// 上膛状态被「消费」掉：确认之后再点一次又回到「只上膛」，
+    /// 不会因为连点发出第二个清空请求。
+    #[test]
+    fn armed_state_is_consumed_so_a_third_click_rearms() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<Vec<bool>>();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            let r = vec![
+                index_clear_click(&worker, 1.0),
+                index_clear_click(&worker, 1.4),
+                index_clear_click(&worker, 1.8),
+            ];
+            let _ = tx.send(r);
+        });
+        let got = rx.recv_timeout(WD).expect("自锁");
+        assert_eq!(got, vec![false, true, false],
+                   "第 1 次上膛、第 2 次清空、第 3 次重新上膛");
+    }
+
+    /// 过期后点击 = 重新上膛（文案回到「清空索引」）。
+    #[test]
+    fn expired_arm_rearms_instead_of_firing() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<Vec<bool>>();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            let r = vec![
+                index_clear_click(&worker, 1.0),
+                index_clear_click(&worker, 1.0 + CLEAR_CONFIRM_WINDOW + 0.5),
+            ];
+            let _ = tx.send(r);
+        });
+        let got = rx.recv_timeout(WD).expect("自锁");
+        assert_eq!(got, vec![false, false]);
+    }
+
+    /// 「移除索引范围」写退场残影同样只能加一次锁。
+    #[test]
+    fn root_exit_ghost_write_does_not_deadlock() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker = ctx.clone();
+        std::thread::spawn(move || {
+            index_mark_root_exit(&worker, "D:\\photos".to_owned(), 0, 12.5);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(WD).expect(
+            "「移除范围」写退场残影时自锁了（真机表现：点移除即永久未响应）");
+    }
+}
+
+/// 时间输入框缓冲的同步规则 + 设置页搜索清除，都是纯逻辑，单独用断言覆盖。
+#[cfg(feature = "plugins")]
+#[cfg(test)]
+mod index_settings_field_tests {
+    use super::*;
+
+    #[test]
+    fn time_field_buffer_follows_external_changes_when_not_editing() {
+        // 「重置默认」/ 插件设置重新加载把 schedule_start 改回 02:00，而输入框里
+        // 还留着上次的 05:00 —— 非编辑态必须跟随设置值，否则永远显示旧文本。
+        assert_eq!(time_field_buf("02:00", Some("05:00"), false), "02:00");
+        // 从没填过缓冲（第一次渲染）也直接显示设置值。
+        assert_eq!(time_field_buf("06:00", None, false), "06:00");
+        // 失焦之后同样跟随（用户没提交成功的那份文本不该留在框里）。
+        assert_eq!(time_field_buf("06:00", Some("garbage"), false), "06:00");
+    }
+
+    #[test]
+    fn time_field_buffer_keeps_user_input_while_editing() {
+        // 编辑态：用户正在敲，设置值（还是旧的）绝不能把半截输入冲掉。
+        assert_eq!(time_field_buf("02:00", Some("03"), true), "03");
+        assert_eq!(time_field_buf("02:00", Some("25:99"), true), "25:99");
+        // 编辑态且还没有缓冲（刚点进来第一帧）：从设置值起跳，用户接着改。
+        assert_eq!(time_field_buf("02:00", None, true), "02:00");
+    }
+
+    #[test]
+    fn clear_settings_search_leaves_the_section_renderable() {
+        // 从搜索结果点进某个分区：跳转前页面是搜索态（内容区只剩结果），
+        // 清空搜索串之后必须回到「正常渲染分区内容」。
+        let ctx = egui::Context::default();
+        let qid = egui::Id::new(SETTINGS_QUERY_ID);
+        let last = egui::Id::new(SETTINGS_QUERY_LAST_ID);
+        let mut q = "索".to_owned();
+        ctx.data_mut(|m| {
+            m.insert_temp(qid, q.clone());
+            m.insert_temp(last, q.clone());
+        });
+        assert!(settings_search_active(&q), "有搜索串 → 搜索态");
+
+        clear_settings_search(&ctx);
+
+        q = ctx.data(|m| m.get_temp(qid).unwrap_or_else(|| "残留".to_owned()));
+        assert!(q.is_empty(), "跳转分区必须清掉搜索串");
+        assert!(!settings_search_active(&q), "清掉之后不再是搜索态（分区正常渲染）");
+        let prev: String = ctx.data(|m| m.get_temp(last).unwrap_or_else(|| "残留".to_owned()));
+        assert!(prev.is_empty(), "上次查询快照也要清，否则会以为「查询刚变」再滚一次");
+    }
+
+    #[test]
+    fn settings_search_ignores_blank_queries() {
+        assert!(!settings_search_active(""));
+        assert!(!settings_search_active("   "));
+        assert!(!settings_search_active("\n\t"));
+        assert!(settings_search_active(" 索引 "));
+    }
+}
+
+/// 下一帧继续画（抖动 / 扫光这类短动画共用）。非 TTY 语义：等价 60fps 一帧。
+#[cfg(feature = "plugins")]
+fn set_repaint_soon(d: &Draw) {
+    d.ctx.request_repaint_after(Duration::from_millis(16));
+}
+
+/// 「索引」分区整页。返回内容高度，供设置页的滚动条使用。
+#[cfg(feature = "plugins")]
+fn draw_index_settings_page(
+    d: &mut Draw, ui: &mut Ui, p: &Painter, clip: Rect,
+    x: f32, width: f32, y: f32,
+) -> f32 {
+    let t = d.theme;
+    // 进入本页的淡入 + 上浮，与插件详情页同一套 one-shot 入场。
+    let enter = anim::enter(d.ctx, "zf-index-page", 0.0, 0.26);
+    let y = y + (1.0 - enter) * 12.0;
+
+    let status = serde_json::from_str::<serde_json::Value>(&d.index_status)
+        .unwrap_or(serde_json::Value::Null);
+    let entries = status["entries"].as_u64().unwrap_or(0);
+    let dirs = status["dirs"].as_u64().unwrap_or(0);
+    let elapsed = status["elapsed_ms"].as_u64().unwrap_or(0);
+    let built = status["built_ms"].as_u64().unwrap_or(0);
+    let dbp = status["db_path"].as_str().unwrap_or("").to_owned();
+    let err = status["error"].as_str().unwrap_or("").to_owned();
+    let state = status["state"].as_str().unwrap_or("idle").to_owned();
+    let running = status["running"].as_bool().unwrap_or(false);
+    let plugin_on = d.index_available && d.index_enabled;
+    let state_word = if !plugin_on { "已停用" }
+        else if running { "正在建立索引" }
+        else {
+            match state.as_str() {
+                "ready" => "就绪", "error" => "出错", _ => "未建立",
+            }
+        };
+    let state_color = if !plugin_on || state == "error" { t.danger }
+        else if running { t.accent } else { t.text_sub };
+
+    // ---- 状态卡 ---------------------------------------------------------
+    let card_h = if running { 112.0 } else { 96.0 };
+    let card = Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, card_h));
+    if card.intersects(clip) {
+        p.rect_filled(card, CornerRadius::same(9), t.control_bg);
+        p.rect_stroke(card, CornerRadius::same(9),
+                      Stroke::new(1.0_f32, t.control_border), egui::StrokeKind::Inside);
+        let ir = Rect::from_min_size(
+            egui::pos2(card.left() + 16.0, card.top() + 15.0), egui::vec2(18.0, 18.0));
+        mono_icon(d, p, MonoIcon::Search, ir, t.text_sub);
+        text(p, egui::pos2(card.left() + 44.0, card.top() + 24.0), Align2::LEFT_CENTER,
+             "索引状态", 13.0, t.text);
+        // 状态词右对齐：一眼能看到「就绪 / 正在建立索引 / 出错」。
+        text(p, egui::pos2(card.right() - 16.0, card.top() + 24.0),
+             Align2::RIGHT_CENTER, state_word, 11.5, state_color);
+        // 三个数字：条目 / 目录 / 上次重建耗时。
+        let stats = [
+            ("已索引", format!("{} 项", index_count(entries))),
+            ("目录", format!("{} 个", index_count(dirs))),
+            ("上次重建耗时", if elapsed > 0 {
+                format!("{} ms", index_count(elapsed))
+            } else { "—".to_owned() }),
+        ];
+        let cw3 = (card.width() - 44.0) / 3.0;
+        for (i, (label, value)) in stats.iter().enumerate() {
+            let sx = card.left() + 44.0 + cw3 * i as f32;
+            text(p, egui::pos2(sx, card.top() + 48.0), Align2::LEFT_CENTER,
+                 label, 10.0, t.text_faint);
+            text(p, egui::pos2(sx, card.top() + 66.0), Align2::LEFT_CENTER,
+                 &fit(p, value, 14.0, cw3 - 8.0), 14.0, t.text);
+        }
+        // 第三行：错误信息（红）优先，否则显示快照位置与「多久之前建的」。
+        let line = if !err.is_empty() {
+            (fit(p, &format!("错误：{err}"), 10.5, card.width() - 60.0), t.danger)
+        } else if dbp.is_empty() {
+            ("快照：尚未生成（完成一次扫描后自动落盘）".to_owned(), t.text_faint)
+        } else {
+            (fit(p, &format!("快照：{dbp} · {}", index_ago(built)),
+                  10.5, card.width() - 60.0), t.text_faint)
+        };
+        text(p, egui::pos2(card.left() + 44.0, card.top() + 86.0),
+             Align2::LEFT_CENTER, &line.0, 10.0, line.1);
+        if running {
+            let bar = Rect::from_min_size(
+                egui::pos2(card.left() + 16.0, card.bottom() - 14.0),
+                egui::vec2(card.width() - 32.0, 4.0));
+            index_sweep_bar(d, p, bar);
+        }
+    }
+    let mut cy = card.bottom() + 12.0;
+
+    // ---- 操作按钮 -------------------------------------------------------
+    // 四个按钮的状态机：禁用一律置灰，并把禁用原因写在旁边，避免用户反复点。
+    // 「清空索引」现在跑在后台线程里，进行中时按钮自身变成进度指示
+    // （文案「正在清空…」+ 下方扫光条），既不叠加点击也不让界面失去反馈。
+    let clearing = d.index_ops.clearing;
+    // 每帧只取一次时间：egui 的 `Context` 是一把 RwLock，`input()` 要写锁，
+    // 所以「取时间」必须在任何 `data_mut` 闭包**之外**（见 `index_clear_click`）。
+    let now = d.ctx.input(|i| i.time);
+    let armed_now = clear_label_armed(
+        index_clear_armed_at(d.ctx), now, CLEAR_CONFIRM_WINDOW);
+    let btns = [
+        ("立即重建", "rebuild", IndexBtn::Primary, plugin_on && !clearing),
+        ("取消扫描", "cancel", IndexBtn::Plain, plugin_on && running),
+        (if clearing { "正在清空…" }
+         else if armed_now { "确认清空" } else { "清空索引" },
+         "clear", IndexBtn::Danger, plugin_on && !clearing),
+        ("释放内存", "release", IndexBtn::Plain, plugin_on && !clearing),
+    ];
+    let bw = ((width - 3.0 * 8.0) / 4.0).clamp(56.0, 124.0);
+    let mut reason = if !d.index_available { "索引组件缺失：找不到 zenfile_plugins.dll" }
+        else if !plugin_on { "索引插件已关闭：先在「插件」页启用「全盘索引搜索」" }
+        else if clearing { "正在清空索引（后台线程），界面保持可用…" }
+        else if !running { "取消扫描：仅在扫描进行中可用" }
+        else { "" };
+    for (i, (label, key, style, enabled)) in btns.iter().enumerate() {
+        let r = Rect::from_min_size(
+            egui::pos2(x + bw * i as f32 + 8.0 * i as f32, cy),
+            egui::vec2(bw, 28.0));
+        if !r.intersects(clip) { continue; }
+        if index_button(d, ui, p, r, label, &format!("index-{key}"), *style, *enabled) {
+            match *key {
+                "rebuild" => emit(d, Action::RebuildIndex),
+                "cancel" => emit(d, Action::SetPluginSetting {
+                    plugin: "zenfile.index".into(),
+                    key: "__index/cancel".into(), value: String::new(),
+                }),
+                "release" => {
+                    // 释放只是把常驻索引表还给系统（不删快照），切到全盘搜索
+                    // 或重启时会自动重新 load，所以不需要二次确认。
+                    emit(d, Action::SetPluginSetting {
+                        plugin: "zenfile.index".into(),
+                        key: "__index/release".into(), value: String::new(),
+                    });
+                }
+                "clear" => {
+                    // 首次点击只「上膛」，4 秒内再点一次才真的删快照。
+                    // 判定与两次状态迁移各自只碰一次 `Context` 锁。
+                    if index_clear_click(d.ctx, now) { emit(d, Action::ClearIndex); }
+                }
+                _ => {}
+            }
+        }
+    }
+    // 确认态的自动超时：4 秒不动就撤回，避免按钮长期停在「再点一次确认」。
+    //
+    // **必须重读一次**（不能用本帧开头那个 `armed_now`）：本帧刚发生的点击
+    // 会在上面把 `now` 写进槽里，而 `armed_now` 是本帧开头算的旧值（那时还没
+    // 上膛）—— 拿旧值判断就会在**同一帧**把刚上的膛清掉，第二次点击于是永远
+    // 读不到上膛状态（真机表现：文案永远不变「确认清空」、清空永远不触发）。
+    if let Some(at) = index_clear_armed_at(d.ctx) {
+        let live = clear_label_armed(Some(at), now, CLEAR_CONFIRM_WINDOW);
+        if live {
+            // 确认态用脉冲提亮，提示「这一下会真的删」。
+            let pulse = 0.5 + 0.5 * ((now - at) * std::f64::consts::TAU / 1.1).sin() as f32;
+            let glow = Rect::from_min_size(
+                egui::pos2(x + (bw + 8.0) * 2.0, cy), egui::vec2(bw, 28.0));
+            if glow.intersects(clip) {
+                p.rect_filled(glow, CornerRadius::same(6),
+                              anim::dim(t.danger, 0.10 + 0.14 * pulse));
+            }
+            if reason.is_empty() { reason = "清空索引会删除快照文件，需再点一次确认"; }
+            set_repaint_soon(d);
+        } else if at != 0.0 {
+            // 过期：撤回上膛（写 0.0 免得每帧都重写同一个值）。
+            index_set_clear_armed_at(d.ctx, 0.0);
+        }
+    }
+    // 禁用原因写在按钮右侧的空白里（按钮用固定宽度，剩余空间才够放一行说明）。
+    let used = bw * 4.0 + 8.0 * 3.0;
+    let reason_w = (width - used - 12.0).max(0.0);
+    if !reason.is_empty() && reason_w > 48.0 {
+        text(p, egui::pos2(x + used + 10.0, cy + 14.0), Align2::LEFT_CENTER,
+             &fit(p, reason, 10.0, reason_w), 10.0, t.text_faint);
+    }
+    // 清空进行中：按钮条正下方走一条扫光（与卡片里的扫描进度条同一套观感），
+    // 让「正在清空…」不只是静止文案。它落在 28 行高与 14px 间隙之间，不影响布局。
+    if clearing {
+        let bar = Rect::from_min_size(
+            egui::pos2(x, cy + 28.0 + 4.0), egui::vec2(width, 3.0));
+        if bar.intersects(clip) { index_sweep_bar(d, p, bar); }
+    }
+    cy += 28.0 + 14.0;
+
+    // ---- 索引范围 -------------------------------------------------------
+    index_section_title(p, x, cy, width,
+                        "索引范围", "留空 = 自动包含本机固定磁盘", t);
+    cy += 30.0;
+    let roots: Vec<String> = index_cfg(d, "roots", "")
+        .split([';', '\n'])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let kinds = index_root_kinds(d, &roots);
+    const ROOT_H: f32 = 38.0;
+    let mut remove: Option<usize> = None;
+    if roots.is_empty() {
+        let hint = Rect::from_min_size(egui::pos2(x, cy), egui::vec2(width, ROOT_H));
+        if hint.intersects(clip) {
+            p.rect_filled(hint, CornerRadius::same(6), anim::dim(t.control_bg, 0.55));
+            text(p, egui::pos2(hint.left() + 14.0, hint.center().y), Align2::LEFT_CENTER,
+                 &fit(p, "还没有自定义范围：点下面的按钮添加文件夹或单个文件",
+                      11.0, hint.width() - 28.0),
+                 11.0, t.text_faint);
+        }
+        cy += ROOT_H + 8.0;
+    }
+    // 第一条范围行的纵向起点。行位置与退场残影共用这套坐标，所以统一取在
+    // 「空列表提示」之后：列表为空时残影正好落在提示所在的那一行上。
+    let rows_y = cy;
+    for (i, path) in roots.iter().enumerate() {
+        let r = Rect::from_min_size(
+            egui::pos2(x, rows_y + i as f32 * (ROOT_H + 6.0)), egui::vec2(width, ROOT_H));
+        let en = anim::enter(d.ctx, ("zf-index-root-enter", path.as_str()), 0.0, 0.22);
+        let is_dir = kinds.get(path).copied().unwrap_or(true);
+        if index_root_row(d, ui, p, r, path, is_dir, en, clip) { remove = Some(i); }
+    }
+    cy = rows_y + roots.len() as f32 * (ROOT_H + 6.0);
+
+    // 行级退场：被移除的那一条在消失前淡出 + 下滑 10px（0.22s），并保留
+    // 它的路径文字 —— 用户得看清「刚被移掉的是哪一条」。
+    let exit_id = Id::new(ROOT_EXIT_ID);
+    let exit: Option<(String, usize, f64)> = d.ctx.data(|m| m.get_temp(exit_id));
+    if let Some((gone, idx, at)) = exit {
+        let now = d.ctx.input(|i| i.time);
+        let pr = ((now - at) / 0.22) as f32;
+        if pr < 1.0 {
+            let gr = Rect::from_min_size(
+                egui::pos2(x, rows_y + idx as f32 * (ROOT_H + 6.0)),
+                egui::vec2(width, ROOT_H));
+            let gr = anim::shift(gr, 0.0, 10.0 * pr);
+            if gr.intersects(clip) {
+                let alpha = 1.0 - pr;
+                p.rect_filled(gr, CornerRadius::same(6),
+                              anim::dim(t.control_hover, alpha));
+                p.rect_stroke(gr, CornerRadius::same(6),
+                              Stroke::new(1.0_f32, anim::dim(t.danger, alpha * 0.6)),
+                              egui::StrokeKind::Inside);
+                text(p, egui::pos2(gr.left() + 34.0, gr.center().y), Align2::LEFT_CENTER,
+                     &fit(p, &gone, 11.5, gr.width() - 90.0), 11.5,
+                     anim::dim(t.text_sub, alpha));
+            }
+            set_repaint_soon(d);
+        } else {
+            d.ctx.data_mut(|m| m.remove_temp::<(String, usize, f64)>(exit_id));
+        }
+    }
+    if let Some(i) = remove {
+        let keep: Vec<String> = roots.iter().enumerate()
+            .filter(|(k, _)| *k != i)
+            .map(|(_, p)| p.clone()).collect();
+        // 退场残影的起始时刻必须在 `data_mut` **之前**取：`input()` 与
+        // `data_mut()` 抢的是 egui `Context` 的同一把写锁，套在闭包里就是
+        // 同线程自锁（真机「移除范围」永久未响应的根因）。
+        let at = d.ctx.input(|i| i.time);
+        let gone = roots[i].clone();
+        index_mark_root_exit(d.ctx, gone, i, at);
+        emit(d, Action::SetPluginSetting {
+            plugin: "zenfile.index".into(), key: "roots".into(),
+            value: keep.join(";"),
+        });
+    }
+    // 添加按钮：文件夹 / 文件各一个（单个文件也是合法的索引根）。
+    // 等待选择器期间两个按钮都置灰、文案变成「等待选择…」+ 三点跳动 ——
+    // 选择器跑在独立进程/独立线程里，UI 线程一帧都不会被挡住。
+    let aw = 108.0;
+    let picking = d.index_ops.picking;
+    // 三点跳动：0.35 s 一点、1.4 s 一轮，纯由「已用时长」推导（不需要定时器）。
+    let wait_label = format!(
+        "等待选择{}",
+        ".".repeat(((d.index_ops.picking_secs / 0.35) as i32).rem_euclid(4) as usize));
+    // 只有「正在等的那个」换成等待文案（等文件夹时文件按钮保持原文案），
+    // 两个按钮都置灰，避免重复发起。
+    let dir_label = if picking && d.index_ops.picking_folder {
+        wait_label.as_str()
+    } else { "+ 添加文件夹" };
+    let file_label = if picking && !d.index_ops.picking_folder {
+        wait_label.as_str()
+    } else { "+ 添加文件" };
+    let add_dir = Rect::from_min_size(egui::pos2(x, cy), egui::vec2(aw, 28.0));
+    let add_file = add_dir.translate(egui::vec2(aw + 8.0, 0.0));
+    if add_dir.intersects(clip)
+        && index_button(d, ui, p, add_dir, dir_label, "index-add-dir",
+                        IndexBtn::Plain, plugin_on && !picking)
+    {
+        emit(d, Action::SetPluginSetting {
+            plugin: "zenfile.index".into(),
+            key: "__index/add_root_dir".into(), value: String::new(),
+        });
+    }
+    if add_file.intersects(clip)
+        && index_button(d, ui, p, add_file, file_label, "index-add-file",
+                        IndexBtn::Plain, plugin_on && !picking)
+    {
+        emit(d, Action::SetPluginSetting {
+            plugin: "zenfile.index".into(),
+            key: "__index/add_root_file".into(), value: String::new(),
+        });
+    }
+    if picking {
+        // 等待中的呼吸点：落在两个按钮右侧的说明位上，让「在等」有持续动效。
+        let now = d.ctx.input(|i| i.time);
+        let pulse = 0.45 + 0.55 * ((now * std::f64::consts::TAU / 1.2).sin() as f32 * 0.5 + 0.5);
+        let dot = Rect::from_center_size(
+            egui::pos2(x + aw * 2.0 + 16.0 + 5.0, cy + 14.0),
+            egui::vec2(7.0, 7.0));
+        if dot.intersects(clip) {
+            p.circle_filled(dot.center(), 3.5, anim::dim(t.accent, pulse));
+        }
+        set_repaint_soon(d);
+    }
+    // 页内提示：清空 / 添加范围 / 取消的结果。占「范围变化会立刻重建索引」那一行，
+    // 不新增行、不弹阻塞框；进入淡入 + 上浮，4 s 后淡出。
+    let mut hint_shown = false;
+    if let Some((msg, age, ok)) = d.index_ops.notice.as_ref() {
+        if *age < 4.0 {
+            let enter = anim::enter(d.ctx, ("zf-index-op-notice", msg.as_str()), 0.0, 0.22);
+            let alpha = if *age > 3.2 { (1.0 - (*age - 3.2) / 0.8).clamp(0.0, 1.0) } else { 1.0 };
+            let col = if *ok { t.accent } else { t.text_sub };
+            let pos = egui::pos2(x + aw * 2.0 + 16.0, cy + 14.0 - (1.0 - enter) * 6.0);
+            text(p, pos, Align2::LEFT_CENTER,
+                 &fit(p, msg, 10.0, width - aw * 2.0 - 24.0),
+                 10.0, anim::dim(col, alpha * enter));
+            hint_shown = true;
+            set_repaint_soon(d);
+        }
+    }
+    if !hint_shown {
+        text(p, egui::pos2(x + aw * 2.0 + 16.0 + 8.0, cy + 14.0), Align2::LEFT_CENTER,
+             &fit(p, "范围变化会立刻重建索引", 10.0, width - aw * 2.0 - 40.0),
+             10.0, t.text_faint);
+    }
+    cy += 28.0 + 16.0;
+
+    // ---- 自动索引时机 ---------------------------------------------------
+    index_section_title(p, x, cy, width, "自动索引时机",
+                        "三个门全部满足才自动重建 · 手动按钮不受限制", t);
+    cy += 30.0;
+    // 两列：窄窗口退成一列（与设置页 3 列布局同一套思路）。
+    let cols = if width >= 700.0 { 2usize } else { 1 };
+    let gap = 8.0;
+    let cell_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+    const ROW_H: f32 = 54.0;
+    enum IdxRow {
+        Toggle(&'static str, MonoIcon, &'static str, &'static str, bool),
+        Choice(&'static str, MonoIcon, &'static str, &'static str),
+    }
+    let rows = [
+        IdxRow::Toggle("auto_rebuild", MonoIcon::Refresh, "自动重建索引",
+                       "关闭后只在点「立即重建」时扫描", true),
+        IdxRow::Choice("rebuild_interval_min", MonoIcon::Clock, "重建间隔（分钟）",
+                       "0 = 仅手动重建"),
+        IdxRow::Toggle("auto_idle", MonoIcon::Eye, "仅在键鼠空闲时重建",
+                       "打字、移动鼠标或文件操作进行中都会跳过", true),
+        IdxRow::Choice("idle_minutes", MonoIcon::Clock, "空闲多久才算空闲",
+                       "分钟；到达后仍需周期门到点"),
+        IdxRow::Toggle("auto_schedule", MonoIcon::Clock, "仅在指定时间段内重建",
+                       "窗口见下方时间输入", false),
+        IdxRow::Toggle("default_global", MonoIcon::Search, "搜索默认走全盘索引",
+                       "打开搜索框即切到全盘模式", false),
+    ];
+    for (i, row) in rows.iter().enumerate() {
+        let r = Rect::from_min_size(
+            egui::pos2(x + (i % cols) as f32 * (cell_w + gap),
+                       cy + (i / cols) as f32 * (ROW_H + gap)),
+            egui::vec2(cell_w, ROW_H));
+        // 滚出可视区的行不参与交互：否则它们仍会吃掉 hover，滚回来时
+        // 出现「没碰过却亮着」的怪状态。
+        if !r.intersects(clip) { continue; }
+        match row {
+            IdxRow::Toggle(key, icon, label, desc, def) => {
+                let on = index_cfg_on(d, key, *def);
+                set_toggle(d, ui, p, r, *icon, label, desc, on,
+                           Action::SetPluginSetting {
+                               plugin: "zenfile.index".into(),
+                               key: (*key).to_owned(),
+                               value: if on { "0".to_owned() } else { "1".to_owned() },
+                           });
+            }
+            IdxRow::Choice(key, icon, label, desc) => {
+                let options = index_cfg_options(d, key);
+                let current = index_cfg(d, key, "");
+                if !options.is_empty() {
+                    set_plugin_choice(d, ui, p, r, *icon, label, desc,
+                                      "zenfile.index", key, &options, &current);
+                }
+            }
+        }
+    }
+    cy += rows.len().div_ceil(cols) as f32 * (ROW_H + gap);
+
+    // ---- 时间段 ---------------------------------------------------------
+    // 两个 `HH:MM` 输入框：跨午夜与「起止相等 = 全天」的语义写在描述里，
+    // 非法输入红框 + 抖动（与门控的严格解析共用 `parse_hhmm`）。
+    let twr = Rect::from_min_size(egui::pos2(x, cy), egui::vec2(width, 66.0));
+    let mut invalid = false;
+    let mut start_new = None;
+    let mut end_new = None;
+    if twr.intersects(clip) {
+        let on = index_cfg_on(d, "auto_schedule", false);
+        p.rect_filled(twr, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
+        p.rect_stroke(twr, CornerRadius::same(7),
+                      Stroke::new(1.0_f32, t.control_border), egui::StrokeKind::Inside);
+        let ir = Rect::from_min_size(
+            egui::pos2(twr.left() + 14.0, twr.center().y - 10.0), egui::vec2(20.0, 20.0));
+        mono_icon(d, p, MonoIcon::Clock, ir, if on { t.text } else { t.text_faint });
+        // 右侧两个输入框 + 中间一个「→」：开始 → 结束。
+        let fw = 78.0;
+        let mid = 20.0;
+        let end_r = Rect::from_min_size(
+            egui::pos2(twr.right() - 12.0 - fw, twr.top() + 12.0), egui::vec2(fw, 26.0));
+        let start_r = end_r.translate(egui::vec2(-(fw + mid), 0.0));
+        let label_w = (start_r.left() - (twr.left() + 46.0) - 10.0).max(60.0);
+        text(p, egui::pos2(twr.left() + 46.0, twr.top() + 25.0), Align2::LEFT_CENTER,
+             &fit(p, "只在时间段内自动重建", 12.5, label_w), 12.5, t.text);
+        text(p, egui::pos2(twr.left() + 46.0, twr.top() + 45.0), Align2::LEFT_CENTER,
+             &fit(p, "支持跨午夜（22:00–03:00）· 起止相同 = 全天", 10.5, label_w),
+             10.5, t.text_sub);
+        text(p, egui::pos2(start_r.right() + mid * 0.5, start_r.center().y),
+             Align2::CENTER_CENTER, "→", 12.0, t.text_faint);
+        start_new = index_time_field(d, ui, p, start_r, "schedule_start",
+                                     &index_cfg(d, "schedule_start", "02:00"),
+                                     &mut invalid);
+        end_new = index_time_field(d, ui, p, end_r, "schedule_end",
+                                   &index_cfg(d, "schedule_end", "06:00"), &mut invalid);
+        let hint = if invalid {
+            ("时间格式必须是 HH:MM（例 02:30）", t.danger)
+        } else {
+            ("范围含开始、不含结束", t.text_faint)
+        };
+        text(p, egui::pos2(twr.right() - 12.0, twr.top() + 52.0), Align2::RIGHT_CENTER,
+             hint.0, 10.0, hint.1);
+        if invalid { set_repaint_soon(d); }
+    }
+    if let Some(v) = start_new {
+        emit(d, Action::SetPluginSetting {
+            plugin: "zenfile.index".into(), key: "schedule_start".into(), value: v });
+    }
+    if let Some(v) = end_new {
+        emit(d, Action::SetPluginSetting {
+            plugin: "zenfile.index".into(), key: "schedule_end".into(), value: v });
+    }
+    cy += 66.0;
+
+    if enter < 1.0 {
+        // 入场：整页盖一层 list_bg，随 enter 淡出 —— 与分区切换的 reveal 同一手法。
+        p.rect_filled(clip, CornerRadius::ZERO, anim::dim(t.list_bg, 1.0 - enter));
+    }
+    cy - y
+}
+
 /// A settings page needs the 216 px rail plus a usable content column and a
 /// body taller than the fixed 85 px header. Viewports being created or
 /// resized can hand us a 160x0 rect for one frame; drawing into it produces
@@ -10140,9 +11304,34 @@ fn settings_rect_usable(rect: Rect) -> bool {
     rect.width() >= 276.0 && rect.height() >= 140.0
 }
 
+/// 设置页搜索串的临时槽 id（输入框的文本就活在这里）。
+const SETTINGS_QUERY_ID: &str = "zf-settings-q";
+/// 上一帧搜索串的快照槽 id：用来判断「查询变了，滚回顶部」。
+const SETTINGS_QUERY_LAST_ID: &str = "zf-settings-q-last";
+
+/// 搜索串是否处于「搜索态」（有非空白内容）。
+///
+/// 只看这一个判据：搜索态下内容区会整个换成搜索结果，分区内容不画。所以
+/// 「从搜索结果跳到某个分区」必须先把搜索串清掉，否则跳过去看到的是一片空白。
+fn settings_search_active(query: &str) -> bool {
+    !query.trim().is_empty()
+}
+
+/// 清空设置页的搜索串（输入框内容 + 上一帧快照）。
+///
+/// `Action::SetSettingsSection` 跳转分区时调用：跳转语义是「看这个分区」，
+/// 不是「在这个分区里继续搜」。清掉后下一帧 `settings_search_active` 为 false，
+/// 分区内容正常渲染。
+pub(crate) fn clear_settings_search(ctx: &egui::Context) {
+    ctx.data_mut(|m| {
+        m.insert_temp(egui::Id::new(SETTINGS_QUERY_ID), String::new());
+        m.insert_temp(egui::Id::new(SETTINGS_QUERY_LAST_ID), String::new());
+    });
+}
+
 fn draw_settings_page(
     d: &mut Draw, ui: &mut Ui, rect: Rect,
-    show_hidden: bool, mode: ViewMode, sort: SortKey,
+    show_hidden: bool, show_protected: bool, mode: ViewMode, sort: SortKey,
 ) {
     if !settings_rect_usable(rect) { return; }
     let t = d.theme;
@@ -10182,7 +11371,7 @@ fn draw_settings_page(
     // ---- 分区栏顶部：设置搜索 -------------------------------------------
     // 7 个分区、几十个开关，靠肉眼找不现实。这里输入即跨全部分区过滤，
     // 结果点一下就跳到对应分区。
-    let qid = egui::Id::new("zf-settings-q");
+    let qid = egui::Id::new(SETTINGS_QUERY_ID);
     let mut query: String = d.ctx.data(|m| m.get_temp(qid).unwrap_or_default());
     let field = Rect::from_min_size(
         egui::pos2(rail.left() + 12.0, rail.top() + 62.0),
@@ -10202,9 +11391,9 @@ fn draw_settings_page(
         .hint_text("搜索设置…")
         .font(egui::FontId::proportional(11.5))
         .desired_width(tr.width()));
-    let searching = !query.trim().is_empty();
+    let searching = settings_search_active(&query);
     // 查询变了就把内容区滚回顶部，否则会在结果里停在上一屏的位置。
-    let last_q = egui::Id::new("zf-settings-q-last");
+    let last_q = egui::Id::new(SETTINGS_QUERY_LAST_ID);
     let prev_q: String = d.ctx.data(|m| m.get_temp(last_q).unwrap_or_default());
     if prev_q != query {
         d.press.settings_page_scroll = 0.0;
@@ -10223,7 +11412,7 @@ fn draw_settings_page(
         for (si, (slabel, _, _)) in SETTINGS_SECTIONS.iter().enumerate() {
             // 分区名本身就是关键词：整组都算命中。
             let whole = slabel.contains(query.trim());
-            for g in settings_groups(&*d, si, show_hidden, mode, sort) {
+            for g in settings_groups(&*d, si, show_hidden, show_protected, mode, sort) {
                 let rows: Vec<SetRow> = g.rows.into_iter().filter(|row| {
                     // 大卡片（布局编辑器 / 快捷键表）塞进结果里没法用，跳过。
                     if row.full_width() { return false; }
@@ -10244,6 +11433,16 @@ fn draw_settings_page(
     }
 
     for (i, (label, icon, desc)) in SETTINGS_SECTIONS.iter().enumerate() {
+        // 软件自带的分区与「插件新增」的分区之间一条淡色分割线。
+        // 画在上一行已经空出来的 6px 行距里（不额外占高度），只用 divider 再
+        // 压暗一档、左右各留 22px，纯做分组提示，不抢标题与图标的视线。
+        if i == SETTINGS_PLUGIN_ADDED_FROM && i > 0 {
+            let dy = ry - 6.0;
+            p.line_segment(
+                [egui::pos2(rail.left() + 22.0, dy),
+                 egui::pos2(rail.right() - 22.0, dy)],
+                Stroke::new(1.0_f32, anim::dim(t.divider, 0.55)));
+        }
         let rr = Rect::from_min_size(
             egui::pos2(rail.left() + 10.0, ry), egui::vec2(rail_w - 20.0, 44.0));
         let resp = ui.interact(rr, ui.id().with(("set-section", i)), Sense::click());
@@ -10279,7 +11478,9 @@ fn draw_settings_page(
     let cx = content.left() + 32.0;
     let cw = (content.width() - 64.0).max(240.0);
     let hdr_y = content.top() + 30.0 + (1.0 - reveal) * 8.0;
-    let detail_name = if sec == 2 { d.plugin_detail.as_deref().and_then(|id| {
+    // 同上：裸数字 2 在分区重排后会指向「曲线」页，把标题与副标题整段换成
+    // 插件详情，所以这里也必须用 SEC_PLUGINS（mini 版为 usize::MAX，恒 false）。
+    let detail_name = if sec == SEC_PLUGINS { d.plugin_detail.as_deref().and_then(|id| {
         d.plugins.all_manifests().iter().find(|m| m.id == id).map(|m| m.name.clone())
             .or_else(|| zenfile_core::plugins::marketplace().iter()
                 .find(|m| m.id == id).map(|m| m.name.to_owned()))
@@ -10377,7 +11578,6 @@ fn draw_settings_page(
         let thumb = Rect::from_min_size(
             egui::pos2(track.left(), track.top() + (track.height() - thumb_h) * frac),
             egui::vec2(4.0, thumb_h));
-        guard_edge(d.ctx, track);
         let sb = ui.interact(track, ui.id().with("zf-settings-scrollbar"),
                              Sense::click_and_drag());
         let sh = anim::fade(d.ctx, "zf-settings-scrollbar-h",
@@ -10395,20 +11595,30 @@ fn draw_settings_page(
     }
     d.press.settings_page_scroll = target;
 
-    let base_y = body.top() + 12.0;
-    let draw_y = base_y - scroll;
+    let base_y = body.top() + 12.0;    let draw_y = base_y - scroll;
     // 产品决策（2026-11-16）：每个设置项占一列，一行三个。
     // 普通项不因文字长而扩列或独占整行；只有材质/背景/布局/快捷键等大卡片整行。
     let cols = 3usize;
     let content_h = if sec == SEC_CLOUD && !searching {
         draw_cloud_settings_page(d, ui, &bp, body, cx, cw, draw_y)
+    } else if sec == SEC_INDEX && !searching {
+        // mini 版没有索引分区（SEC_INDEX 为 usize::MAX，此分支不可达）。
+        #[cfg(feature = "plugins")]
+        {
+            let h = draw_index_settings_page(d, ui, &bp, body, cx, cw, draw_y);
+            h
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            0.0
+        }
     } else if sec == SEC_PLUGINS && !searching {
         // mini 版没有插件分区（SEC_PLUGINS 为 usize::MAX，此分支不可达）。
-        #[cfg(not(feature = "mini"))]
+        #[cfg(feature = "plugins")]
         {
             plugins_page::draw(d, ui, &bp, cx, cw, draw_y, body)
         }
-        #[cfg(feature = "mini")]
+        #[cfg(not(feature = "plugins"))]
         {
             0.0
         }
@@ -10416,7 +11626,7 @@ fn draw_settings_page(
         let groups: Vec<(usize, SetGroup)> = if searching {
             std::mem::take(&mut search_groups)
         } else {
-            settings_groups(d, sec, show_hidden, mode, sort)
+            settings_groups(d, sec, show_hidden, show_protected, mode, sort)
                 .into_iter().map(|g| (sec, g)).collect()
         };
         let mut gy = draw_y;
@@ -10539,12 +11749,10 @@ fn draw_this_pc(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
             let mp = d.ctx.input(|i| i.pointer.latest_pos()).unwrap_or(r.center());
             open_menu(d, MenuId::Context(i), mp);
         }
-        if double_r(d, &resp) {
-            if d.ctx.input(|i| i.modifiers.alt) {
-                emit(d, Action::ShowProperties { path: path.clone() });
-            } else {
-                emit(d, Action::Navigate { leaf, path: path.clone() });
-            }
+        if alt_double_r(d, &resp) {
+            emit(d, Action::ShowProperties { path: path.clone() });
+        } else if double_r(d, &resp) {
+            emit(d, Action::Navigate { leaf, path: path.clone() });
         }
     }
     y += (folders.len().div_ceil(cols)) as f32 * th + 22.0;
@@ -10667,12 +11875,10 @@ fn draw_this_pc(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
                 let mp = d.ctx.input(|i| i.pointer.latest_pos()).unwrap_or(r.center());
                 open_menu(d, MenuId::Context(key), mp);
             }
-            if double_r(d, &resp) {
-                if d.ctx.input(|i| i.modifiers.alt) {
-                    emit(d, Action::ShowProperties { path: e.path.clone() });
-                } else {
-                    emit(d, Action::Navigate { leaf, path: e.path.clone() });
-                }
+            if alt_double_r(d, &resp) {
+                emit(d, Action::ShowProperties { path: e.path.clone() });
+            } else if double_r(d, &resp) {
+                emit(d, Action::Navigate { leaf, path: e.path.clone() });
             }
         }
         y += (items.len().div_ceil(dcols)) as f32 * ch + 14.0;
@@ -11163,7 +12369,7 @@ fn draw_global_drag(d: &mut Draw, ctx: &Context) {
     let verb: &str = hint.unwrap_or(if copy { "复制" } else { "移动" });
     let n = f.paths.len();
     let token = (n, f.paths.first().cloned());
-    let appear = anim::since_change(d.ctx, "zf-drag-ghost", token, 0.18);
+    let appear = anim::since_change(d.ctx, "zf-drag-ghost", token, anim::NORMAL);
     // 1:1 pointer tracking. The old exponential follower (0.055 s) needed
     // ~3 frames to catch up and the entrance added another 8 px of vertical
     // drift, which read as "vsync lag". Only the FADE is animated now; the
@@ -11300,6 +12506,7 @@ fn draw_leaf(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, mut rect: Rect) {
     // draw_dir_body 上，用户在「此电脑」页拖盘符时整条手势根本没被跑到。
     // 起点不在任何行上时（空白处 / 磁贴缝隙），目标退回本窗格正在看的目录。
     let leaf_path = pane.tab().path.clone();
+    d.active_columns = d.dir_columns.get(&leaf_path).copied().unwrap_or(d.cfg.columns).clamped();
     d.fallback_split_target = split_fallback_target(&leaf_path);
     right_drag_split(d, pane.id, rect);
     if is_tasks(&pane.tab().path) {
@@ -11307,11 +12514,11 @@ fn draw_leaf(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, mut rect: Rect) {
         return;
     }
     if is_settings(&pane.tab().path) {
-        let (hidden, mode, sort) = {
+        let (hidden, protected, mode, sort) = {
             let tb = pane.tab();
-            (tb.show_hidden, tb.view_mode, tb.view.sort)
+            (tb.show_hidden, tb.show_system, tb.view_mode, tb.view.sort)
         };
-        draw_settings_page(d, ui, rect, hidden, mode, sort);
+        draw_settings_page(d, ui, rect, hidden, protected, mode, sort);
         return;
     }
     // 「此电脑」有专用渲染（快捷文件夹 + 盘符），会忽略视图里的搜索结果。
@@ -11367,12 +12574,8 @@ fn pane_title(path: &Path) -> String {
 /// 抽成纯函数以便单测（框选和分界条都读 raw input，谁让开谁是关键）。
 fn marquee_may_start(
     o: Pos2, body: Rect, on_item: bool, on_sash: bool, menu_open: bool,
-    resize_blocked: bool, resize_owned: bool, press_phys: Option<(i32, i32)>,
-    resize_hit: impl FnOnce((i32, i32)) -> bool,
 ) -> bool {
-    if !body.contains(o) || on_item || on_sash || menu_open || resize_owned { return false; }
-    if resize_blocked { return true; }
-    !press_phys.is_some_and(resize_hit)
+    body.contains(o) && !on_item && !on_sash && !menu_open
 }
 
 /// 菜单只在「起点落在菜单里」时挡住框选。菜单外的那次点击既要关菜单，
@@ -11413,12 +12616,7 @@ fn marquee_band(d: &mut Draw, ui: &Ui, leaf: u64, body: Rect) {
             let on_sash = d.press.sash_rects.iter().any(|r| r.contains(o));
             let menu_blocks = marquee_menu_blocks(
                 d.menu.is_some(), d.menu_rect, d.submenu_rect, d.picker_rect, o);
-            if marquee_may_start(
-                o, body, on_item, on_sash, menu_blocks,
-                window_resize_blocked(d), d.press.resize_owns_press,
-                d.press.primary_phys_origin,
-                |p| resize_grip_at_screen(d.ctx, p).is_some(),
-            ) {
+            if marquee_may_start(o, body, on_item, on_sash, menu_blocks) {
                 d.press.marquee = Some(Marquee { leaf, origin: o, active: false, add: ctrl });
             }
         }
@@ -11790,6 +12988,7 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
         Toggle(PathBuf),
         RangeTo(usize),
         Open(PathBuf, bool),
+        Properties(PathBuf),
         Rename(PathBuf),
         Drag(Vec<PathBuf>, Pos2, bool),
         /// 行右键：选中该行并弹出上下文菜单（回收站页换成 Recycle 菜单）。
@@ -11844,7 +13043,7 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
         // 交换窗格后标题做一次短距离横向滑入：两栏内容对调，光闪一下分栏线
         // 不够直观。token 用当前目录名，换目录时不误播。
         let swap_in = anim::since_change(d.ctx, ("pane-swap-in", leaf),
-                                         (leaf, title.clone()), 0.18);
+                                         (leaf, title.clone()), anim::NORMAL);
         if swap_in < 1.0 { d.ctx.request_repaint(); }
         let title_x = bar.left() + 10.0 + (1.0 - swap_in) * 8.0;
         text(p, egui::pos2(title_x, bar.center().y), Align2::LEFT_CENTER,
@@ -11932,8 +13131,11 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
         let viewport_rows = (body.height() / row_h).floor().max(1.0) as usize;
         restore_offset = selected_restore_offset(&pane.tab().view, viewport_rows, row_h, per_row);
     }
-    let folder_total: u64 = pane.tab().view.entries.iter()
-        .filter(|e| !e.is_dir).map(|e| e.size).sum();
+    // 大小列的分母：文件字节 + 已完整索引目录的子树字节（文件夹条才能和
+    // 文件条比大小）。索引未启用 / 无快照时保持旧的「只算文件」算法。
+    // **按本栏自己的 tab_id 取表**（分屏两栏是不同目录）。
+    let pane_index = list_pane_index(d, tab_id);
+    let folder_total: u64 = folder_total_of(&pane.tab().view.entries, pane_index.children);
 
     let mut intents: Vec<RowIntent> = Vec::new();
     {
@@ -11992,7 +13194,7 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
                         }
                         paint_row(d, ui, item_rect, e, selected,
                                   focused, mode, &resp, z, born, restore_animation, renaming_here,
-                                  recycle_page, folder_total);
+                                  recycle_page, folder_total, &pane_index);
                         d.press.hit_cache.push((item_rect, e.path.clone(), e.is_dir));
 
                         // 拖到文件夹行上：给出落点提示。
@@ -12038,18 +13240,21 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
                             let origin = d.ctx.input(|i| i.pointer.latest_pos())
                                 .unwrap_or(item_rect.center());
                             intents.push(RowIntent::Drag(paths, origin, drag_copy));
+                        } else if alt_double_release(d, item_rect, d.cfg.rename_click_ms) {
+                            intents.push(RowIntent::Properties(e.path.clone()));
                         } else if double_released_within(d, item_rect, d.cfg.rename_click_ms) {
                             intents.push(RowIntent::Open(e.path.clone(), e.is_dir));
                         } else if released_r(d, &resp) {
                             let ctrl = d.ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
                             let shift = d.ctx.input(|i| i.modifiers.shift);
                             // 已经选中、又是慢慢来的第二下、且点在名字上 → 改名。
+                            // 连点手势里的那几下只能选中，不能顺手打开改名框。
                             let name_area = if mode.has_header() {
                                 item_rect.left() + 320.0
                             } else { item_rect.center().x };
                             let on_name = d.ctx.input(|i| i.pointer.latest_pos())
                                 .is_some_and(|q| q.x <= name_area);
-                            if selected && on_name && !ctrl && !shift {
+                            if selected && on_name && !ctrl && !shift && !d.press.chain_hot {
                                 intents.push(RowIntent::Rename(e.path.clone()));
                             } else if ctrl {
                                 intents.push(RowIntent::Toggle(e.path.clone()));
@@ -12148,8 +13353,13 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
                 }
                 if view.anchor.is_none() { view.anchor = Some(anchor); }
             }
+            RowIntent::Properties(path) => emit(d, Action::ShowProperties { path }),
             RowIntent::Open(path, is_dir) => {
                 if is_dir {
+                    // 三击的第三下落在新目录里同位置的文件夹上时只选中，
+                    // 不能再进一级。
+                    let window = d.cfg.rename_click_ms as f64 / 1000.0;
+                    spend_click_chain(d, window);
                     emit(d, Action::Navigate { leaf, path });
                 } else {
                     // 统一打开策略：与收藏栏、快捷方式一致，才能尊重
@@ -12223,7 +13433,7 @@ fn column_label(id: ColumnId, _short: bool) -> &'static str {
 
 /// 当前生效的列配置：夹住宽度、保证名称列可见。
 fn effective_column_cfg(d: &Draw) -> ColumnConfig {
-    d.cfg.columns.clamped()
+    d.active_columns.clamped()
 }
 
 /// 静态列布局。名称列在 `name_fixed == false` 时是弹性列，吸收剩余宽度；
@@ -12327,7 +13537,7 @@ fn draw_header(d: &mut Draw, ui: &Ui, rect: Rect, sort: SortKey, desc: bool,
     // 列头重排与排序，命中区是每列右缘 6pt。resize 时宽度要跟手，故用
     // 静态布局（不跑让位动画），避免 number 插值造成缝隙。
     let resize_grab: f32 = 10.0;
-    let submitted = d.cfg.columns.clamped();
+    let submitted = d.active_columns.clamped();
     // 命中几何用当前有效配置（含弹性列的真实右缘），不能用 submitted 的
     // 名义宽度——名称列是弹性列，两者右缘差很多，按 submitted 会命不中。
     let static_before = column_layout(rect, zoom_now, cfg, recycle_page);
@@ -12378,7 +13588,7 @@ fn draw_header(d: &mut Draw, ui: &Ui, rect: Rect, sort: SortKey, desc: bool,
             animated_column_cells(d.ctx, rect, zoom, cfg, recycle_page, d.pane_anim_salt)
         } else { d.pane_cells.clone() }
     };
-    let base_cells = column_layout(rect, zoom, d.cfg.columns.clamped(), recycle_page);
+    let base_cells = column_layout(rect, zoom, d.active_columns.clamped(), recycle_page);
 
     // 左键拖动重排：拖动期间直接改预览 order，列头和数据列每帧按它重绘；
     // 松手才把最终 order 交给 reducer。提交帧吞掉 release，避免触发排序。
@@ -12387,7 +13597,7 @@ fn draw_header(d: &mut Draw, ui: &Ui, rect: Rect, sort: SortKey, desc: bool,
             let target = column_drop_target(&base_cells, pos.x, drag.id);
             // 固定用提交配置做预览，绝不用 drag.order 反复推导，否则震荡。
             let (order, to) = column_drag_preview(
-                d.cfg.columns.clamped(), drag.id, target);
+                d.active_columns.clamped(), drag.id, target);
             drag.order = order;
             drag.to = to;
         }
@@ -12795,10 +14005,219 @@ fn paint_special_markers(d: &mut Draw, p: &Painter, e: &Entry, ir: Rect, lift: f
     }
 }
 
+// ---------------------------------------------------------------------------
+// 「大小」列的占用条：索引驱动的霓虹条 / 扫光（未索引时的缓冲动画）
+// ---------------------------------------------------------------------------
+
+/// 占用条的高度（视觉比例与行高都不动，只在这里微调）。
+const SIZE_BAR_H: f32 = 3.0;
+/// 扫光来回一次的周期（秒）。太快像故障灯，太慢看不出在动。
+const SHIMMER_PERIOD: f64 = 1.4;
+/// 扫光高光带占轨道宽度的比例。
+const SHIMMER_BAND: f32 = 0.30;
+/// 扫光 ↔ 霓虹的过渡时长（秒）。绝不能硬切。
+const BAR_XFADE: f32 = 0.22;
+
+/// 一行「大小」列的占用条画法。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SizeBar {
+    /// 索引未启用 / 无快照：保持原来的纯蓝色条（只有文件有）。
+    Plain(f32),
+    /// 已完整索引：实心霓虹条，宽度 = 占比。
+    Solid(f32),
+    /// 索引中：整条轨道扫光，没有实心填充。
+    Busy,
+    /// 未收录的**目录**：只剩极淡的轨道，不画填充（文件不会走到这里 —— 见
+    /// `size_bar_model`，它用宿主自己的 `e.size` 补一条普通蓝条）。
+    Track,
+    /// 这一行根本不画条（未索引的文件夹等）。
+    Hidden,
+}
+
+/// 一个条目占当前目录总字节数的比例（0..1）。
+fn share_of(size: u64, total: u64) -> f32 {
+    if total == 0 { return 0.0; }
+    (size as f64 / total as f64).clamp(0.0, 1.0) as f32
+}
+
+/// 列表绘制期能用的索引子项表：`None` = 这一帧整体退回旧的纯文件大小条画法。
+///
+/// 三条规则，缺一条就出 bug：
+/// - 索引未启用 → `None`；
+/// - **空表 + 扫描中（`missing_state == 1`）→ 仍然交出空表**，每行按「索引中」
+///   画扫光。首次建库时快照里一条子项都没有，而这恰恰是最该出现缓冲动画的
+///   场景；拿 `is_empty()` 一刀切会让它变成全无动画的旧画法。
+/// - 空表 + 不在扫描 → `None`：这一帧确实没有任何数据，别凭空画条。
+///
+/// 表里「有没有这个名字」由查表决定，「快照里有没有这条目录」由
+/// `missing_state` 决定，两件事必须分开判断。抽成纯函数是为了让单测能直接
+/// 覆盖这三条，不必构造整个 `Draw`（几十个借用的巨型结构）。
+fn index_children_view<'a>(
+    index_enabled: bool,
+    children: &'a HashMap<String, IndexChild>,
+    missing_state: u8,
+) -> Option<&'a HashMap<String, IndexChild>> {
+    if !index_enabled { return None; }
+    if children.is_empty() && missing_state != 1 { return None; }
+    Some(children)
+}
+
+/// 列表绘制期某个**栏位**可用的索引快照。
+///
+/// `children == None` = 这一帧这一栏整体退回旧的纯文件大小条画法。
+struct PaneIndex<'a> {
+    children: Option<&'a HashMap<String, IndexChild>>,
+    /// 表里没有这个名字时的状态：1 = 索引中（扫光），2 = 未收录。
+    missing_state: u8,
+}
+
+/// 按标签 id 从 `Draw::index_by_tab` 取这一栏自己的表。
+///
+/// 分屏时两栏的 `tab.id` 不同，所以这里必须按**栏位自己的** id 查：拿活动标签
+/// 的表去画另一栏，就会把对面目录的名字当成本目录的索引（错位的霓虹条 / 把有
+/// 索引的文件画成未收录）。抽成纯函数是为了让单测能直接喂「两个标签两张表」，
+/// 不必构造整个 `Draw`。
+fn pane_index_of<'a>(
+    by_tab: &'a HashMap<u64, crate::app::IndexPaneStats>,
+    index_enabled: bool,
+    tab_id: u64,
+) -> PaneIndex<'a> {
+    let Some(stats) = by_tab.get(&tab_id) else {
+        // 这张表里没有这个标签（虚拟页 / 枚举还没结束 / 索引未启用）。
+        return PaneIndex { children: None, missing_state: 2 };
+    };
+    PaneIndex {
+        children: index_children_view(index_enabled, &stats.children, stats.missing_state),
+        missing_state: stats.missing_state,
+    }
+}
+
+/// `pane_index_of` 的 `Draw` 适配器。
+fn list_pane_index<'a>(d: &Draw<'a>, tab_id: u64) -> PaneIndex<'a> {
+    pane_index_of(d.index_by_tab, d.index_enabled, tab_id)
+}
+
+/// 大小列的分母：所有文件字节 + **已完整索引**目录的子树字节，这样文件夹条
+/// 和文件条才可比。
+///
+/// 目录只算 `state == 0`：扫光中的目录大小还没定，算进分母会让所有条一起跳。
+/// `children = None`（索引未启用 / 空表且不在扫描 / ABI 缺符号）时保持旧算法
+/// —— 只算文件，避免行为回退。空表 + 扫描中（`Some` 但空）同样只算文件，
+/// 因为那时一条子项统计都还没有。
+fn folder_total_of(entries: &[Entry], children: Option<&HashMap<String, IndexChild>>) -> u64 {
+    let mut total = 0u64;
+    for e in entries {
+        if !e.is_dir {
+            total = total.saturating_add(e.size);
+            continue;
+        }
+        let Some(children) = children else { continue };
+        let Some(c) = children.get(&e.name) else { continue };
+        if c.state == 0 { total = total.saturating_add(c.size); }
+    }
+    total
+}
+
+/// 解出一行的条模型。`missing_state` 由 App 按插件 state 推导（扫描中 = 1）。
+///
+/// 状态 0 = 已完整索引，1 = 索引中，2 = 未收录（表里没有这个名字时也用
+/// `missing_state`）。分母为 0 时不画填充 —— 唯一例外是「索引中」，它画的是
+/// 扫光而不是填充，扫光正是要表达「大小还不知道」。
+fn size_bar_model(
+    e: &Entry,
+    total: u64,
+    children: Option<&HashMap<String, IndexChild>>,
+    missing_state: u8,
+) -> SizeBar {
+    let Some(children) = children else {
+        // 旧画法：只有文件画条，文件夹不画。
+        if total == 0 { return SizeBar::Hidden; }
+        return if e.is_dir { SizeBar::Hidden } else { SizeBar::Plain(share_of(e.size, total)) };
+    };
+    let child = children.get(&e.name);
+    let state = child.map(|c| c.state).unwrap_or(missing_state);
+    if state == 1 {
+        // 索引中：大小还没定，扫光就是在说「正在量」。分母为 0 也照画，
+        // 否则「空索引 + 扫描中」（首次建库）整页一条动画都没有。
+        return SizeBar::Busy;
+    }
+    if total == 0 { return SizeBar::Hidden; }
+    match state {
+        0 => {
+            // 文件的字节数用真实 size（和大小列显示一致），目录用索引里的子树和。
+            let size = if e.is_dir { child.map(|c| c.size).unwrap_or(0) } else { e.size };
+            SizeBar::Solid(share_of(size, total))
+        }
+        // 未收录。**文件不能退化成空轨道**：目录已经进了索引、但这个文件因为
+        // 刚新建 / 刚改名 / 被 exclude 挡住而 k=2 时，旧实现（索引未启用）画的
+        // 是比例条，这里用宿主自己手里的 `e.size` 补回同一条普通蓝条。
+        // 目录没有可信的子树字节和，只剩极淡的轨道。
+        _ => if e.is_dir { SizeBar::Track } else { SizeBar::Plain(share_of(e.size, total)) },
+    }
+}
+
+/// 霓虹色：主题强调色（蓝）向紫（约 rgb(150,110,255)）混合，选中更亮更实。
+fn index_bar_color(t: &Theme, selected: bool, alpha: f32) -> Color32 {
+    const NEON_PURPLE: Color32 = Color32::from_rgb(150, 110, 255);
+    let base = anim::mix(t.accent, NEON_PURPLE, 0.55);
+    let c = if selected { anim::mix(base, Color32::WHITE, 0.18) } else { base };
+    anim::dim(c, if selected { alpha } else { alpha * 0.92 })
+}
+
+/// 霓虹实心条：先打一层 2px 外发光，再画主体，最后压一条更亮的顶部高光。
+/// 只把颜色调一调画不出霓虹感，必须「光晕 + 高光」两层。
+fn paint_neon_bar(p: &Painter, bar: Rect, w: f32, t: &Theme, selected: bool, alpha: f32) {
+    if alpha <= 0.002 { return; }
+    let w = w.min(bar.width());
+    if w <= 0.0 { return; }
+    let body = Rect::from_min_size(bar.min, egui::vec2(w, bar.height()));
+    // 外发光：向外扩 1.8px、低 alpha，叠在轨道上读作柔光而不是硬边色块。
+    p.rect_filled(body.expand(1.8), CornerRadius::same(3),
+                  index_bar_color(t, selected, alpha * 0.15));
+    p.rect_filled(body, CornerRadius::same(1), index_bar_color(t, selected, alpha));
+    // 顶部 1px 高光：让条看起来是一根「发光的管」。
+    let hi = Rect::from_min_max(body.min, egui::pos2(body.max.x, body.min.y + 1.0));
+    p.rect_filled(hi, CornerRadius::same(1),
+                  anim::dim(anim::mix(index_bar_color(t, selected, 1.0), Color32::WHITE, 0.5),
+                            alpha * 0.85));
+}
+
+/// 扫光的相位：0..1 来回（三角波），周期 `SHIMMER_PERIOD` 秒。
+/// 来回比「一路往前再跳回起点」顺 —— 折返处不会闪一下。
+fn shimmer_pos(time: f64) -> f32 {
+    let p = (time / SHIMMER_PERIOD).rem_euclid(2.0);
+    let t = if p > 1.0 { 2.0 - p } else { p };
+    t as f32
+}
+
+/// 扫光：轨道上一条高光带来回移动，两侧用更淡的邻带做柔边。
+/// 只有真的画了扫光的帧才请求下一帧（16ms），静止时窗口照常休眠。
+fn paint_shimmer_bar(
+    ctx: &Context, p: &Painter, bar: Rect, t: &Theme, selected: bool, alpha: f32, time: f64,
+) {
+    if alpha <= 0.002 { return; }
+    ctx.request_repaint_after(Duration::from_millis(16));
+    let w = bar.width();
+    let band = (w * SHIMMER_BAND).clamp(8.0, w.max(8.0));
+    let travel = (w - band).max(0.0);
+    let x = bar.min.x + travel * shimmer_pos(time);
+    let core = Rect::from_min_size(egui::pos2(x, bar.min.y), egui::vec2(band, bar.height()));
+    p.rect_filled(core.expand2(egui::vec2(3.0, 0.0)), CornerRadius::same(2),
+                  index_bar_color(t, selected, alpha * 0.10));
+    p.rect_filled(core, CornerRadius::same(1), index_bar_color(t, selected, alpha * 0.34));
+    // 高光带里再压一条更亮的芯，扫过去时才有「反光」的质感。
+    let hot = Rect::from_min_size(
+        egui::pos2(x + band * 0.30, bar.min.y),
+        egui::vec2(band * 0.40, bar.height()));
+    p.rect_filled(hot, CornerRadius::same(1),
+                  anim::dim(anim::mix(index_bar_color(t, selected, 1.0), Color32::WHITE, 0.45),
+                            alpha * 0.75));
+}
+
 fn paint_row(
     d: &mut Draw, ui: &Ui, rect: Rect, e: &Entry, selected: bool, focused: bool,
     mode: ViewMode, resp: &Response, zoom: f32, born: f32, restore_animation: u64, hide_name: bool,
-    recycle_page: bool, folder_total: u64,
+    recycle_page: bool, folder_total: u64, idx: &PaneIndex<'_>,
 ) {
     let t = d.theme;
     let p = ui.painter();
@@ -12815,6 +14234,9 @@ fn paint_row(
                                 if focused { t.row_selected } else { t.row_selected_unfocused }, sel));
     }
     let special = zenfile_core::model::special_file_flags(&e.name, e.attributes);
+    // 大小列占用条要用的索引子项表 —— 用**本栏**（`draw_dir_body` 按本栏
+    // `tab.id` 取好的）那张，不在每个行里重新查（索引未启用 / 无快照时是 None）。
+    let idx_children = idx.children;
     let hidden_amount = anim::fade(
         d.ctx, ("special-hidden", &e.path), d.cfg.visual_hidden && special.hidden, SPECIAL_FADE,
     );
@@ -12954,21 +14376,50 @@ fn paint_row(
                 continue;
             }
         }
-        // 大小格：文字下面挂一条比例条，表示这个文件占当前文件夹的多少。
-        if cell.id == ColumnId::Size && !recycle_page && !e.is_dir && folder_total > 0 {
-            let share = (e.size as f64 / folder_total as f64).clamp(0.0, 1.0) as f32;
-            let bar_x = cell.x + 6.0;
-            let bar_w = (cell.w - 12.0).max(10.0);
-            let bar = Rect::from_min_size(
-                egui::pos2(bar_x, rect.center().y + 7.0),
-                egui::vec2(bar_w, 3.0));
-            p.rect_filled(bar, CornerRadius::same(1), anim::dim(t.border, 0.9));
-            let fill_w = (bar_w * share).max(if share > 0.0 { 2.0 } else { 0.0 });
-            if fill_w > 0.0 {
-                p.rect_filled(
-                    Rect::from_min_size(bar.min, egui::vec2(fill_w, bar.height())),
-                    CornerRadius::same(1),
-                    anim::dim(t.accent, if selected { 0.85 } else { 0.55 }));
+        // 大小格：文字下面挂一条比例条，表示这个条目占当前文件夹的多少。
+        // 索引开启后：已索引的文件 / 文件夹是蓝紫色霓虹实心条，索引中的行用
+        // 扫光代替填充，未收录的目录只剩极淡的轨道；索引未启用时保持原样。
+        // 分母为 0 时由 `size_bar_model` 自己决定（只有「索引中」的扫光照画）。
+        if cell.id == ColumnId::Size && !recycle_page {
+            let model = size_bar_model(e, folder_total, idx_children, idx.missing_state);
+            if model != SizeBar::Hidden {
+                let bar = Rect::from_min_size(
+                    egui::pos2(cell.x + 6.0, rect.center().y + 7.0),
+                    egui::vec2((cell.w - 12.0).max(10.0), SIZE_BAR_H));
+                let track_alpha = match model {
+                    SizeBar::Plain(_) => 0.9,
+                    SizeBar::Track => 0.5,
+                    _ => 0.85,
+                };
+                p.rect_filled(bar, CornerRadius::same(1), anim::dim(t.border, track_alpha));
+                // 扫光淡出、霓虹淡入：两个方向的 alpha 都由 anim::fade 缓动，
+                // 状态一变就是交叉淡入淡出，不会硬切（过渡期自动请求重绘）。
+                let neon = anim::fade(d.ctx, ("idxbar-neon", &e.path),
+                                      matches!(model, SizeBar::Solid(_)), BAR_XFADE);
+                let scan = anim::fade(d.ctx, ("idxbar-scan", &e.path),
+                                      model == SizeBar::Busy, BAR_XFADE);
+                match model {
+                    SizeBar::Plain(share) => {
+                        let fill_w = (bar.width() * share)
+                            .max(if share > 0.0 { 2.0 } else { 0.0 });
+                        if fill_w > 0.0 {
+                            p.rect_filled(
+                                Rect::from_min_size(bar.min, egui::vec2(fill_w, bar.height())),
+                                CornerRadius::same(1),
+                                anim::dim(t.accent, if selected { 0.85 } else { 0.55 }));
+                        }
+                    }
+                    SizeBar::Solid(share) => {
+                        let fill_w = (bar.width() * share)
+                            .max(if share > 0.0 { 2.0 } else { 0.0 });
+                        paint_neon_bar(p, bar, fill_w, &t, selected, neon);
+                    }
+                    SizeBar::Busy => {
+                        let time = d.ctx.input(|i| i.time);
+                        paint_shimmer_bar(d.ctx, p, bar, &t, selected, scan, time);
+                    }
+                    SizeBar::Track | SizeBar::Hidden => {}
+                }
             }
         }
         let value = fit(p, &column_value(e, cell.id, recycle_page), fs_sub, cell.w - 12.0);
@@ -13397,7 +14848,7 @@ pub fn draw_preview_overlay(d: &mut Draw) {
     let ctx = d.ctx;
     let t = d.theme;
     let screen = ctx.screen_rect();
-    // 入场用 born 计时（0.18s 缓动），关闭时按 closing 反向播同一段时间。
+    // 入场用 born 计时（`PREVIEW_ENTER_SECS`），关闭时按 closing 反向播同一段时间。
     let now = Instant::now();
     let a = preview_alpha(st.born, st.closing, now);
     let pop = if st.closing.is_some() { 0.985 } else { 0.94 + 0.06 * a };
@@ -14145,6 +15596,7 @@ fn status_hint_rows(d: &Draw, sel: usize) -> Vec<HintRow> {
     push_cmd_hint(&mut r, d, "详细信息视图", Cmd::ViewDetails);
     push_cmd_hint(&mut r, d, "预览窗格", Cmd::TogglePreview);
     push_cmd_hint(&mut r, d, "显示隐藏的项目", Cmd::ToggleHidden);
+    push_cmd_hint(&mut r, d, "显示受保护的隐藏文件", Cmd::ToggleProtected);
     push_cmd_hint(&mut r, d, "打开设置", Cmd::OpenSettings);
     push_cmd_hint(&mut r, d, "退出", Cmd::Quit);
     r
@@ -14252,6 +15704,14 @@ fn status_disk_avail(left_end: f32, right_start: f32, notify_pending: bool) -> f
     right_start - left_end - STATUS_DISK_GAP - STATUS_DISK_TAIL - reserve
 }
 
+/// 索引截断提示与前一段文字之间的间隔。
+const STATUS_INDEX_TRUNC_GAP: f32 = 18.0;
+/// 索引截断提示之后到下一段（硬盘信息 / 通知槽）之间的间隔。
+const STATUS_INDEX_TRUNC_TAIL: f32 = 14.0;
+/// 可用宽度低于这个值就整段不画：截成「索引状态只覆…」没有任何信息量，
+/// 还会白白挤掉硬盘信息与通知槽。
+const STATUS_INDEX_TRUNC_MIN_W: f32 = 120.0;
+
 fn draw_status(d: &mut Draw, ui: &Ui, tree: &Node) {
     let t = d.theme;
     let tab = tree.pane(d.active_leaf).map(|x| x.tab());
@@ -14353,6 +15813,31 @@ fn draw_status(d: &mut Draw, ui: &Ui, tree: &Node) {
             - hints_w - width(p, &mem, 10.5) - 12.0
     };
 
+    // 索引截断提示（非阻塞）：当前可见目录的索引状态只覆盖前 N 项时，在左侧
+    // 计数之后补一句说明。它与「大小」列的条无关（那一列照旧只画已有条目，
+    // 缺的部分按「未收录」处理），所以做成淡入淡出的一行小字 —— 既不是错误色，
+    // 也不弹窗、不打断操作。
+    //
+    // 宽度规则与硬盘信息同一套：有通知待显示时先让出通知槽，放不下就整段不画，
+    // 绝不挤掉通知槽和右侧簇。
+    let notify_pending = crate::notify::update_notice().is_some()
+        || d.press.copied_flash.is_some();
+    let trunc_a = anim::fade(d.ctx, "status-index-trunc", d.index_trunc_fresh, anim::SLOW);
+    if trunc_a > 0.002 && !d.index_trunc_note.is_empty() {
+        let avail = right_start - left_end - STATUS_INDEX_TRUNC_GAP - STATUS_INDEX_TRUNC_TAIL
+            - if notify_pending { 92.0 + 12.0 } else { 0.0 };
+        if avail >= STATUS_INDEX_TRUNC_MIN_W {
+            let x = left_end + STATUS_INDEX_TRUNC_GAP;
+            let shown = fit(p, d.index_trunc_note, 10.5, avail);
+            // 淡入淡出直接乘在文字色上（faint → sub），不会在状态栏里跳成
+            // 「一条硬边界」。
+            text(p, egui::pos2(x, rect.center().y), Align2::LEFT_CENTER,
+                 &shown, 10.5,
+                 anim::dim(anim::mix(t.text_faint, t.text_sub, trunc_a), trunc_a));
+            left_end = x + width(p, &shown, 10.5) + STATUS_INDEX_TRUNC_TAIL;
+        }
+    }
+
     // 硬盘信息：只读缓存，仅「当前标签位于驱动器根 + 已采集到」时出现。
     // 位置在左侧计数之后、通知槽之前，`left_end` 随文字宽度一起推后，
     // 通知槽与右侧簇因此永远不会被压到。
@@ -14368,8 +15853,8 @@ fn draw_status(d: &mut Draw, ui: &Ui, tree: &Node) {
     //    「954 GB…」这种残句毫无信息量。
     // 3. 够宽但文字放不下时用 fit() 加省略号截断。
     // 由于文字右边界被夹在 `disk_avail` 内，它永远碰不到右侧簇。
-    let notify_pending = crate::notify::update_notice().is_some()
-        || d.press.copied_flash.is_some();
+    // （`notify_pending` 已在更上面的索引截断提示那段算好，两段共用同一个
+    // 「通知槽要让出多少」的判断，不会各自让一次 / 都不让。）
     let disk_avail = status_disk_avail(left_end, right_start, notify_pending);
     let disk_ok = disk_text.is_some() && disk_avail >= STATUS_DISK_MIN_W;
     // 每帧都喂一次（含 `false`）：离开驱动器根时状态自然回落到 0，
@@ -14610,9 +16095,20 @@ fn confirm_button(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect,
 
 fn draw_confirm(d: &mut Draw, ctx: &Context) {
     let Some(kind) = d.confirm else { return; };
-    if matches!(kind, crate::app::ConfirmKind::FolderOpenVerb) {
-        draw_confirm_folder_verb(d, ctx);
-        return;
+    match kind {
+        crate::app::ConfirmKind::FolderOpenVerb => {
+            draw_confirm_folder_verb(d, ctx);
+            return;
+        }
+        crate::app::ConfirmKind::RecyclePurge { .. } => {
+            draw_confirm_recycle_purge(d, ctx);
+            return;
+        }
+        crate::app::ConfirmKind::PasteConflict { .. } => {
+            draw_confirm_paste_conflict(d, ctx);
+            return;
+        }
+        crate::app::ConfirmKind::RecycleEmpty { .. } => {}
     }
     let t = d.theme;
     let sr = ctx.screen_rect();
@@ -14625,7 +16121,9 @@ fn draw_confirm(d: &mut Draw, ctx: &Context) {
     let (count, total, _) = crate::recycle::summary();
     let leaf = match kind {
         crate::app::ConfirmKind::RecycleEmpty { leaf } => leaf,
-        crate::app::ConfirmKind::FolderOpenVerb => return,
+        crate::app::ConfirmKind::FolderOpenVerb
+        | crate::app::ConfirmKind::RecyclePurge { .. }
+        | crate::app::ConfirmKind::PasteConflict { .. } => return,
     };
     let mut actions: Vec<Action> = Vec::new();
 
@@ -14710,6 +16208,214 @@ fn draw_confirm(d: &mut Draw, ctx: &Context) {
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
         actions.push(Action::RecycleEmptyConfirm { leaf });
+    }
+    for a in actions { emit(d, a); }
+}
+
+/// 回收站条目「永久删除」确认卡片。与「清空回收站」同一遮罩/卡片语言，
+/// 只删选中的 n 项，按钮是「取消 / 永久删除」，Enter 即执行。
+fn draw_confirm_recycle_purge(d: &mut Draw, ctx: &Context) {
+    let Some(crate::app::ConfirmKind::RecyclePurge { leaf, n }) = d.confirm else { return; };
+    let t = d.theme;
+    let sr = ctx.screen_rect();
+    let w = 430.0_f32.min(sr.width() - 40.0).max(320.0);
+    let h = 208.0_f32.min(sr.height() - 40.0);
+    let card0 = Rect::from_center_size(sr.center(), egui::vec2(w, h));
+    let a = anim::fade(ctx, "zf-confirm-in", true, 0.20);
+    let card = anim::rise(card0, a, 12.0);
+    let mut actions: Vec<Action> = Vec::new();
+    let _ = egui::Area::new(Id::new("zf-confirm"))
+        .fixed_pos(sr.min)
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(ctx, |ui| {
+            let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
+            let p = ui.painter().clone();
+            let p = &p;
+            p.rect_filled(sr, CornerRadius::ZERO,
+                          Color32::from_black_alpha((86.0 * a) as u8));
+            for i in (1..=3).rev() {
+                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
+                    .translate(egui::vec2(0.0, i as f32 * 2.0));
+                p.rect_filled(sh, CornerRadius::same(14),
+                              Color32::from_black_alpha((9.0 * a) as u8));
+            }
+            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
+            p.rect_stroke(card, CornerRadius::same(12),
+                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
+                          egui::StrokeKind::Inside);
+
+            let inner = card.shrink(22.0);
+            let badge = Rect::from_min_size(inner.min, egui::vec2(38.0, 38.0));
+            p.circle_filled(badge.center(), 19.0, anim::dim(t.danger, 0.16 * a));
+            mono_icon(d, p, MonoIcon::Delete,
+                      Rect::from_min_size(
+                          egui::pos2(badge.left() + 9.0, badge.top() + 9.0),
+                          egui::vec2(20.0, 20.0)),
+                      anim::dim(t.danger, a));
+            let tx = inner.left() + 50.0;
+            text(p, egui::pos2(tx, inner.top() + 10.0), Align2::LEFT_CENTER,
+                 "要永久删除吗？", 15.0, anim::dim(t.text, a));
+            text(p, egui::pos2(tx, inner.top() + 30.0), Align2::LEFT_CENTER,
+                 "项目将从回收站中直接移除", 10.5, anim::dim(t.text_faint, a));
+
+            let line1 = if n == 1 {
+                "将永久删除这 1 个项目。".to_string()
+            } else {
+                format!("将永久删除选中的 {} 个项目。", n)
+            };
+            let body = Rect::from_min_size(
+                egui::pos2(inner.left(), inner.top() + 58.0),
+                egui::vec2(inner.width(), 52.0));
+            p.rect_filled(body, CornerRadius::same(7),
+                          anim::dim(t.control_bg, a));
+            text(p, egui::pos2(body.left() + 12.0, body.top() + 18.0),
+                 Align2::LEFT_CENTER,
+                 &fit(p, &line1, 11.5, body.width() - 24.0), 11.5,
+                 anim::dim(t.text, a));
+            text(p, egui::pos2(body.left() + 12.0, body.top() + 37.0),
+                 Align2::LEFT_CENTER, "此操作无法撤销。", 11.0,
+                 anim::dim(t.danger, a));
+
+            let foot = Rect::from_min_size(
+                egui::pos2(inner.left(), inner.bottom() - 34.0),
+                egui::vec2(inner.width(), 34.0));
+            let ok_w = 108.0;
+            let cancel_w = 84.0;
+            let ok_r = Rect::from_min_size(
+                egui::pos2(foot.right() - ok_w, foot.top()),
+                egui::vec2(ok_w, 34.0));
+            let cancel_r = Rect::from_min_size(
+                egui::pos2(ok_r.left() - cancel_w - 10.0, foot.top()),
+                egui::vec2(cancel_w, 34.0));
+            if confirm_button(d, ui, p, cancel_r, "取消", false, "cancel") {
+                actions.push(Action::CloseConfirm);
+            }
+            if confirm_button(d, ui, p, ok_r, "永久删除", true, "ok") {
+                actions.push(Action::RecyclePurgeConfirm { leaf });
+            }
+            let outside = ctx.input(|i| {
+                i.pointer.primary_released()
+                    && i.pointer.latest_pos().is_some_and(|q| !card.contains(q))
+            });
+            if outside { actions.push(Action::CloseConfirm); }
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(Action::CloseConfirm);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        actions.push(Action::RecyclePurgeConfirm { leaf });
+    }
+    for a in actions { emit(d, a); }
+}
+
+/// 粘贴冲突卡片：目标目录已有同名项。四个动作「取消 / 跳过 / 保留两者 /
+/// 替换」，Enter 默认「替换」（与 Explorer 回车语义一致）。
+fn draw_confirm_paste_conflict(d: &mut Draw, ctx: &Context) {
+    let Some(crate::app::ConfirmKind::PasteConflict { leaf, n }) = d.confirm else { return; };
+    let t = d.theme;
+    let sr = ctx.screen_rect();
+    let w = 470.0_f32.min(sr.width() - 40.0).max(340.0);
+    let h = 208.0_f32.min(sr.height() - 40.0);
+    let card0 = Rect::from_center_size(sr.center(), egui::vec2(w, h));
+    let a = anim::fade(ctx, "zf-confirm-in", true, 0.20);
+    let card = anim::rise(card0, a, 12.0);
+    let mut actions: Vec<Action> = Vec::new();
+    let _ = egui::Area::new(Id::new("zf-confirm"))
+        .fixed_pos(sr.min)
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(ctx, |ui| {
+            let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
+            let p = ui.painter().clone();
+            let p = &p;
+            p.rect_filled(sr, CornerRadius::ZERO,
+                          Color32::from_black_alpha((86.0 * a) as u8));
+            for i in (1..=3).rev() {
+                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
+                    .translate(egui::vec2(0.0, i as f32 * 2.0));
+                p.rect_filled(sh, CornerRadius::same(14),
+                              Color32::from_black_alpha((9.0 * a) as u8));
+            }
+            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
+            p.rect_stroke(card, CornerRadius::same(12),
+                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
+                          egui::StrokeKind::Inside);
+
+            let inner = card.shrink(22.0);
+            let badge = Rect::from_min_size(inner.min, egui::vec2(38.0, 38.0));
+            p.circle_filled(badge.center(), 19.0, anim::dim(t.danger, 0.16 * a));
+            mono_icon(d, p, MonoIcon::Delete,
+                      Rect::from_min_size(
+                          egui::pos2(badge.left() + 9.0, badge.top() + 9.0),
+                          egui::vec2(20.0, 20.0)),
+                      anim::dim(t.danger, a));
+            let tx = inner.left() + 50.0;
+            text(p, egui::pos2(tx, inner.top() + 10.0), Align2::LEFT_CENTER,
+                 "替换或跳过文件？", 15.0, anim::dim(t.text, a));
+            text(p, egui::pos2(tx, inner.top() + 30.0), Align2::LEFT_CENTER,
+                 "目标文件夹已包含同名项目", 10.5, anim::dim(t.text_faint, a));
+
+            let line1 = if n == 1 {
+                "目标文件夹中已存在 1 个同名项目。".to_string()
+            } else {
+                format!("目标文件夹中已存在 {} 个同名项目。", n)
+            };
+            let body = Rect::from_min_size(
+                egui::pos2(inner.left(), inner.top() + 58.0),
+                egui::vec2(inner.width(), 52.0));
+            p.rect_filled(body, CornerRadius::same(7),
+                          anim::dim(t.control_bg, a));
+            text(p, egui::pos2(body.left() + 12.0, body.top() + 18.0),
+                 Align2::LEFT_CENTER,
+                 &fit(p, &line1, 11.5, body.width() - 24.0), 11.5,
+                 anim::dim(t.text, a));
+            text(p, egui::pos2(body.left() + 12.0, body.top() + 37.0),
+                 Align2::LEFT_CENTER, "「替换」将覆盖原有文件，此操作无法撤销。",
+                 11.0, anim::dim(t.danger, a));
+
+            let foot = Rect::from_min_size(
+                egui::pos2(inner.left(), inner.bottom() - 34.0),
+                egui::vec2(inner.width(), 34.0));
+            let (replace_w, keep_w, skip_w, cancel_w) =
+                (72.0_f32, 84.0_f32, 72.0_f32, 84.0_f32);
+            let replace_r = Rect::from_min_size(
+                egui::pos2(foot.right() - replace_w, foot.top()),
+                egui::vec2(replace_w, 34.0));
+            let keep_r = Rect::from_min_size(
+                egui::pos2(replace_r.left() - keep_w - 10.0, foot.top()),
+                egui::vec2(keep_w, 34.0));
+            let skip_r = Rect::from_min_size(
+                egui::pos2(keep_r.left() - skip_w - 10.0, foot.top()),
+                egui::vec2(skip_w, 34.0));
+            let cancel_r = Rect::from_min_size(
+                egui::pos2(skip_r.left() - cancel_w - 10.0, foot.top()),
+                egui::vec2(cancel_w, 34.0));
+            if confirm_button(d, ui, p, cancel_r, "取消", false, "cancel") {
+                actions.push(Action::CloseConfirm);
+            }
+            if confirm_button(d, ui, p, skip_r, "跳过", false, "skip") {
+                actions.push(Action::PasteSkip { leaf });
+            }
+            if confirm_button(d, ui, p, keep_r, "保留两者", false, "keep") {
+                actions.push(Action::PasteKeepBoth { leaf });
+            }
+            if confirm_button(d, ui, p, replace_r, "替换", true, "replace") {
+                actions.push(Action::PasteReplace { leaf });
+            }
+            let outside = ctx.input(|i| {
+                i.pointer.primary_released()
+                    && i.pointer.latest_pos().is_some_and(|q| !card.contains(q))
+            });
+            if outside { actions.push(Action::CloseConfirm); }
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(Action::CloseConfirm);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        actions.push(Action::PasteReplace { leaf });
     }
     for a in actions { emit(d, a); }
 }
@@ -15630,6 +17336,8 @@ fn draw_open_with(d: &mut Draw, ctx: &Context) {
             if let Some(i) = picked { emit(d, Action::OpenWithPick(i)); }
 
             // ---- 浏览 / 始终使用 ---------------------------------------
+            // 这处「浏览」是非阻塞选择器：等待中只画进度，App 侧忽略重复点击。
+            let picking = d.pick_ui.openwith_picking;
             let browse_r = Rect::from_min_size(
                 egui::pos2(inner.left(), list_r.bottom() + 8.0),
                 egui::vec2(inner.width(), 32.0));
@@ -15645,10 +17353,49 @@ fn draw_open_with(d: &mut Draw, ctx: &Context) {
             mono_icon(d, p, MonoIcon::Add,
                       Rect::from_min_size(
                           egui::pos2(browse_r.left() + 10.0, browse_r.center().y - 7.0),
-                          egui::vec2(14.0, 14.0)), anim::dim(t.text_sub, a));
+                          egui::vec2(14.0, 14.0)),
+                      anim::dim(t.text_sub, if picking { 0.45 } else { a }));
+            // 「浏览」这一行同时是这处非阻塞选择器的反馈位：
+            //   * 等待中 → 文案变「正在等待选择…」+ 三点跳动 + 右侧呼吸点；
+            //   * 出结果 → 右侧淡入一句页内提示（成功用强调色，取消用次要色），
+            //     4 s 内淡出。都不弹阻塞框，也不新增行。
+            let browse_label = if picking {
+                let dots = ".".repeat(((d.pick_ui.openwith_secs / 0.35) as i32)
+                    .rem_euclid(4) as usize);
+                format!("正在等待选择{dots}")
+            } else {
+                "在这台电脑上选择其它应用…".to_owned()
+            };
             text(p, egui::pos2(browse_r.left() + 32.0, browse_r.center().y),
-                 Align2::LEFT_CENTER, "在这台电脑上选择其它应用…", 10.5,
-                 anim::dim(t.text_sub, a));
+                 Align2::LEFT_CENTER, &browse_label, 10.5,
+                 anim::dim(if picking { t.accent } else { t.text_sub }, a));
+            if picking {
+                let now = d.ctx.input(|i| i.time);
+                let pulse = 0.45 + 0.55
+                    * ((now * std::f64::consts::TAU / 1.2).sin() as f32 * 0.5 + 0.5);
+                p.circle_filled(
+                    egui::pos2(browse_r.right() - 12.0, browse_r.center().y), 3.5,
+                    anim::dim(t.accent, pulse * a));
+                // 点跳动期间才请帧，等待结束立刻停。
+                d.ctx.request_repaint_after(Duration::from_millis(33));
+            } else if let Some((msg, age, ok)) = d.pick_ui.openwith_notice.as_ref() {
+                if *age < 4.0 {
+                    let enter = anim::enter(
+                        d.ctx, ("zf-ow-pick-notice", msg.as_str()), 0.0, 0.22);
+                    let alpha = if *age > 3.2 {
+                        (1.0 - (*age - 3.2) / 0.8).clamp(0.0, 1.0)
+                    } else { 1.0 };
+                    let col = if *ok { t.accent } else { t.text_sub };
+                    let label = fit(p, msg, 10.0, browse_r.width() * 0.56);
+                    text(p, egui::pos2(browse_r.right() - 10.0,
+                                       browse_r.center().y - (1.0 - enter) * 4.0),
+                         Align2::RIGHT_CENTER, &label, 10.0,
+                         anim::dim(col, alpha * enter * a));
+                    d.ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            // 等待中再点也没用（App 侧按槽位忽略重复请求，不叠加），这里照常
+            // 发出点击，保证「点了有反馈」不会因为静默失败而更困惑。
             if ow_click(d, browse_r) { emit(d, Action::OpenWithBrowse); }
 
             let chk_r = Rect::from_min_size(
@@ -15721,7 +17468,7 @@ fn draw_restore_prompt(d: &mut Draw, ctx: &Context) {
         .order(egui::Order::Foreground)
         .constrain(true)
         .show(ctx, |ui| {
-            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, 1.0, false, false, None, None, |ui| {
+            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, 1.0, false, false, false, false, None, None, |ui| {
                 ui.set_width(w - 14.0);
                 let p = ui.painter().clone();
                 let head = ui.cursor().min;
@@ -15745,240 +17492,6 @@ fn draw_restore_prompt(d: &mut Draw, ctx: &Context) {
         });
 }
 
-/// The four themed rows of the tray menu. Shared by the real immediate
-/// viewport and the embedded fallback so BOTH show the same icons, labels,
-/// hover fades, divider and click handling. The embedded branch used to draw
-/// only a solid colour block, which is the "tray menu lost its styling" bug.
-fn draw_tray_items(d: &mut Draw, ui: &mut Ui, p: &Painter, full: Rect, t: Theme,
-                   slide: f32, label_alpha: f32, visible: bool,
-                   out: &mut Vec<Action>) {
-    const ROW_H: f32 = 30.0;
-    let items: [(MonoIcon, &str, Action); 4] = [
-        (MonoIcon::Apps, "显示所有窗口", Action::ShowWindow),
-        (MonoIcon::EyeOff, "隐藏到托盘", Action::HideWindow),
-        (MonoIcon::Settings, "打开设置", Action::OpenSettings),
-        (MonoIcon::Dismiss, "退出 ZenFile", Action::ForceQuit),
-    ];
-    for (i, (icon, label, action)) in items.iter().enumerate() {
-        // A divider before the destructive exit action.
-        let y = 6.0 + i as f32 * ROW_H + if i > 2 { 9.0 } else { 0.0 };
-        let r = Rect::from_min_size(
-            egui::pos2(full.left() + 6.0, full.top() + y + slide),
-            egui::vec2(full.width() - 12.0, ROW_H));
-        let resp = ui.interact(r, Id::new(("zf-tray-mi", i)), Sense::click());
-        let hv = anim::fade(d.ctx, ("tray-mi-hov", i), resp.hovered(), anim::HOVER);
-        if hv > 0.001 {
-            p.rect_filled(r, CornerRadius::same(5), anim::dim(t.popup_hover, hv));
-        }
-        mono_icon(d, p, *icon,
-                  Rect::from_min_size(
-                      egui::pos2(r.left() + 8.0, r.center().y - 8.0),
-                      egui::vec2(16.0, 16.0)), t.text_sub);
-        text(p, egui::pos2(r.left() + 30.0, r.center().y),
-             Align2::LEFT_CENTER, label, 12.0,
-             anim::dim(t.text, label_alpha));
-        if i == 3 {
-            hline(p, full.left() + 12.0, full.right() - 12.0,
-                  full.top() + 6.0 + 3.0 * ROW_H + 4.0, t.divider);
-        }
-        if visible && dialogs::dclick(d.ctx, &resp) {
-            out.push(action.clone());
-            out.push(Action::CloseTrayMenu);
-        }
-    }
-}
-
-/// 懒创建守卫：只有在「真关闭（未打开）且不在预热」且开启懒创建时才跳过
-/// 创建托盘菜单子窗口。打开帧 `visible=true` 永不被跳过，保证首次打开能
-/// 正常预热显示。
-fn should_skip_tray_viewport(visible: bool, gate_visible: bool, lazy: bool) -> bool {
-    !visible && !gate_visible && lazy
-}
-
-/// Themed tray context menu. It is a real, always-on-top OS viewport: an
-/// `Area` inside the main window disappears as soon as that window is hidden.
-/// Rows use the same left-aligned icon/label layout, palette and hover fades
-/// as every other menu in the shell, so it reads as part of the app.
-fn draw_tray_menu(d: &mut Draw, ctx: &Context) {
-    let visible = d.tray_menu.is_some();
-    // Take independent copies before the viewport closure borrows `d`.
-    let bd = d.backdrop;
-    let bd_conf = d.backdrop_conf.clone();
-    let base_theme = d.base_theme;
-    // Two hidden, fully painted frames before the OS window is shown. eframe
-    // applies Visible(true) only after swap_buffers, so this guarantees the
-    // swapchain already holds the menu instead of a white blank surface.
-    let gate = crate::popup::frame(ctx, "zf-tray-menu", visible);
-    // 懒创建：完全关闭（未打开且不在预热）时直接不创建这个隐藏子窗口，
-    // 省掉每帧一次子 viewport 渲染。`reset` 让下次打开必须重新预热，
-    // 预热帧窗口以不可见创建、先画满两帧再显示，因此不会白闪。
-    if should_skip_tray_viewport(visible, gate.visible, d.cfg.tray_menu_lazy) {
-        crate::popup::reset(ctx, "zf-tray-menu");
-        return;
-    }
-    let t = d.theme;
-    const W: f32 = 200.0;
-    const H: f32 = 140.0;
-    let ppp = ctx.pixels_per_point().max(0.01);
-    let mon = ctx.input(|i| i.viewport().monitor_size
-        .unwrap_or(egui::vec2(1920.0, 1080.0)));
-
-    // Keep the popup viewport ALIVE but hidden while closed. Only `visible`
-    // and `position` may vary: ViewportBuilder::patch recreates the whole OS
-    // window whenever any other flag changes, which would expose a raw
-    // unpainted surface again.
-    let pos_id = Id::new("zf-tray-pos");
-    let (px, py) = if let Some((sx, sy)) = d.tray_menu {
-        // The tray lives at the bottom edge: open upwards, left edge near the
-        // pointer, and clamp to the work area on both axes.
-        let px = (sx / ppp - 10.0).clamp(8.0, (mon.x - W - 8.0).max(8.0));
-        let py = (sy / ppp - H - 8.0).clamp(8.0, (mon.y - H - 8.0).max(8.0));
-        ctx.data_mut(|m| m.insert_temp(pos_id, (px, py)));
-        (px, py)
-    } else {
-        let last: (f32, f32) = ctx.data(|m| m.get_temp(pos_id)).unwrap_or((8.0, 8.0));
-        ctx.data_mut(|m| m.insert_temp(pos_id, last));
-        last
-    };
-
-    // Detect the exact open edge so focus is requested once, not every frame.
-    let vis_id = Id::new("zf-tray-was-visible");
-    let was_visible: bool = ctx.data(|m| m.get_temp(vis_id).unwrap_or(false));
-    ctx.data_mut(|m| m.insert_temp(vis_id, visible));
-    let opening = visible && !was_visible;
-
-    let mut b = egui::ViewportBuilder::default()
-        .with_title(crate::edition::MENU_TITLE)
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_maximized(false)
-        .with_maximize_button(false)
-        .with_minimize_button(false)
-        .with_close_button(false)
-        .with_inner_size([W, H])
-        .with_min_inner_size([W, H])
-        .with_max_inner_size([W, H])
-        .with_position([px, py])
-        .with_always_on_top()
-        .with_taskbar(false)
-        .with_active(true)
-        .with_visible(gate.visible);
-    if let Some(icon) = crate::window_icon_cached() { b = b.with_icon(icon); }
-
-    // A short slide-in, matching the rise of the shell's other menus. Start it
-    // on the first VISIBLE frame, not on the right-click, so the warm-up frames
-    // do not eat the animation. Floor the fade so the first visible frame never
-    // shows a frame/border with no text.
-    let anim_base = gate.shown_at.unwrap_or(d.tray_menu_at);
-    let open = (anim_base.elapsed().as_secs_f32() / 0.14).min(1.0);
-    let label_alpha = open.max(0.30);
-    let slide = (1.0 - anim::ease(open)) * 6.0;
-    // While open, keep the host repainting at ~60 Hz: outside-click dismissal
-    // is polled from Win32 and cannot be delivered as an egui input event.
-    // A stale global "key pressed" latch was the reason the menu sometimes
-    // vanished with no click at all; the tray helper now tracks only the real
-    // button-down state, so a faster poll is both safe and necessary.
-    if visible { ctx.request_repaint_after(Duration::from_millis(16)); }
-    // Give the OS window a real rounded region. An opaque undecorated window
-    // otherwise leaves hard square corners outside the rounded egui frame.
-    let rounded_id = Id::new("zf-tray-rounded");
-    let mut rounded: bool = ctx.data(|m| m.get_temp(rounded_id).unwrap_or(false));
-    if opening { rounded = false; }
-    if !rounded {
-        rounded = crate::tray::round_viewport(
-            crate::edition::MENU_TITLE, (W * ppp) as i32, (H * ppp) as i32, (10.0 * ppp) as i32);
-    }
-    if rounded { ctx.data_mut(|m| m.insert_temp(rounded_id, true)); }
-    let screen_rect = [
-        (px * ppp) as i32, (py * ppp) as i32,
-        ((px + W) * ppp) as i32, ((py + H) * ppp) as i32,
-    ];
-
-    let mut actions = ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("zf-tray-menu"), b,
-        |vctx, class| {
-            let mut out: Vec<Action> = Vec::new();
-            // eframe STILL renders this hidden viewport every frame. Fill the
-            // swapchain with an OPAQUE theme colour: a transparent frame left
-            // the surface blank, so DWM redraws (SetWindowRgn, focus change,
-            // visibility toggle) could expose a white/black flash. Never draw
-            // the menu itself here, or the closed window would hold a ghost.
-            if !visible {
-                if class != egui::ViewportClass::Embedded {
-                    // The untinted colour is fully opaque; a material-tinted
-                    // popup could be translucent and expose a white flash.
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(base_theme.popup))
-                        .show(vctx, |ui| {
-                            ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO,
-                                                     base_theme.popup);
-                        });
-                }
-                return out;
-            }
-            if class == egui::ViewportClass::Embedded {
-                let _ = egui::Area::new(Id::new("zf-tray-menu-embedded"))
-                    .fixed_pos(egui::pos2(px, py))
-                    .order(egui::Order::Foreground)
-                    .show(vctx, |ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(W, H), Sense::hover());
-                        let p = ui.painter().clone();
-                        p.rect_filled(r, CornerRadius::same(9), base_theme.popup);
-                        p.rect_filled(r, CornerRadius::same(9), t.popup);
-                        bd.paint_menu(&p, r, base_theme, 1.0, &bd_conf, false, None);
-                        p.rect_stroke(r, CornerRadius::same(9),
-                                      Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
-                        draw_tray_items(d, ui, &p, r, t, slide, label_alpha, gate.visible, &mut out);
-                    });
-                return out;
-            }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(base_theme.popup))
-                .show(vctx, |ui| {
-                    let full = ui.max_rect();
-                    let p = ui.painter().clone();
-                    p.rect_filled(full, CornerRadius::same(9), base_theme.popup);
-                    p.rect_filled(full, CornerRadius::same(9), t.popup);
-                    bd.paint_menu(&p, full, base_theme, 1.0, &bd_conf, false, None);
-                    p.rect_stroke(full, CornerRadius::same(9),
-                                  Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
-                    draw_tray_items(d, ui, &p, full, t, slide, label_alpha, gate.visible, &mut out);
-                });
-            // Warm-up frames paint the real menu into the hidden swapchain, but
-            // must not consume the opening gesture or send focus to a window
-            // the user cannot see yet.
-            if !gate.visible { return out; }
-            // A persistent popup was created hidden, so re-assert focus on the
-            // first VISIBLE frame; otherwise Escape goes to the main window.
-            if gate.just_shown { vctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
-            // Dismissal is explicit. `close_requested` was removed: winit can
-            // report it for an immediate viewport during teardown, which made
-            // the menu disappear while the app was still running. A short
-            // grace period also protects the opening right-click gesture.
-            let esc = vctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let stable = d.tray_menu_at.elapsed().as_secs_f32() > 0.25;
-            if esc || (stable && crate::tray::left_click_outside(screen_rect)) {
-                out.push(Action::CloseTrayMenu);
-            }
-            out
-        });
-    // A hidden -> re-shown immediate viewport can stop delivering pointer
-    // events to egui. Map a real Win32 left click to the row under the cursor
-    // as a fallback, so repeated opens keep working. Duplicated actions are
-    // idempotent (ShowWindow / HideWindow / OpenSettings / ForceQuit / close).
-    if gate.visible {
-        if let Some(i) = crate::tray::popup_click_row(screen_rect, ppp) {
-            actions.push(match i {
-                0 => Action::ShowWindow,
-                1 => Action::HideWindow,
-                2 => Action::OpenSettings,
-                _ => Action::ForceQuit,
-            });
-            actions.push(Action::CloseTrayMenu);
-        }
-    }
-    for a in actions { emit(d, a); }
-}
 
 /// 千分位，用于索引条目计数。
 fn grouped_count(n: u64) -> String {
@@ -16007,6 +17520,9 @@ fn index_status_brief(status: &str) -> String {
     }
 }
 
+
+
+
 fn draw_search_panel(d: &mut Draw, ctx: &Context, tree: &Node) {
     if !d.search_panel { return; }
     let Some(sr) = d.press.search_rect else { return; };
@@ -16027,7 +17543,7 @@ fn draw_search_panel(d: &mut Draw, ctx: &Context, tree: &Node) {
         .order(egui::Order::Foreground)
         .constrain(true)
         .show(ctx, |ui| {
-            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, 1.0, false, false, None, None, |ui| {
+            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, 1.0, false, false, false, false, None, None, |ui| {
                 ui.set_width(w - 14.0);
                 let (r, _) = ui.allocate_exact_size(
                     egui::vec2(w - 14.0, h - 14.0), Sense::hover());
@@ -16136,19 +17652,161 @@ fn draw_search_panel(d: &mut Draw, ctx: &Context, tree: &Node) {
 // popup menus
 // ---------------------------------------------------------------------------
 
+/// 独立菜单窗口的显隐闸门：保证「圆角区域」与窗口**当前的真实尺寸**一致。
+///
+/// 为什么必须有这一步：Win10 的 glow 交换链没有逐像素 alpha，独立窗口的
+/// 清屏色是不透明黑，卡片圆角之外的像素就是纯黑楔形（用户说的「边角黑色
+/// 不明物」）。唯一能让那圈像素真透明的手段是 `SetWindowRgn` 圆角裁剪。
+/// 因此每次区域都按 OS 窗口的真实客户区重建，尺寸一变就重装，重装成功才
+/// 允许显示；实测装区域这一帧窗口都还处在隐藏的预热帧里。
+/// 返回这一帧真正要传给 `ViewportBuilder` 的显隐。
+/// 弹层窗口的「借背景」底：抓窗口背后（弹层还在隐藏时）的真实屏幕像素，
+/// 铺成整窗底层贴图，卡片自绘的圆角抗锯齿边叠在它上面。
+///
+/// Win10 的 glow 交换链没有逐像素 alpha，`SetWindowRgn` 只能给出像素级锯齿
+/// 的硬边 —— 这就是「右上角脏、坑坑洼洼」。改用背景贴图后，卡片圆角的
+/// 抗锯齿像素混的是**真实背景色**，肉眼与真透明一致。抓不到就返回 `None`，
+/// 调用点退回整窗纯色铺底（旧行为，不会出现黑角）。
+fn menu_patch(ctx: &Context, title: &str, slot: Id, hidden: bool) -> Option<egui::TextureHandle> {
+    let cached = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(slot));
+    if !hidden {
+        return cached;
+    }
+    let Some((rect, rgba)) = crate::tray::capture_client_rgba(title) else {
+        return cached;
+    };
+    let (w, h) = (rect[2].max(1) as usize, rect[3].max(1) as usize);
+    if rgba.len() < w * h * 4 {
+        return cached;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let tex = ctx.load_texture(title, img, egui::TextureOptions::NEAREST);
+    ctx.data_mut(|d| d.insert_temp(slot, tex.clone()));
+    Some(tex)
+}
+
+fn menu_window_vis(ctx: &Context, title: &str, slot: Id, _wsz: [f32; 2], want_vis: bool) -> bool {
+    /// `w`/`h` 是窗口真实客户区像素尺寸；`settle` 是「尺寸已稳定」的帧数；
+    /// `want` 记录上一次是否要显示，用来在每次新开菜单时强制留一帧隐藏帧
+    /// 给 `menu_patch` 抓背景；`wait` 是「等窗口出现的帧数」，窗口迟迟建不
+    /// 出来时用来兜底显示（宁可丢了圆角，也不能让菜单打不开）。
+    #[derive(Clone, Copy, Default)]
+    struct St {
+        w: i32,
+        h: i32,
+        settle: u8,
+        want: bool,
+        wait: u8,
+    }
+    let mut st = ctx.data_mut(|d| d.get_temp::<St>(slot).unwrap_or_default());
+    if want_vis && !st.want {
+        st.settle = 0;
+        st.wait = 0;
+    }
+    st.want = want_vis;
+    // 必须以 OS 窗口的**真实客户区**为准，不能拿请求尺寸当依据：eframe 会在
+    // 显示过程中把窗口改成内容实际需要的高度（实测子菜单窗口比请求高 8px）。
+    // 尺寸收敛后停掉枚举：`EnumWindows` 要遍历全系统的顶层窗口。
+    if st.settle < 20 {
+        match crate::tray::viewport_client_size(title) {
+            None => {
+                st.w = 0;
+                st.h = 0;
+                st.settle = 0;
+                st.wait = st.wait.saturating_add(1);
+            }
+            Some([rw, rh]) => {
+                st.wait = 0;
+                if st.w != rw || st.h != rh {
+                    st.w = rw;
+                    st.h = rh;
+                    st.settle = 0;
+                } else {
+                    st.settle = st.settle.saturating_add(1);
+                }
+            }
+        }
+    }
+    // 少一帧显示，换一帧隐藏帧：窗口在隐藏状态下把背景抓到、把尺寸对齐，
+    // 再显示出来，避免第一帧闪出旧尺寸或旧背景。
+    let vis = want_vis && (st.settle >= 1 || st.wait >= 6);
+    ctx.data_mut(|d| d.insert_temp(slot, st));
+    vis
+}
+
+/// 高精度圆角矩形填充。
+///
+/// `epaint` 的 `RectShape` 走 `path::rounded_rectangle` → `add_circle_quadrant`，
+/// 半径小于 18 时每象限只有 8 段（见 epaint-0.31.1/src/tessellator.rs），10pt
+/// 圆角在 96dpi 屏上每段弦长约 2px —— 四角就是肉眼可见的多边形台阶，正是
+/// 用户说的「坑坑洼洼」。这里按 96 段/象限自己铺一条闭合凸多边形，交给
+/// epaint 的 fill feathering 做 1px 抗锯齿，外轮廓才是一条平滑弧。
+fn fine_round_fill(rect: egui::Rect, radius: f32, color: Color32) -> egui::Shape {
+    const SEG: usize = 96;
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    if r <= 0.75 {
+        return egui::Shape::rect_filled(rect, 0.0, color);
+    }
+    // 象限顺序 右下 → 左下 → 左上 → 右上，与 epaint 的 `rounded_rectangle`
+    // 一致（y 轴向下，角度从 +x 旋向 +y）。
+    let centers = [
+        egui::pos2(rect.max.x - r, rect.max.y - r),
+        egui::pos2(rect.min.x + r, rect.max.y - r),
+        egui::pos2(rect.min.x + r, rect.min.y + r),
+        egui::pos2(rect.max.x - r, rect.min.y + r),
+    ];
+    let step = std::f32::consts::FRAC_PI_2 / SEG as f32;
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(SEG * 4);
+    for (q, c) in centers.iter().enumerate() {
+        let base = std::f32::consts::FRAC_PI_2 * q as f32;
+        for i in 0..SEG {
+            let ang = base + step * i as f32;
+            pts.push(*c + egui::vec2(ang.cos(), ang.sin()) * r);
+        }
+    }
+    egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE)
+}
+
+/// 弹层卡片的底色：`list_bg -> popup` 的材质插值，**整体跟着 `a` 变透明**。
+///
+/// 只淡文字和边框时，卡片本体在入场第一帧就是一块不透明色块、退场是一整块
+/// 忽然消失——观感就是「菜单没有打开/关闭动画」，所以透明度必须作用在卡片
+/// 底色本身上。`a == 1.0` 时结果与旧的 `mix` 完全一致（不透明）。
+fn menu_card_fill(base: Theme, a: f32) -> Color32 {
+    anim::dim(anim::mix(base.list_bg, base.popup, a), a)
+}
+
 /// 弹层外框。菜单背景与主窗口共用同一张材质模糊纹理（见
 /// `Backdrop::paint_window` / `paint_menu`），没有回读、没有节流、没有
 /// 逐帧纹理替换，因此入场动画结束不会产生任何跳变。
 fn menu_frame(_ctx: &Context, bd: &Backdrop, conf: BackdropConf, ui: &mut Ui, t: Theme, base: Theme,
-              alpha: f32, system_layer: bool, blur_full: bool,
+              alpha: f32, system_layer: bool, blur_full: bool, card_shadow: bool,
+              window_card: bool,
               live: Option<&crate::live_blur::LiveBlur>, key_opt: Option<u64>,
               body: impl FnOnce(&mut Ui)) -> Rect {
     let a = alpha.clamp(0.0, 1.0);
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 5],
-        blur: 18,
-        spread: 0,
-        color: anim::dim(popup_shadow_color(t), a),
+    // 独立菜单窗口的「窗口」就是这张卡片本身：卡片之外没有任何像素余量，
+    // egui 的投影会被窗口边缘裁断，只在四角/四边留下几像素的纯黑楔形
+    // （实测独立菜单窗口右上角是 #000000）。所以投影只画在主窗口内的整合
+    // 弹层上；独立窗口靠窗口自身的圆角区域裁剪出边。
+    //
+    // 这个判断**不能**用 `ui.ctx().viewport_id()`：`show_viewport_immediate`
+    // 的回调是在父窗口这一趟 `run` 里同步执行的，栈顶仍是 ROOT，判断永远为
+    // 真 —— 实测就是这样把投影画进了独立窗口，在卡片外圈留下 1–2px 黑边。
+    let shadow = if card_shadow {
+        egui::epaint::Shadow {
+            offset: [0, 5],
+            blur: 18,
+            spread: 0,
+            color: anim::dim(popup_shadow_color(t), a),
+        }
+    } else {
+        egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 0,
+            spread: 0,
+            color: Color32::TRANSPARENT,
+        }
     };
     // 系统前提不满足时不能透明：clear_color 是全 viewport 共享的，透明
     // 清屏 + 没有 DWM 背板 == 一整块黑菜单。
@@ -16158,14 +17816,26 @@ fn menu_frame(_ctx: &Context, bd: &Backdrop, conf: BackdropConf, ui: &mut Ui, t:
         // 自研模式：底色必须透明，否则回调回读时读到的是这层不透明填充
         // 而不是下层内容。真实底板由回读纹理提供。
         Color32::TRANSPARENT
+    } else if window_card {
+        // 独立菜单窗口的整窗底板（借来的背景 + 圆角底色）由调用方画：这里再
+        // 铺一层不透明底就会把它盖掉，入场/退场的透明度也就白算了。
+        Color32::TRANSPARENT
     } else {
         // 用未 themed 的语义色：themed() 在菜单材质非 None 时会把 t.popup
         // 清成透明，Frame 底色一旦透明就可能漏出主窗口的 DWM 蓝紫背板。
-        anim::dim(base.popup, a)
+        menu_card_fill(base, a)
+    };
+    // 独立菜单窗口自己画边框（`fine_round_fill` 的高精度圆弧）：Frame 的
+    // 描边用的是 `RectShape`，四分之一的弧只有 8 段，1px 边框在四角就是一条
+    // 锯齿阶梯。这里关掉它，边框与底板都在调用方用细弧一起画。
+    let stroke = if window_card {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, anim::dim(t.border, a))
     };
     egui::Frame::popup(ui.style())
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, anim::dim(t.border, a)))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(POPUP_CORNER))
         .shadow(shadow)
         .inner_margin(egui::Margin::same(POPUP_MARGIN as i8))
@@ -16197,8 +17867,13 @@ fn menu_frame(_ctx: &Context, bd: &Backdrop, conf: BackdropConf, ui: &mut Ui, t:
             // 模糊底 alpha：入场（blur_full）始终满不透明 —— 菜单一出现
             // 就是模糊的，而不是先纯色后突然变模糊；只有退场才随 a 淡出。
             let blur_a = if blur_full { 1.0 } else { a };
-            bd.paint_menu_ba(ui.painter(), r, base, a, blur_a, &conf,
-                             tex_owned.as_ref());
+            // 独立菜单窗口的底板由 `popup_floor` 按 `alpha` 画好：这里再铺一遍
+            // 不透明材质，退场时就会盖住淡出，变成一坨黑块（实测）；圆角也会
+            // 被第二套半径覆盖，四角重新出现瑕疵。
+            if !window_card {
+                bd.paint_menu_ba(ui.painter(), r, base, a, blur_a, &conf,
+                                 tex_owned.as_ref());
+            }
             body(ui);
             r
         })
@@ -16225,7 +17900,7 @@ fn blur_key(menu_seq: u64, layer: u64) -> u64 {
 ///
 ///   1. `SetWindowRgn` 只能在窗口**还隐藏**时调用。在可见窗口上改形状会让
 ///      DWM 在绘制过程中同步重入窗口过程，GL 上下文被打断后进程直接消失
-///      （无 panic、无转储）。托盘弹层一直如此，所以从没崩过。
+///      （无 panic、无转储）。独立菜单窗一直如此，所以从没崩过。
 ///   2. 因此几何必须**静态**：区域一次设好就不再随动画变化。
 ///
 /// 色键（`LWA_COLORKEY`）试过，不能用：GPU 的 dithering 让背景像素不再是
@@ -16355,7 +18030,7 @@ fn draw_radial_new(d: &mut Draw, ctx: &Context) {
     //
     // 关键时序：区域必须在窗口**还隐藏**时设好。在可见窗口上改形状会让
     // DWM 在绘制过程中同步重入窗口过程，GL 上下文被打断后进程直接消失
-    // （无 panic、无转储）。托盘弹层一直是「设好区域再显示」，所以从没崩过。
+    // （无 panic、无转储）。独立菜单窗一直是「设好区域再显示」，所以从没崩过。
     // 几何是静态的，一次设完就不再动。
     let hwnd_id = Id::new("zf-radial-hwnd");
     let mut hwnd: isize = ctx.data(|m| m.get_temp(hwnd_id).unwrap_or(0));
@@ -16566,28 +18241,41 @@ fn draw_menu_exit(d: &mut Draw, ctx: &Context, tree: &Node, t: Theme,
     let w = menu_body_width(d, menu);
     // 退场沿用与入场相同的落位/方向：向上展开的菜单就该向上收回去，
     // 而不是统一向下淡出（用户反馈的「收起方向和展开方向对不上」）。
-    let (place, pivot) = menu_place(d, menu, pos);
+    let g = menu_exit_geom(ctx);
+    let (place, pivot) = match g {
+        Some(g) => (g.base, g.pivot),
+        None => menu_place(d, menu, pos),
+    };
     let slide = menu_slide(pivot, 1.0 - a);
+    let max_h = g.map(|g| g.max_h)
+        .unwrap_or_else(|| menu_scroll_max_h(d, place, pivot));
+    let hint_h = g.map(|g| g.hint_h)
+        .unwrap_or_else(|| menu_content_hint(d, menu));
     d.menu_layer = true;
-    let _ = egui::Area::new(Id::new("zf-menu"))
+    let exit_area = egui::Area::new(Id::new("zf-menu"))
         .fixed_pos(place + slide)
         .pivot(pivot)
         .order(egui::Order::Foreground)
         // 首帧就给出真实宽高：不给的话 Area 用 600×400 的默认值做
         // constrain，判定「下方放不下」于是顶到窗口上沿，菜单/模糊底
         // 整块跳位（用户看到的「歪」）。
-        .default_size(egui::vec2(
-            menu_outer_width(d, menu),
-            menu_height_hint(d, menu)))
+        .default_size(g.map(|g| g.size).unwrap_or_else(|| egui::vec2(
+            menu_outer_width(d, menu), menu_height_hint(d, menu))))
         .constrain(true)
         .show(ctx, |ui| {
-            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, a, false, false, Some(live),
+            menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme, a, false, false, false, false, Some(live),
                        Some(blur_key(d.menu_seq, 0)), |ui| {
                 ui.set_width(w);
                 let right = ui.max_rect().right() + 9.0;
-                menu_body(d, ui, menu, tree, right);
+                menu_scroll_body(ui, max_h, hint_h, |ui| {
+                    menu_body(d, ui, menu, tree, right);
+                });
             });
         });
+    // 退场是入场的反放：FLIP 缩回去，而不是原地淡掉。
+    ctx.set_transform_layer(
+        egui::LayerId::new(egui::Order::Foreground, Id::new("zf-menu")),
+        menu_flip(a, pivot, exit_area.response.rect.size()));
     d.menu_layer = false;
     d.menu_alpha = 1.0;
     d.inert = saved_inert;
@@ -16598,13 +18286,49 @@ fn draw_menu_exit(d: &mut Draw, ctx: &Context, tree: &Node, t: Theme,
 /// 圆角渐变，不贴材质纹理、不读 framebuffer，任何材质下颜色都恒定，
 /// 入场动画结束不会换图，也就没有抖动或背景突变。
 fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur::LiveBlur) {
-    let t = d.theme;
     // 独立窗口渲染：菜单画成贴主窗口的独立 OS 窗口，可超出主窗口边界。
     // 整合模式（默认）继续走下面的主窗口内 Area 路径，行为完全不变。
     if d.cfg.menu_window == 1 {
         draw_menus_windowed(d, ctx, tree, live);
-        return;
+    } else {
+        draw_menus_integrated(d, ctx, tree, live);
     }
+}
+
+/// 把根菜单绘制期间写下的 `submenu_request` / `submenu_close` 结算成
+/// `d.submenu`。
+///
+/// 请求是画菜单行时产生的（悬停或点击带 ▸ 的父项），结算必须在正式画子菜单
+/// 之前做一次。整合与独立两条路径都要调用：独立路径早先漏了这一步，于是
+/// 悬停父项只会高亮，第二个窗口永远等不到请求。
+fn settle_submenu(d: &mut Draw) {
+    let keep_sub = d.new_menu_editor.is_some();
+    let request = if keep_sub { d.submenu_request = None; None } else { d.submenu_request.take() };
+    let close = d.submenu_close && !keep_sub;
+    let old_sub = d.submenu;
+    if let Some((m, req_pos, pin)) = request {
+        if old_sub.map(|(om, _)| om != m).unwrap_or(true) {
+            d.sub_seq = d.sub_seq.wrapping_add(1);
+            // 换成另一张子菜单：固定状态跟着新菜单走。
+            d.submenu_pinned = pin;
+        } else if pin {
+            d.submenu_pinned = true;
+        }
+        d.submenu = Some((m, req_pos));
+    } else if close && !d.submenu_pinned {
+        // 固定态忽略「悬停到别的行」这种 close：点击固定之后，只有点击
+        // 外部或点其他项才该关。
+        if d.submenu.is_some() { d.sub_seq = d.sub_seq.wrapping_add(1); }
+        d.submenu = None;
+        d.submenu_pinned = false;
+    }
+}
+
+/// 整合模式：菜单画在主窗口内的 `Area` 里，超出窗口的部分会被裁掉。
+/// 独立窗口模式在子 viewport 不可用时（`ViewportClass::Embedded`）回退到这里。
+fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
+                         live: &crate::live_blur::LiveBlur) {
+    let t = d.theme;
     let _ = (d.menu_seq, d.sub_seq);
 
     d.menu_alpha = 1.0;
@@ -16705,8 +18429,19 @@ fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur:
     // 贴边翻转：右侧/下方放不下就向左/上展开，入场也顺着同一方向滑入。
     let (place, pivot) = menu_place(d, menu, pos);
     let slide = menu_slide(pivot, 1.0 - open);
-    let menu_max_h = menu_scroll_max_h(d, place, pivot);
+    let mut menu_max_h = menu_scroll_max_h(d, place, pivot);
+    if matches!(menu, MenuId::NewItem | MenuId::SubNew) {
+        menu_max_h = menu_max_h.min(new_menu_cap_h(d));
+    }
     let menu_hint_h = menu_height_hint(d, menu);
+    let scroll_hint_h = menu_content_hint(d, menu);
+    // 退场帧只读这份快照，不重新算落位/滚动参数。
+    store_menu_exit_geom(d, MenuExitGeom {
+        pivot, base: place, wpos: place, base_wpos: place, size: egui::vec2(
+            menu_outer_width(d, menu),
+            menu_hint_h.min(menu_max_h + POPUP_MARGIN * 2.0)),
+        body_w: root_w, max_h: menu_max_h, hint_h: scroll_hint_h,
+    });
     d.menu_layer = true;
     let mut content_h = 0.0_f32;
     let area = egui::Area::new(Id::new("zf-menu"))
@@ -16722,15 +18457,19 @@ fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur:
         // 上一帧/估计尺寸二次顶到窗口边缘，菜单与模糊底整块跳位。
         .constrain(false)
         .show(ctx, |ui| menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme,
-                       open, false, true, Some(live),
+                       open, false, true, false, false, Some(live),
                        Some(blur_key(d.menu_seq, 0)), |ui| {
                 ui.set_width(root_w);
                 let right = ui.max_rect().right() + 9.0;
-                content_h = menu_scroll_body(ui, menu_max_h, menu_hint_h, |ui| {
+                content_h = menu_scroll_body(ui, menu_max_h, scroll_hint_h, |ui| {
                     menu_body(d, ui, menu, tree, right);
                 });
             }));
     let root_card = area.inner;
+    // FLIP 入场：整层锚着「贴住按钮的那条边」放大，叠加在淡入上。
+    ctx.set_transform_layer(
+        egui::LayerId::new(egui::Order::Foreground, Id::new("zf-menu")),
+        menu_flip(open, pivot, root_card.size()));
     d.menu_layer = false;
     // 记「内容高 + 边框」，而不是卡片高：滚动时卡片高被压成 max_h，拿它当
     // 下一帧的 hint 会让滚动区被误撤、菜单重新占满整屏。
@@ -16753,24 +18492,7 @@ fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur:
 
     // 根菜单的 hover 报告决定子菜单去留。编辑态例外：此时子菜单就是编辑
     // 面板本身，任何「换一张子菜单 / 收起」都会把编辑器一起带走。
-    let request = if keep_sub { d.submenu_request = None; None } else { d.submenu_request.take() };
-    let close = d.submenu_close && !keep_sub;
-    let old_sub = d.submenu;
-    if let Some((m, req_pos, pin)) = request {
-        if old_sub.map(|(om, _)| om != m).unwrap_or(true) {
-            d.sub_seq = d.sub_seq.wrapping_add(1);
-            // 换成另一张子菜单：固定状态跟着新菜单走。
-            d.submenu_pinned = pin;
-        } else if pin {
-            d.submenu_pinned = true;
-        }
-        d.submenu = Some((m, req_pos));
-    } else if close && !d.submenu_pinned {
-        // 固定态忽略「悬停到别的行」这种 close：点击固定之后，只有点击
-        // 外部或点其他项才该关。
-        d.submenu = None;
-        d.submenu_pinned = false;
-    }
+    settle_submenu(d);
 
     let Some((sub, sub_pos)) = d.submenu else {
         d.submenu_rect = None;
@@ -16783,7 +18505,8 @@ fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur:
     let sub_w = menu_body_width(d, sub);
     // 子菜单同样按锚点翻转：右侧放不下就贴到父菜单左侧展开，入场方向一致。
     // 翻转时锚点换成父菜单左缘，否则菜单右缘会压回父菜单身上。
-    let (mut sub_place, sub_pivot) = menu_place(d, sub, sub_pos);
+    // 注意用 `menu_place_pointer`：子菜单贴的是父菜单里的那一行，不是按钮。
+    let (mut sub_place, sub_pivot) = menu_place_pointer(d, sub, sub_pos);
     if matches!(sub_pivot, Align2::RIGHT_TOP | Align2::RIGHT_BOTTOM) {
         if let Some(mr) = d.menu_rect { sub_place.x = mr.left(); }
     }
@@ -16798,19 +18521,216 @@ fn draw_menus(d: &mut Draw, ctx: &Context, tree: &Node, live: &crate::live_blur:
             menu_height_hint(d, sub)))
         .constrain(false)
         .show(ctx, |ui| menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme,
-                       sub_open, false, true, Some(live),
+                       sub_open, false, true, false, false, Some(live),
                        Some(blur_key(d.menu_seq, 1)), |ui| {
                 ui.set_width(sub_w);
                 let right = ui.max_rect().right() + 9.0;
                 menu_body(d, ui, sub, tree, right);
             }))
         .inner;
+    // 子菜单同一套 FLIP：锚着贴父菜单的那条边放大。
+    ctx.set_transform_layer(
+        egui::LayerId::new(egui::Order::Tooltip, Id::new("zf-submenu")),
+        menu_flip(sub_open, sub_pivot, sub_card.size()));
     d.menu_layer = false;
     menu_height_remember(d, sub, sub_card.height());
     d.submenu_rect = Some(sub_card);
     d.submenu_request = None;
     d.submenu_close = false;
     d.menu_alpha = 1.0;
+}
+
+
+/// 菜单子窗口的窗口属性。打开态与关闭态（常驻隐藏）必须**完全一致**：
+/// `ViewportBuilder::patch` 只要发现除 size/position/visible 之外的属性变了，
+/// 就会把整个 OS 窗口销毁重建，而重建发生在当前这一帧里 —— 正是要避免的。
+/// 独立窗口版菜单/子菜单共用的 OS 窗口参数。两个窗口必须**逐字段一致**地
+/// 走同一份 builder：`ViewportBuilder::patch` 只要发现任一 flag 变化就会销毁
+/// 重建 OS 窗口，圆角、位置会跟着丢。
+///
+/// 圆角靠「借背景」：窗口隐藏帧用 `tray::capture_client_rgba` 抓窗口背后的
+/// 真实桌面像素（`menu_patch`），显示时铺满整窗，卡片再用 `fine_round_fill`
+/// 自绘细弧叠上去 —— 圆角外露出的就是桌面本身，视觉等同真透明。
+/// 为什么不用 `SetWindowRgn` / 逐像素 alpha：Win10 的 glow 交换链没有逐像素
+/// alpha（实测 `with_transparent(true)` 加全透明清屏色也没用，清屏色 alpha
+/// 恒为 255，DWM 按不透明窗合成），而区域裁剪是纯像素台阶（用户实测
+/// 「坑坑洼洼」）；可见帧调 `SetWindowRgn` 还会让 DWM 重入、破坏交换链、
+/// 进程假死（实测无 panic 无 dump），`LWA_COLORKEY` 的 layered 路径同样假死。
+/// 卡片圆角由 `fine_round_fill` 自绘，独立窗口里不画 egui 投影
+/// （窗口==卡片，投影会被窗口边裁断成四角黑楔）。
+fn menu_viewport_builder(title: &str, wsz: [f32; 2], wpos: [f32; 2], visible: bool)
+    -> egui::ViewportBuilder
+{
+    let mut b = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_maximized(false)
+        .with_maximize_button(false)
+        .with_minimize_button(false)
+        .with_close_button(false)
+        .with_inner_size([wsz[0], wsz[1]])
+        .with_min_inner_size([wsz[0], wsz[1]])
+        .with_max_inner_size([wsz[0], wsz[1]])
+        .with_position(wpos)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_active(false)
+        .with_visible(visible);
+    if let Some(icon) = crate::window_icon_cached() { b = b.with_icon(icon); }
+    b
+}
+
+/// 弹层入场时长。`ZF_MENU_ANIM_SECS` 可临时拉长：0.14s 的曲线靠截图采样
+/// 抓不到中途帧，诊断「到底有没有动画」时把它设成 1.0 以上再抓。
+fn menu_anim_secs() -> f32 {
+    std::env::var("ZF_MENU_ANIM_SECS").ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| *s > 0.0)
+        .unwrap_or(anim::NORMAL)
+}
+
+/// 独立弹层窗口的入场进度（0→1）。
+///
+/// 计时不能早于窗口真正显示的那一帧：冷启动时两帧隐藏预热本身就可能花掉
+/// 0.15s，若从 `ShowMenu` 起算，首帧 present 时动画已经跑完（用户看到的
+/// 「冷启动第一次开菜单没有动画」）。这里让预热帧完全不碰动画状态，等
+/// `popup::frame` 报告 `shown_at` 之后再第一次调用 `anim::enter`：起点就是
+/// 窗口出现的第一帧，后续到点必然收敛到 1。
+fn menu_reveal(ctx: &Context, key: impl std::hash::Hash, shown_at: Option<Instant>) -> f32 {
+    match shown_at {
+        Some(_) => anim::enter(ctx, key, 0.0, menu_anim_secs()),
+        None => 0.0,
+    }
+}
+
+/// 一张 live 菜单最后一帧的几何与滚动参数。
+///
+/// 退场必须**逐帧放同一部电影的倒带**：只要有一项（hint、max_h、pivot、
+/// 未位移的落点）重新算一遍，就会出现「底下一行被截断」「关菜单时整张卡
+/// 变成滚动式」这类和入场对不上的画面。所以绘制 live 菜单时把参数存下来，
+/// 幽灵帧只读，不重算。
+#[derive(Clone, Copy)]
+struct MenuExitGeom {
+    pivot: Align2,
+    /// 没加入场位移的锚点；退场按 `menu_slide(pivot, 1-a)` 回到原位。
+    base: Pos2,
+    /// 独立窗口的左上角（屏幕逻辑点）；`base_wpos` 是没加入场位移的版本。
+    wpos: Pos2,
+    base_wpos: Pos2,
+    size: egui::Vec2,
+    body_w: f32,
+    /// 传入 `menu_scroll_body` 的两个值，必须与 live 帧完全相同。
+    max_h: f32,
+    hint_h: f32,
+}
+
+fn menu_exit_geom_id() -> Id { Id::new("zf-menu-exit-geom") }
+
+fn store_menu_exit_geom(d: &Draw, g: MenuExitGeom) {
+    d.ctx.data_mut(|m| m.insert_temp(menu_exit_geom_id(), g));
+}
+
+fn menu_exit_geom(ctx: &Context) -> Option<MenuExitGeom> {
+    ctx.data(|m| m.get_temp(menu_exit_geom_id()))
+}
+
+/// FLIP 式入场：以「贴住锚点的那条边」为中心，从 94% 放大到 100%，再朝锚点
+/// 方向带一点位移——和 Win11 弹层一样，菜单是从按钮那条边「长出来」的，而不是
+/// 原地淡一下。`open` 同时也是退场的进度（1→0 就反向缩回去）。
+fn menu_flip(open: f32, pivot: Align2, size: egui::Vec2) -> egui::emath::TSTransform {
+    let t = open.clamp(0.0, 1.0);
+    let s = 0.94 + 0.06 * t;
+    let ox = if pivot.x() == egui::Align::RIGHT { size.x } else { 0.0 };
+    let oy = if pivot.y() == egui::Align::BOTTOM { size.y } else { 0.0 };
+    egui::emath::TSTransform {
+        scaling: s,
+        translation: egui::vec2(ox, oy) * (1.0 - s),
+    }
+}
+
+/// 独立弹层窗口的整窗底板：先铺隐藏帧 BitBlt 抓来的「窗口背后的真实像素」，
+/// 再按 `alpha` 叠圆角边框与卡片底色。
+///
+/// 卡片底色必须跟着 `alpha` 一起淡，否则入场第一帧就是一块不透明色块、
+/// 退场是一整块忽然消失——只淡文字看起来就像没有动画。底下有真实背景像素
+/// 兜着，半透明底色不会合成出黑边（纯色兜底分支必须不透明：清屏色是黑的）。
+fn popup_floor(vctx: &Context, ui: &Ui, title: &'static str, patch: Id,
+               capture: bool, t: Theme, base: Theme, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let floor = anim::mix(base.list_bg, base.popup, a);
+    match menu_patch(vctx, title, patch, capture) {
+        Some(tex) => {
+            ui.painter().image(tex.id(), ui.max_rect(),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
+                    egui::pos2(1.0, 1.0)),
+                Color32::WHITE);
+            // 卡片本体比窗口内缩 1px（材质自模糊时外框 fill 是透明的），不把
+            // 这圈补上就会露出背景贴图，肉眼看是卡片边框内侧一条亮线。边框与
+            // 底板都用 `fine_round_fill` 的细弧画：Frame 自带的描边是 8 段/
+            // 象限的粗弧，四角会留下锯齿阶梯。
+            let card = ui.max_rect();
+            // 外圈仍是圆角细弧，内圈半径少 1：这样四角都有等宽描边，不会再
+            // 漏出底下那张借来的背景贴图（之前外圈整块矩形让四个角变方）。
+            ui.painter().add(fine_round_fill(
+                card, POPUP_CORNER as f32, anim::dim(t.border, a)));
+            ui.painter().add(fine_round_fill(
+                card.shrink(1.0), POPUP_CORNER as f32 - 1.0,
+                anim::dim(floor, a)));
+        }
+        None => {
+            ui.painter().rect_filled(ui.max_rect(),
+                egui::CornerRadius::ZERO, floor);
+        }
+    }
+}
+
+/// 在独立弹层窗口里画一张完整菜单卡片（底板 + 内容），返回实测内容高。
+/// 入场与退场共用它，两边的圆角/内边距/滚动上限才不会一边一个样。
+#[allow(clippy::too_many_arguments)]
+fn paint_menu_card(d: &mut Draw, vctx: &Context, ui: &mut Ui, title: &'static str,
+                   patch: Id, capture: bool, t: Theme, menu: MenuId, tree: &Node,
+                   alpha: f32, body_w: f32, max_h: f32, hint_h: f32) -> f32 {
+    popup_floor(vctx, ui, title, patch, capture, t, d.base_theme, alpha);
+    let saved_override = d.input_override.clone();
+    d.input_override = Some(vctx.clone());
+    let saved_layer = d.menu_layer;
+    d.menu_layer = true;
+    let right = ui.max_rect().right() + 9.0;
+    let mut content_h = 0.0_f32;
+    menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(), ui, t, d.base_theme,
+               alpha, false, false, false, true, None, None,
+               |ui| {
+        ui.set_width(body_w);
+        content_h = menu_scroll_body(ui, max_h, hint_h, |ui| {
+            menu_body(d, ui, menu, tree, right);
+        });
+    });
+    d.menu_layer = saved_layer;
+    d.input_override = saved_override;
+    content_h
+}
+
+/// 独立子菜单窗口上一帧的几何快照。
+///
+/// `d.submenu` 一变 None，就没有任何东西还在描述那张卡片了：窗口若当场
+/// 隐藏，子菜单就是「啪」地消失。所以收起时把几何留下来，再用
+/// `closed_at` 驱动一段与根菜单等长的淡出，最后才真正关窗。
+#[derive(Clone, Copy)]
+struct SubGeom {
+    menu: MenuId,
+    /// 窗口尺寸（逻辑点）。
+    size: [f32; 2],
+    /// 窗口左上角（屏幕逻辑点）；`base_pos` 是没加入场位移的版本。
+    pos: [f32; 2],
+    base_pos: [f32; 2],
+    body_w: f32,
+    max_h: f32,
+    hint_h: f32,
+    /// 卡片贴住父菜单的那条边：退场要按它反向缩回。
+    pivot: Align2,
+    /// 收起时刻；`None` 表示这张卡片还开着。
+    closed_at: Option<Instant>,
 }
 
 /// 独立窗口版菜单：根菜单画在贴主窗口、不抢焦点、纯系统背板的常驻 OS 窗口。
@@ -16825,17 +18745,96 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
     d.input_override = None;
     d.menu_origin = Pos2::ZERO;
 
-    // 关闭态：独立窗口隐藏即消失，不在主窗口内画淡出残影（会错位）。
-    let Some((menu, pos)) = d.menu else {
+    // 关闭态只清状态，**不再提前返回**（见下面的 idle 分支）。
+    let want = d.menu.is_some();
+    if !want {
         d.menu_rect = None;
         d.submenu = None;
         d.submenu_rect = None;
         d.submenu_pinned = false;
-        // 关闭帧不再调用 show_viewport_immediate，egui 会把这个 child
-        // viewport 连同 OS 窗口一起回收；预热闸门的状态却留在 ctx.data
-        // 里。不重置的话下次打开第一帧就直接 with_visible(true) 建窗，
-        // 正好绕过预热、把未绘制的白底闪出来（`popup::reset` 的存在理由）。
-        crate::popup::reset(ctx, "zf-menu-window");
+    }
+    // 上一帧的真实几何：关闭帧拿它把窗口（隐藏）留在原处，尺寸与位置都不变，
+    // `ViewportBuilder::patch` 才不会因为尺寸变化重建 OS 窗口。
+    let geom_id = Id::new("zf-menu-window-geom");
+    let remembered: Option<(f32, f32, f32, f32, f32, [f32; 2])> =
+        ctx.data(|m| m.get_temp(geom_id));
+
+    // 关闭帧：窗口常驻但隐藏。绝不在这里「不建窗直接 return」——那样窗口只能
+    // 在菜单打开的那一帧现场创建，而那一帧正处在鼠标事件处理里；实测这条
+    // 路径会把主进程卡死（右键后系统里没有「弹出菜单」窗口，约 3.6s 后主
+    // 窗口变成未响应）。独立菜单窗没有这个问题，因为窗口在打开前就建好了。
+    let Some((menu, pos)) = d.menu else {
+        let (sw, sh, wpos, shrunk) = match remembered {
+            Some((_, bw, hint, sw, sh, wpos)) => (sw, sh, wpos, (bw, hint)),
+            None => (260.0, 246.0, [60.0, 60.0], (246.0, 232.0)),
+        };
+        // 幽灵透明度就是「入场进度」的倒放值：位移也必须按同一个 pivot 倒放。
+        let ghost_alpha = d.menu_exit_alpha.clamp(0.0, 1.0);
+        let g = menu_exit_geom(ctx);
+        let (sw, sh, wpos, shrunk) = match g {
+            Some(g) => {
+                let s = menu_slide(g.pivot, 1.0 - ghost_alpha);
+                let p = g.base_wpos + s;
+                (g.size.x, g.size.y, [p.x, p.y],
+                 (g.body_w, g.hint_h))
+            }
+            None => (sw, sh, wpos, shrunk),
+        };
+        // 退场：App 发布的幽灵许可（`menu_exit` + 逐帧透明度）就是动画时钟。
+        // 独立窗口没法像整合路径那样把残影画在主窗口里（会错位），所以在
+        // **这块窗口里**把同一张卡片按透明度重画一遍——不画的话，`d.menu`
+        // 变 None 的下一帧窗口就直接隐藏，关菜单一个中间帧都没有。
+        let ghost = d.menu_exit.filter(|_| d.menu_exit_alpha > 0.001);
+        let alpha = d.menu_exit_alpha.clamp(0.0, 1.0);
+        // 淡出期间窗口要继续可见（`want = true`，否则预热闸门会被清成关闭）；
+        // 淡完的下一帧才 want=false：窗口隐藏 + 闸门复位，下次打开重新预热。
+        let gate = crate::popup::frame(ctx, "zf-menu-window", ghost.is_some());
+        if ghost.is_some() { ctx.request_repaint_after(Duration::from_millis(16)); }
+        // 可见性只看预热闸门，**不重跑** `menu_window_vis` 的尺寸标定：
+        // 那套标定要求「客户区尺寸连续两帧不变」，关闭帧里等它收敛没意义，
+        // 还会把 `st.want` 清成 false —— 下次打开要重新标定，窗口就一直
+        // 不显示（菜单「打开了却看不见」）。区域裁剪在打开那次隐藏帧里装好
+        // 之后与当前尺寸一致，这里沿用即可。
+        let vis = gate.visible;
+        let b = menu_viewport_builder(
+            crate::menu_layer::ROOT_TITLE, [sw, sh], wpos, vis);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("zf-menu-window"), b,
+            |vctx, class| {
+                if class == egui::ViewportClass::Embedded { return; }
+                // 没有幽灵许可时这一帧不画任何东西：窗口保持隐藏、位置与尺寸
+                // 沿用上一帧，`ViewportBuilder::patch` 才不会因为几何变化重建
+                // OS 窗口。抓背景只能在隐藏帧做，这些帧正是唯一保证隐藏的时机。
+                let Some((gm, _)) = ghost else { return };
+                vctx.set_style(ctx.style());
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(vctx, |ui| {
+                        // 同一张卡片、同一条透明度曲线收尾：不可交互，也不许再
+                        // 请求子菜单（和整合路径的 `draw_menu_exit` 同规则）。
+                        let saved_inert = d.inert;
+                        let saved_ghost = d.ghost;
+                        let saved_alpha = d.menu_alpha;
+                        let saved_sub = d.submenu;
+                        d.inert = true;
+                        d.ghost = true;
+                        d.submenu = None;
+                        d.submenu_request = None;
+                        d.menu_alpha = alpha;
+                        let max_h = g.map(|g| g.max_h)
+                            .unwrap_or((sh - POPUP_MARGIN * 2.0).max(1.0));
+                        let hint_h = g.map(|g| g.hint_h)
+                            .unwrap_or(shrunk.1);
+                        let _ = paint_menu_card(d, vctx, ui,
+                            crate::menu_layer::ROOT_TITLE, Id::new("zf-menu-patch"),
+                            !vis, t, gm, tree, alpha, shrunk.0, max_h, hint_h);
+                        // 退场没有 FLIP：见入场处的说明（背景层是主窗口那一层）。
+                        d.menu_alpha = saved_alpha;
+                        d.submenu = saved_sub;
+                        d.inert = saved_inert;
+                        d.ghost = saved_ghost;
+                    });
+            });
         let _ = live;
         return;
     };
@@ -16875,17 +18874,39 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
         ),
     };
     // 显示器内的落位（屏幕逻辑点）。height 用 hint，翻转只需大致高度。
-    let (place_screen, pivot) = menu_place_in(sr, w, hint_h, anchor_screen);
-    let open = anim::since_change(
-        ctx, "zf-menu-open", (menu_token(menu), d.menu_seq), anim::NORMAL);
+    // 按钮下拉：贴着按钮正下方（把锚点矩形从客户区换算到屏幕点）；
+    // 右键菜单没有锚点，仍按指针落位。
+    let (place_screen, pivot) = match menu_anchor(d) {
+        Some(btn) => menu_place_below_in(
+            sr, w, hint_h, btn.translate(client_origin.to_vec2())),
+        None => menu_place_in(sr, w, hint_h, anchor_screen),
+    };
+    // 入场进度对齐全窗口预热之后（见 `menu_reveal`），菜单开着就一直按
+    // 60fps 请求重绘，动画与卡内悬停才不会被空闲掉。
+    let gate = crate::popup::frame(ctx, "zf-menu-window", true);
+    ctx.request_repaint_after(Duration::from_millis(16));
+    let open = menu_reveal(ctx, ("zf-menu-open", menu_token(menu), d.menu_seq),
+                           gate.shown_at);
+    // 退场帧要用同一个 pivot 反向缩回去：窗口还在、内容还在，只是 `d.menu`
+    // 已经清空，pivot 只能先记在这里。
+    ctx.data_mut(|m| m.insert_temp(Id::new("zf-menu-pivot"), pivot));
     let slide = menu_slide(pivot, 1.0 - open);
+    let base_screen = place_screen;
     let place_screen = place_screen + slide;
     // 滚动上限按「锚点到显示器所朝那条边」的余量给。
-    let menu_max_h = menu_scroll_max_h_in(sr, place_screen, pivot);
+    let mut menu_max_h = menu_scroll_max_h_in(sr, place_screen, pivot);
+    if matches!(menu, MenuId::NewItem | MenuId::SubNew) {
+        menu_max_h = menu_max_h.min(new_menu_cap_h_in(sr.height(), d.cfg.menu_max_height));
+    }
     let hint_capped = hint_h.min(menu_max_h + POPUP_MARGIN * 2.0);
+    // 退场用同一份几何/滚动参数：倒放时才不会出现「底部被截断 / 变滚动式」。
+    store_menu_exit_geom(d, MenuExitGeom {
+        pivot, base: base_screen, wpos: place_screen, base_wpos: place_screen,
+        size: egui::vec2(w, hint_capped), body_w,
+        max_h: menu_max_h, hint_h: menu_content_hint(d, menu),
+    });
     d.menu_alpha = open;
 
-    let wpos = [place_screen.x, place_screen.y];
     // 窗口高度会被 egui 当成 `ui.max_rect` 的可用高，反过来限制内容布局：
     // 若按一个偏小的 hint 定高，超出部分被窗口裁掉、`ui.min_rect()` 也只
     // 测到裁掉后的高度，hint 永远长不上去（鸡生蛋）。所以还没有实测缓存
@@ -16898,88 +18919,97 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
     } else {
         hint_capped
     };
+    // 窗口尺寸取整到整点：egui 的屏幕矩形来自后端报告的 inner_rect，而
+    // 交换链的像素尺寸是整数。给一个 209.625 的宽度时窗口是 210px、egui 只
+    // 认 209.625，右/下最外 0.375px 永远没被卡片盖到，露出一条比卡片底色更暗
+    // 的边（实测右缘 x=838/839 是 #1F1F1F）。取整后卡片正好铺满整窗。
     let wsz = crate::menu_layer::window_size(w, win_h, mon);
-
-    let visible = d.menu.is_some();
-    let gate = crate::popup::frame(ctx, "zf-menu-window", visible);
-    if visible { ctx.request_repaint_after(Duration::from_millis(16)); }
-
-    // 纯系统渲染：前提判断；圆角/owner/背板只在预热（隐藏）帧做。
-    let build = d.backdrop.caps().build;
-    let system_layer = crate::sysbackdrop::blocker(build).is_none();
-    if !gate.visible {
-        let hwnd = crate::sysbackdrop::find_hwnd_by_title(crate::menu_layer::ROOT_TITLE);
-        if hwnd != 0 {
-            let _ = crate::tray::round_viewport(
-                crate::menu_layer::ROOT_TITLE,
-                (wsz[0] * ppp) as i32, (wsz[1] * ppp) as i32, (10.0 * ppp) as i32);
-            let main_hwnd = crate::sysbackdrop::find_main_hwnd();
-            if main_hwnd != 0 { let _ = crate::tray::set_owner(hwnd, main_hwnd); }
-            let kind = if system_layer {
-                crate::sysbackdrop::Kind::from_material(d.backdrop_conf.menu)
-            } else { crate::sysbackdrop::Kind::None };
-            let _ = crate::sysbackdrop::apply(hwnd, kind, build, t.dark);
-        }
+    let wsz = [wsz[0].ceil(), wsz[1].ceil()];
+    // 落位：`menu_place_in` 给的是「卡片哪个角贴锚点」，OS 窗口只认左上角，
+    // 折算出左上角后再夹进工作区 —— 否则贴屏幕底部/右缘右键时整张菜单会被
+    // 推出屏幕外（翻上/翻左实际仍朝右下生长）。
+    let wpos = crate::menu_layer::window_topleft(place_screen, pivot, wsz, sr);
+    // 记下这帧的真实几何，关闭帧要靠它把隐藏窗口留在原处（不重建窗口）。
+    ctx.data_mut(|m| m.insert_temp(geom_id, (w, body_w, hint_h, wsz[0], wsz[1], wpos)));
+    if let Some(mut g) = menu_exit_geom(ctx) {
+        g.wpos = egui::pos2(wpos[0], wpos[1]);
+        g.base_wpos = g.wpos - slide;
+        g.size = egui::vec2(wsz[0], wsz[1]);
+        store_menu_exit_geom(d, g);
     }
 
-    let mut b = egui::ViewportBuilder::default()
-        .with_title(crate::menu_layer::ROOT_TITLE)
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_maximized(false)
-        .with_maximize_button(false)
-        .with_minimize_button(false)
-        .with_close_button(false)
-        .with_inner_size([wsz[0], wsz[1]])
-        .with_min_inner_size([wsz[0], wsz[1]])
-        .with_max_inner_size([wsz[0], wsz[1]])
-        .with_position(wpos)
-        .with_always_on_top()
-        .with_taskbar(false)
-        .with_active(false)
-        .with_visible(gate.visible);
-    if let Some(icon) = crate::window_icon_cached() { b = b.with_icon(icon); }
+    // 纯系统渲染（DWM 背板 + 区域圆角）在独立菜单窗口上不可用：
+    // `round_viewport` / `sysbackdrop::apply` 必须在窗口**隐藏**时调用，而这个
+    // 窗口是按菜单尺寸即时改大小的 —— 尺寸一变 eframe 就重建 OS 窗口，圆角与
+    // 背板随之丢失；若在可见帧补做一次，DWM 会在绘制中途重入窗口过程，GL
+    // swapchain 被破坏，进程直接假死（无 panic、无 dump；实测右键后约 3.6s
+    // 主窗口变「未响应」）。所以退到设计文档允许的兜底：不透明主题色窗口，
+    // 卡片圆角由窗口内自绘完成，DWM 背板一律不碰。
+
+    // 圆角不再靠 `SetWindowRgn` 硬裁（像素级锯齿），改为「借背景」：隐藏帧
+    // 抓一次窗口背后的真实像素铺在整窗底层，卡片自绘的圆角抗锯齿边混在它上面
+    // = 视觉真透明。
+    let menu_vis = menu_window_vis(ctx, crate::menu_layer::ROOT_TITLE,
+        Id::new("zf-menu-region"), wsz, gate.visible);
+    let b = menu_viewport_builder(
+        crate::menu_layer::ROOT_TITLE, wsz, wpos, menu_vis);
 
     // 窗口高度来自 `menu_height_hint`（上一帧实测值）。独立模式下这张卡片
     // 不在 Area 里，没有别处会写回实测高度，不在这里记就永远停在 260 默认值，
     // 高于它的菜单会被固定尺寸的窗口裁掉。
     let mut content_h = 0.0_f32;
+    let mut embedded = false;
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("zf-menu-window"), b,
         |vctx, class| {
-            if class == egui::ViewportClass::Embedded { return; }
-            if !gate.visible {
-                // 隐藏帧铺不透明主题色，避免白闪；不画菜单。
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(d.base_theme.popup))
-                    .show(vctx, |ui| {
-                        ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO,
-                                                 d.base_theme.popup);
-                    });
+            // 子 viewport 是一个独立的 egui Context，字体/配色不会自动继承主
+            // 窗口。不显式拷贝的话，卡片虽按主题色铺底，里面的文字却按 egui
+            // 默认样式取色（深色字压在深色底上，几乎读不清）。
+            vctx.set_style(ctx.style());
+            if class == egui::ViewportClass::Embedded {
+                // 后端不支持子 viewport：退回主窗口内绘制，菜单照样能用。
+                embedded = true;
                 return;
             }
+            // 预热（隐藏）帧也画完整内容：窗口高来自上一帧实测的内容高，隐藏
+            // 帧若留空就永远测不到真实内容高，窗口随后在可见帧才长为真实高度，
+            // 而那时窗口已经显示出来，卡片的实测高与窗口高对不上，底部被裁。
+            // 隐藏帧同样布局一次，实测高在下一隐藏帧就收敛，窗口按最终高度建好
+            // 再显示。
+            // 窗口尺寸是被 `ViewportBuilder` 改的，而 egui 每帧的屏幕矩形/裁剪
+            // 矩形来自后端报告的 inner_rect：若后端这一帧还报着旧尺寸，绘制就会
+            // 被裁在旧高度上（实测窗口 340、菜单只画到 245，下面 95px 全透明）。
+            // 尺寸没对齐时主动发一次 InnerSize，逼后端把交换链一起改到目标尺寸。
+            let reported = vctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            if let Some(rs) = reported {
+                if (rs.x - wsz[0]).abs() > 0.5 || (rs.y - wsz[1]).abs() > 0.5 {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        egui::vec2(wsz[0], wsz[1])));
+                }
+            }
+            // 尺寸后再显示。
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(if system_layer {
-                    Color32::TRANSPARENT } else { d.base_theme.popup }))
+                .frame(egui::Frame::NONE)
                 .show(vctx, |ui| {
-                    // 输入源切到本窗口 Context：released() 读它。
-                    let saved_override = d.input_override.clone();
-                    d.input_override = Some(vctx.clone());
-                    let saved_layer = d.menu_layer;
-                    d.menu_layer = true;
-                    let right = ui.max_rect().right() + 9.0;
-                    menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(),
-                        ui, t, d.base_theme, open, system_layer, false, None, None,
-                        |ui| {
-                            ui.set_width(body_w);
-                            content_h = menu_scroll_body(ui, menu_max_h, hint_capped, |ui| {
-                                menu_body(d, ui, menu, tree, right);
-                            });
-                        });
-                    d.menu_layer = saved_layer;
-                    d.input_override = saved_override;
+                    // 底板 + 内容一体：入场按 `open` 淡入，退场按幽灵透明度淡出，
+                    // 两边共用 `paint_menu_card`，圆角/内边距/滚动上限只有一个版本。
+                    content_h = paint_menu_card(d, vctx, ui,
+                        crate::menu_layer::ROOT_TITLE, Id::new("zf-menu-patch"),
+                        !menu_vis, t, menu, tree, open, body_w, menu_max_h,
+                        menu_exit_geom(ctx).map(|g| g.hint_h)
+                            .unwrap_or_else(|| menu_content_hint(d, menu)));
+                    // 独立窗口**不能**做层缩放：immediate viewport 的回调跟主窗口
+                    // 共用同一个 Context，`LayerId::background()` 就是主窗口那一层，
+                    // 缩放它会让整个软件 UI 一起缩小（用户实测）。这里只保留
+                    // 淡入 + 位移 + 卡片底色淡入；FLIP 缩放只在主窗口内的整合模式做。
+                    let _ = pivot;
                 });
         });
+
+    if embedded {
+        draw_menus_integrated(d, ctx, tree, live);
+        return;
+    }
 
     // 与整合路径同一条规则：记「内容高 + 边框」而不是卡片高，否则滚动时
     // 卡片被压成 max_h，拿它当下一帧的 hint 会让滚动区被误撤。
@@ -17005,20 +19035,37 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
         egui::pos2(wpos[0], wpos[1]), egui::vec2(wsz[0], wsz[1]));
     d.menu_rect = Some(card_screen);
 
+    // 根菜单的悬停 / 点击在绘制时写下子菜单请求，这里结算成 `d.submenu`，
+    // 下面才会为它开第二个窗口。
+    settle_submenu(d);
+
     // —— 子菜单：第二个独立窗口槽（仅当根菜单请求了子菜单）——
     let mut sub_card_screen: Option<egui::Rect> = None;
+    // 上一帧子菜单的几何。收起后窗口不能当场消失（那样子菜单没有关闭动画），
+    // 所以留着它把卡片淡出画完，见下面的 `SubGeom`。
+    let sub_rec_id = Id::new("zf-submenu-geom");
+    let sub_rec: Option<SubGeom> = ctx.data(|m| m.get_temp(sub_rec_id));
+    let sub_fade_secs = crate::menu_exit::FADE.as_secs_f32().max(0.001);
+    // 本帧要画的卡片：几何 + 透明度 + 窗口是否可显示。`None` 表示这一帧没有
+    // 子菜单。预热闸门每帧只能推进一次，所以 `visible` 在这里一并带出来。
+    let mut sub_paint: Option<(SubGeom, f32, bool)> = None;
     if let Some((sub, sub_pos)) = d.submenu {
-        let sub_open = anim::since_change(
-            ctx, "zf-submenu-open", (menu_token(sub), d.sub_seq), anim::NORMAL);
         let sub_w = menu_body_width(d, sub);
         let sub_hint = menu_height_hint(d, sub);
-        // 子菜单锚点是客户区点；换算成屏幕逻辑点，仍按显示器工作区落位。
-        let sub_anchor = egui::pos2(client_origin.x + sub_pos.x, client_origin.y + sub_pos.y);
+        // 子菜单锚点在**根菜单窗口**的局部坐标里（`menu_row_sub` 用子窗口的
+        // 行矩形算出来的），所以基准是根菜单窗口左上角，不是主窗口客户区原点。
+        // 用 client_origin 会把子菜单甩到主窗口左侧的错误位置。
+        let sub_anchor = egui::pos2(wpos[0] + sub_pos.x, wpos[1] + sub_pos.y);
         let (mut sub_place, sub_pivot) = menu_place_in(sr, sub_w + 14.0, sub_hint, sub_anchor);
         // 向左展开时贴父菜单左缘（父卡片是屏幕点，二者同系）。
         if matches!(sub_pivot, Align2::RIGHT_TOP | Align2::RIGHT_BOTTOM) {
             sub_place.x = card_screen.left();
         }
+        // 入场进度同样延后到窗口预热之后（见 `menu_reveal`）。
+        let sub_gate = crate::popup::frame(ctx, "zf-submenu-window", true);
+        let sub_open = menu_reveal(ctx,
+            ("zf-submenu-open", menu_token(sub), d.sub_seq), sub_gate.shown_at);
+        ctx.request_repaint_after(Duration::from_millis(16));
         let sub_slide = menu_slide(sub_pivot, 1.0 - sub_open);
         let sub_place = sub_place + sub_slide;
         let sub_max_h = menu_scroll_max_h_in(sr, sub_place, sub_pivot);
@@ -17030,83 +19077,95 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
         } else {
             sub_hint_capped
         };
+        // 与根菜单同一原因取整到整点，卡片才能铺满整窗。
         let swsz = crate::menu_layer::window_size(sub_w + 14.0, sub_win_h, mon);
-        let swpos = [sub_place.x, sub_place.y];
-
-        let sub_gate = crate::popup::frame(ctx, "zf-submenu-window", true);
-        if !sub_gate.visible {
-            let hwnd = crate::sysbackdrop::find_hwnd_by_title(crate::menu_layer::SUB_TITLE);
-            if hwnd != 0 {
-                let _ = crate::tray::round_viewport(crate::menu_layer::SUB_TITLE,
-                    (swsz[0] * ppp) as i32, (swsz[1] * ppp) as i32, (10.0 * ppp) as i32);
-                let main_hwnd = crate::sysbackdrop::find_main_hwnd();
-                if main_hwnd != 0 { let _ = crate::tray::set_owner(hwnd, main_hwnd); }
-                let kind = if system_layer {
-                    crate::sysbackdrop::Kind::from_material(d.backdrop_conf.menu)
-                } else { crate::sysbackdrop::Kind::None };
-                let _ = crate::sysbackdrop::apply(hwnd, kind, build, t.dark);
+        let swsz = [swsz[0].ceil(), swsz[1].ceil()];
+        // 与根菜单同一套落位规则：pivot → 窗口左上角，再夹进工作区。
+        let swpos = crate::menu_layer::window_topleft(sub_place, sub_pivot, swsz, sr);
+        let geom = SubGeom {
+            menu: sub, size: swsz, pos: swpos,
+            base_pos: [swpos[0] - sub_slide.x, swpos[1] - sub_slide.y],
+            body_w: sub_w, max_h: sub_max_h, hint_h: sub_hint_capped,
+            pivot: sub_pivot, closed_at: None,
+        };
+        ctx.data_mut(|m| m.insert_temp(sub_rec_id, geom));
+        sub_paint = Some((geom, sub_open, sub_gate.visible));
+    } else {
+        d.submenu_rect = None;
+        // 子菜单收起：从上一帧的几何开始按 `menu_exit::FADE` 同一时长淡出。
+        if let Some(mut g) = sub_rec {
+            let at = *g.closed_at.get_or_insert_with(Instant::now);
+            let t = (at.elapsed().as_secs_f32() / sub_fade_secs).clamp(0.0, 1.0);
+            if t < 1.0 {
+                g.closed_at = Some(at);
+                ctx.data_mut(|m| m.insert_temp(sub_rec_id, g));
+                ctx.request_repaint_after(Duration::from_millis(16));
+                // 入场是 ease(p)，退场取它在 1-p 处的值 = 严格倒放；
+                // 顺便按同一个 pivot 把入场位移倒回去。
+                let a = anim::ease(1.0 - t);
+                let s = menu_slide(g.pivot, 1.0 - a);
+                g.pos = [g.base_pos[0] + s.x, g.base_pos[1] + s.y];
+                // 退场期间窗口保持可见，计数器已「显示过」，闸门不会再预热。
+                let gate = crate::popup::frame(ctx, "zf-submenu-window", true);
+                sub_paint = Some((g, a, gate.visible));
+            } else {
+                // 淡完彻底收起：闸门复位，下次展开重新预热、从头播放动画。
+                ctx.data_mut(|m| m.remove::<SubGeom>(sub_rec_id));
+                crate::popup::frame(ctx, "zf-submenu-window", false);
             }
         }
-        let mut sb = egui::ViewportBuilder::default()
-            .with_title(crate::menu_layer::SUB_TITLE)
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_maximized(false)
-            .with_maximize_button(false)
-            .with_minimize_button(false)
-            .with_close_button(false)
-            .with_inner_size([swsz[0], swsz[1]])
-            .with_min_inner_size([swsz[0], swsz[1]])
-            .with_max_inner_size([swsz[0], swsz[1]])
-            .with_position(swpos)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_active(false)
-            .with_visible(sub_gate.visible);
-        if let Some(icon) = crate::window_icon_cached() { sb = sb.with_icon(icon); }
-        let mut sub_content_h = 0.0_f32;
+    }
+    if let Some((g, alpha, gate_visible)) = sub_paint {
+        let live = d.submenu.is_some();
+        // 与根菜单同一套：区域裁剪只在隐藏帧装，尺寸对上才显示。
+        let sub_vis = menu_window_vis(ctx, crate::menu_layer::SUB_TITLE,
+            Id::new("zf-sub-region"), g.size, gate_visible);
+        let sb = menu_viewport_builder(
+            crate::menu_layer::SUB_TITLE, g.size, g.pos, sub_vis);
+        let mut sub_content_h = -1.0_f32;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("zf-submenu-window"), sb,
             |vctx, class| {
                 if class == egui::ViewportClass::Embedded { return; }
-                if !sub_gate.visible {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(d.base_theme.popup))
-                        .show(vctx, |ui| {
-                            ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO,
-                                                     d.base_theme.popup);
-                        });
-                    return;
-                }
+                vctx.set_style(ctx.style());
+                // 与根菜单同理：预热（隐藏）帧也画完整内容，实测内容高才能在
+                // 显示前收敛，圆角区域才会按最终高度装好；退场帧则是同一张
+                // 卡片按透明度收尾，不允许再响应输入。
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(if system_layer {
-                        Color32::TRANSPARENT } else { d.base_theme.popup }))
+                    .frame(egui::Frame::NONE)
                     .show(vctx, |ui| {
-                        let saved_override = d.input_override.clone();
-                        d.input_override = Some(vctx.clone());
-                        let saved_layer = d.menu_layer;
-                        d.menu_layer = true;
-                        let right = ui.max_rect().right() + 9.0;
-                        menu_frame(d.ctx, d.backdrop, d.backdrop_conf.clone(),
-                            ui, t, d.base_theme, sub_open, system_layer, false, None, None,
-                            |ui| {
-                                ui.set_width(sub_w);
-                                sub_content_h = menu_scroll_body(ui, sub_max_h, sub_hint_capped,
-                                    |ui| { menu_body(d, ui, sub, tree, right); });
-                            });
-                        d.menu_layer = saved_layer;
-                        d.input_override = saved_override;
+                        let saved_inert = d.inert;
+                        let saved_ghost = d.ghost;
+                        let saved_alpha = d.menu_alpha;
+                        let saved_sub = d.submenu;
+                        if !live {
+                            d.inert = true;
+                            d.ghost = true;
+                            d.submenu = None;
+                            d.submenu_request = None;
+                        }
+                        d.menu_alpha = alpha;
+                        sub_content_h = paint_menu_card(d, vctx, ui,
+                            crate::menu_layer::SUB_TITLE, Id::new("zf-sub-patch"),
+                            !sub_vis, t, g.menu, tree, alpha, g.body_w, g.max_h,
+                            g.hint_h);
+                        // 子菜单同理：不缩放（会和主窗口共用 background 层）。
+                        let _ = g.pivot;
+                        d.menu_alpha = saved_alpha;
+                        d.submenu = saved_sub;
+                        d.inert = saved_inert;
+                        d.ghost = saved_ghost;
                     });
             });
-        if sub_content_h > 1.0 {
-            menu_height_remember(d, sub, sub_content_h + POPUP_MARGIN * 2.0);
+        if live && sub_content_h > 1.0 {
+            menu_height_remember(d, g.menu, sub_content_h + POPUP_MARGIN * 2.0);
         }
-        let sc = egui::Rect::from_min_size(
-            egui::pos2(swpos[0], swpos[1]), egui::vec2(swsz[0], swsz[1]));
-        sub_card_screen = Some(sc);
-        d.submenu_rect = Some(sc);
-    } else {
-        d.submenu_rect = None;
+        if live {
+            let sc = egui::Rect::from_min_size(
+                egui::pos2(g.pos[0], g.pos[1]), egui::vec2(g.size[0], g.size[1]));
+            sub_card_screen = Some(sc);
+            d.submenu_rect = Some(sc);
+        }
     }
     d.submenu_request = None;
     d.submenu_close = false;
@@ -17139,31 +19198,70 @@ const NEW_TILE_COLS: usize = 4;
 // 格子宽 = 一列的「节距」：图标 23 + 文字最长约 55，再留一点边。早前按 84
 // 排，两列图标之间会空出 60pt，多数分组只有两项，看着像被拉开的两个孤岛。
 // 现在压到 56（图标间 33pt），菜单整体也跟着收窄。
+/// 格子内容保持原尺寸：用户要的是**菜单卡片变高**，不是把图标/文字/行距
+/// 一起拉伸。下面这些数字回到 54/56/16/2/23/12/5 的原值。
 const NEW_TILE_H: f32 = 54.0;
 const NEW_TILE_W: f32 = 56.0;
 /// 分组标题行高。标题是 10pt 小字，22 的高度让每组之间空出一道宽缝。
 const NEW_CAPTION_H: f32 = 16.0;
-/// 面板里竖向 item_spacing：格子间、标题与格子之间都用它。egui 默认 4，
-/// 叠上标题行后每两组之间等于空了近 30pt。
+/// 面板里竖向 item_spacing。
 const NEW_ROW_GAP: f32 = 2.0;
 /// 格子内「图标 + 文字」整块的高度：图标 23 + 间隙 5 + 文字 12。
 const NEW_ICON: f32 = 23.0;
 const NEW_LABEL_H: f32 = 12.0;
 const NEW_ICON_GAP: f32 = 5.0;
 const NEW_TILE_BLOCK_H: f32 = NEW_ICON + NEW_ICON_GAP + NEW_LABEL_H;
-/// 「新建」菜单（以及右侧添加面板）的**最大**高度。内容超出就滚动，
-/// 不再让菜单一直长到贴着屏幕边。两张面板共用同一个上限，尺寸始终一致。
-const NEW_PANEL_MAX_H: f32 = 720.0;
+/// 「新建」菜单最大高度占屏幕高度的百分比，设置页的大胶囊滑块调这个值。
+const MENU_HEIGHT_PCT_MIN: u8 = 35;
+const MENU_HEIGHT_PCT_MAX: u8 = 85;
 
-/// 菜单内容区的可用高度：上限 `NEW_PANEL_MAX_H`，并受屏幕余量约束，
-/// 再对齐到「标题 + 格子」整行，裁切边不会落在半行上。
-fn new_panel_max_h(d: &Draw) -> f32 {
-    let screen = d.ctx.screen_rect();
-    // 一整行的周期：标题 + 间距 + 格子 + 间距。裁剪边对齐到它，滚动时不会
-    // 露出半行格子。
+/// 菜单内容区的可用高度：按屏幕高度百分比封顶，再对齐到「标题 + 格子」
+/// 整行，裁切边不会落在半行上。内容比上限矮时按内容给，不硬撑到上限。
+///
+/// 高度按**内容需要**给（见 `new_menu_wanted_h`），不是拿历史实测值往下压：
+/// 滚动区的实测高度就是视口高度，用它当上限会让面板再也长不回去。
+fn new_menu_cap_h(d: &Draw) -> f32 {
+    new_menu_cap_h_in(d.ctx.screen_rect().height(), d.cfg.menu_max_height)
+}
+
+fn new_menu_cap_h_in(screen_h: f32, pct: u8) -> f32 {
     let row = NEW_CAPTION_H + NEW_ROW_GAP + NEW_TILE_H + NEW_ROW_GAP;
-    let raw = (screen.height() - 170.0).min(NEW_PANEL_MAX_H).max(row * 2.0);
-    (raw / row).floor().max(2.0) * row
+    let pct = pct.clamp(MENU_HEIGHT_PCT_MIN, MENU_HEIGHT_PCT_MAX) as f32 / 100.0;
+    ((screen_h * pct) / row).floor().max(2.0) * row
+}
+
+fn new_panel_max_h(d: &Draw) -> f32 {
+    let wanted = new_menu_wanted_h(d);
+    let cap = new_menu_cap_h(d);
+    let row = NEW_CAPTION_H + NEW_ROW_GAP + NEW_TILE_H + NEW_ROW_GAP;
+    (wanted.min(cap) / row).ceil().max(2.0) * row
+}
+
+/// 「新建」菜单内容需要的高度（不含卡片内边距）。
+///
+/// 容器行 + 每个分组的标题行与格子行 + 两条分隔线 + 底部「编辑菜单」一行。
+/// 自己算而不是读实测值，理由见 `new_panel_max_h`。
+fn new_menu_wanted_h(d: &Draw) -> f32 {
+    // 编辑态用的是编辑器里的临时条目，浏览态用已提交的菜单表。
+    match &d.new_menu_editor {
+        Some(ed) => new_items_wanted_h(&ed.items),
+        None => new_items_wanted_h(&d.new_menu),
+    }
+}
+
+fn new_items_wanted_h(items: &[crate::newitem::MenuEntry]) -> f32 {
+    let rows = |n: usize| n.div_ceil(NEW_TILE_COLS) as f32;
+    let mut h = 0.0_f32;
+    let containers = crate::newitem::containers().len();
+    if containers > 0 {
+        h += rows(containers) * (NEW_TILE_H + NEW_ROW_GAP);
+        h += MENU_SEP_H;
+    }
+    for (_, tiles) in tile_runs(items) {
+        h += NEW_CAPTION_H + NEW_ROW_GAP;
+        h += rows(tiles.len()) * (NEW_TILE_H + NEW_ROW_GAP);
+    }
+    h + MENU_SEP_H + POPUP_ITEM_H
 }
 
 /// 格子面板里的一个格子。`idx` 是它在条目数组里的下标（编辑 / 挑选态用来
@@ -17281,7 +19379,7 @@ const RADIAL_MAX_RINGS: usize = 3;
 /// 每个类型的卡片尺寸。
 const RADIAL_CARD: egui::Vec2 = egui::vec2(56.0, 52.0);
 /// 轮盘展开时长。整组从圆心撑开，卡片再错峰跟进。
-const RADIAL_OPEN_SECS: f32 = 0.26;
+const RADIAL_OPEN_SECS: f32 = 0.15;
 
 /// 把「分组 → 类型」铺成若干圈，左右交替。
 ///
@@ -17586,7 +19684,7 @@ fn new_tile_grid(d: &mut Draw, ui: &mut Ui, tiles: &[Tile], key: &str, mut mode:
                 }
                 // 刚设成默认：一次性脉冲。token 用当前默认 key，换默认会重播。
                 if is_default && !d.ghost {
-                    let pulse = anim::pulse(d.ctx, "zf-default-pulse", tile.spec.key.as_str(), 0.18);
+                    let pulse = anim::pulse(d.ctx, "zf-default-pulse", tile.spec.key.as_str(), anim::NORMAL);
                     if pulse < 1.0 {
                         p.rect_stroke(slot.shrink(1.0), CornerRadius::same(6),
                                       Stroke::new(2.0_f32,
@@ -17802,7 +19900,7 @@ fn new_menu_picker(d: &mut Draw, ed: &mut crate::app::NewMenuEditor, mr: Rect) {
         .order(egui::Order::Tooltip)
         .constrain(true)
         .show(dctx, |ui| {
-            menu_frame(dctx, bd, d.backdrop_conf.clone(), ui, t, bt, open, false, false, None, None, |ui| {
+            menu_frame(dctx, bd, d.backdrop_conf.clone(), ui, t, bt, open, false, false, false, false, None, None, |ui| {
                 ui.set_width(inner_w);
                 let (hr, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), NEW_CAPTION_H), Sense::hover());
@@ -18137,6 +20235,41 @@ mod click_timing_tests {
         assert!(double_click_within_interval(0.359, 360));
         assert!(!double_click_within_interval(0.360, 360));
     }
+
+    #[test]
+    fn click_chain_absorbs_the_whole_burst() {
+        let mut p = PressState::default();
+        let at = Pos2::new(100.0, 40.0);
+        p.spend_click_chain(at, 10.0, 0.36);
+        // 三击的后两下：同一点、都在窗口内，全部归入同一次手势。
+        assert!(p.note_chain_release(Some(at), 10.2));
+        assert!(p.note_chain_release(Some(at), 10.4));
+        // 停手超过窗口之后恢复正常双击判定。
+        assert!(!p.note_chain_release(Some(at), 11.0));
+        assert!(!p.note_chain_release(Some(at), 11.1));
+    }
+
+    #[test]
+    fn click_chain_breaks_on_movement() {
+        let mut p = PressState::default();
+        let at = Pos2::new(100.0, 40.0);
+        p.spend_click_chain(at, 10.0, 0.36);
+        // 换了位置就不再是「同一次连点」，守卫立刻作废。
+        assert!(!p.note_chain_release(Some(Pos2::new(140.0, 40.0)), 10.1));
+        assert!(p.chain_guard.is_none());
+        assert!(!p.note_chain_release(Some(at), 10.2));
+    }
+
+    #[test]
+    fn click_chain_expires_without_any_release() {
+        let mut p = PressState::default();
+        let at = Pos2::new(100.0, 40.0);
+        p.spend_click_chain(at, 10.0, 0.36);
+        p.drop_expired_chain(10.3);
+        assert!(p.chain_guard.is_some());
+        p.drop_expired_chain(10.4);
+        assert!(p.chain_guard.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -18153,6 +20286,71 @@ mod nav_order_tests {
         assert!(nav_is_drive_child(&drive));
         assert!(nav_pc_node_before(&drive, false));
         assert!(!nav_pc_node_before(&drive, true));
+    }
+}
+
+#[cfg(test)]
+mod menu_anim_tests {
+    use super::*;
+
+    fn frame(ctx: &Context, t: f64, f: impl FnOnce(&Context) -> f32) -> f32 {
+        let mut out = 0.0;
+        let mut f = Some(f);
+        let input = egui::RawInput { time: Some(t), ..Default::default() };
+        let _ = ctx.run(input, |c| {
+            if let Some(g) = f.take() { out = g(c); }
+        });
+        out
+    }
+
+    /// 入场必须是「0 → 1 的连续变化」：预热延迟期间是 0，之后逐帧爬升，
+    /// 到点收敛到 1。停在 0 就再也不动的写法会让卡片（跟着透明度淡）消失。
+    #[test]
+    fn reveal_ramps_from_zero_and_settles_at_one() {
+        let ctx = Context::default();
+        let secs = 0.2_f32;
+        let first = frame(&ctx, 0.0, |c| anim::enter(c, "k", 0.0, secs));
+        assert!(first < 0.02, "第一帧必须还没开始: {first}");
+        let mid = frame(&ctx, secs as f64 * 0.5,
+                        |c| anim::enter(c, "k", 0.0, secs));
+        assert!(mid > 0.4 && mid < 0.98, "半程必须还在淡入: {mid}");
+        let end = frame(&ctx, secs as f64 + 0.05,
+                        |c| anim::enter(c, "k", 0.0, secs));
+        assert!((end - 1.0).abs() < 0.001, "到时必须全亮: {end}");
+    }
+
+    /// 冷启动时窗口要隐藏预热两帧：这两帧绝不能把动画时钟跑掉。
+    #[test]
+    fn reveal_waits_for_the_visible_frame() {
+        let ctx = Context::default();
+        let key = "cold-start-menu";
+        assert_eq!(frame(&ctx, 10.0, |c| menu_reveal(c, key, None)), 0.0);
+        let first = frame(&ctx, 10.0, |c| menu_reveal(c, key, Some(Instant::now())));
+        assert!(first < 0.02, "窗口亮出来的第一帧才从 0 开始: {first}");
+        let mid = frame(&ctx, 10.1, |c| menu_reveal(c, key, Some(Instant::now())));
+        assert!(mid > 0.4 && mid < 0.98, "第二帧必须已经进入动画: {mid}");
+    }
+
+    /// 新建菜单上限按屏幕比例算，旧配置传 0 时也落在合法下限。
+    #[test]
+    fn new_menu_cap_follows_screen_percentage() {
+        let row = NEW_CAPTION_H + NEW_ROW_GAP + NEW_TILE_H + NEW_ROW_GAP;
+        let cap = new_menu_cap_h_in(1000.0, 55);
+        assert!(cap <= 550.0 && cap > 500.0, "55% 应约 518: {cap}");
+        assert_eq!(cap % row, 0.0, "裁切边要对齐整行");
+        assert_eq!(new_menu_cap_h_in(1000.0, 0),
+                   new_menu_cap_h_in(1000.0, MENU_HEIGHT_PCT_MIN));
+    }
+
+    /// 卡片底色自己也要淡：只淡文字时，卡片本体在入场第一帧就是不透明色块。
+    #[test]
+    fn card_fill_fades_with_the_animation() {
+        for t in [Theme::dark(), Theme::light()] {
+            assert_eq!(menu_card_fill(t, 1.0).a(), 255, "终态必须不透明");
+            assert_eq!(menu_card_fill(t, 0.0).a(), 0, "起点必须全透明");
+            let mid = menu_card_fill(t, 0.5).a();
+            assert!(mid > 60 && mid < 200, "半程应介于两者之间: {mid}");
+        }
     }
 }
 
@@ -18338,8 +20536,8 @@ mod preview_anim_tests {
         let born = Instant::now();
         // 刚打开：完全透明，之后单调上升
         assert!(preview_alpha(born, None, born) < 0.01);
-        let mid = preview_alpha(born, None, born + Duration::from_millis(90));
-        let late = preview_alpha(born, None, born + Duration::from_millis(170));
+        let mid = preview_alpha(born, None, born + Duration::from_millis(60));
+        let late = preview_alpha(born, None, born + Duration::from_millis(110));
         assert!(mid > 0.05 && mid < 0.95, "{mid}");
         assert!(late > mid);
         // 入场结束：完全不透明
@@ -18472,6 +20670,25 @@ fn menu_item(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon, shortcut: &
     menu_item_impl(d, ui, label, icon, None, None, shortcut, enabled, action);
 }
 
+/// 菜单层里的「点中了」判定。三条路取并集，别处不要再各写一套：
+///
+/// * egui 自己的 `clicked()`——不绕过 `clicks_blocked` 等模态门控；
+/// * 全局 release + 命中矩形（合成点击序列里 raw-input 常常没有 release）；
+/// * 独立菜单窗口的 `direct`：物理光标要按那个窗口的坐标系读，用
+///   `input_override` 指向的菜单 Context，坐标仍是主窗口客户区点。
+///
+/// 前景 `Area` 的 `interact` 在部分事件序列里既拿不到 `clicked()` 也拿不到
+/// `origin_ok`，只按任何一种判都会出现「看得见点不动」。
+fn menu_hit(d: &Draw, ui: &Ui, r: Rect, resp: &Response) -> bool {
+    if d.ghost || d.inert { return false; }
+    let direct = d.menu_layer && input_ctx(d).input(|i| {
+        i.pointer.primary_released()
+            && i.pointer.latest_pos().is_some_and(|q| r.contains(q))
+    });
+    // 被更高层（子菜单）盖住时不得响应：released/direct 都绕过遮挡判定。
+    resp.clicked() || (layer_topmost(ui, r) && (released_r(d, resp) || direct))
+}
+
 /// 菜单行，可带真实应用图标（系统 Shell 动词用）。
 /// `tex` 有值时画纹理，否则退回单色 `icon`。
 fn menu_item_tex(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon,
@@ -18533,20 +20750,7 @@ fn menu_item_impl(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon,
     }
     // A ghost is a picture, not a control: no clicks, no submenu requests.
     if d.ghost { return; }
-    // 菜单层里的 raw-input 判定在部分合成点击序列下会拿不到 release；
-    // egui 自己的 clicked() 作为兜底，不绕过 clicks_blocked 等模态门控。
-    // 前景 Area 的 interact 在部分事件序列里既拿不到 clicked() 也拿不到
-    // origin_ok，菜单项会变成「看得见点不动」。命中矩形 + 本帧 release 是
-    // 最直接的判据；outside 分支用互斥矩形负责关闭，不会重复消费。
-    // 菜单层是独立 viewport，物理光标要按那个窗口的坐标系读；这里直接用
-    // input_override 指向的菜单 Context，坐标仍是主窗口客户区点。
-    let direct = d.menu_layer && input_ctx(d).input(|i| {
-        i.pointer.primary_released()
-            && i.pointer.latest_pos().is_some_and(|q| r.contains(q))
-    });
-    // 被更高层（子菜单）盖住时不得响应：released/direct 都绕过遮挡判定。
-    if !enabled || !(resp.clicked()
-        || (layer_topmost(ui, r) && (released_r(d, &resp) || direct))) {
+    if !enabled || !menu_hit(d, ui, r, &resp) {
         return;
     }
     if let Action::ShowMenu { menu, .. } = &action {
@@ -18838,7 +21042,7 @@ fn menu_sub_item(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon, sub: Me
 }
 
 fn menu_sep(d: &Draw, ui: &mut Ui, t: Theme) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), MENU_SEP_H), Sense::hover());
     ui.painter().line_segment(
         [egui::pos2(r.left() + 8.0, r.center().y), egui::pos2(r.right() - 8.0, r.center().y)],
         Stroke::new(1.0_f32, anim::dim(t.border, d.menu_alpha)),
@@ -18867,11 +21071,13 @@ fn menu_body(d: &mut Draw, ui: &mut Ui, menu: MenuId, tree: &Node, right: f32) {
                             let action = match item.command.as_str() {
                                 "open:tasks" => Action::NewTab { leaf, path: Some(zenfile_core::model::tasks_path()) },
                                 "open:settings" => Action::OpenSettings,
+                                "recovery:open" => Action::OpenRecovery,
                                 _ => continue,
                             };
                             let icon = match item.icon.as_str() {
                                 "apps" => MonoIcon::Apps, "settings" => MonoIcon::Settings,
-                                "refresh" => MonoIcon::Refresh, _ => MonoIcon::Grid,
+                                "refresh" => MonoIcon::Refresh, "history" => MonoIcon::Clock,
+                                _ => MonoIcon::Grid,
                             };
                             menu_item(d, ui, &item.label, icon, "", true, action);
                         }
@@ -18930,7 +21136,7 @@ fn menu_body(d: &mut Draw, ui: &mut Ui, menu: MenuId, tree: &Node, right: f32) {
         MenuId::Sort => draw_sort_menu(d, ui, tree, t),
         MenuId::SubSort => draw_sort_menu(d, ui, tree, t),
         MenuId::ColumnHeader => {
-            let cfg = d.cfg.columns.clamped();
+            let cfg = d.active_columns.clamped();
             let plan = d.menu_cfg.plan("列头右键");
             let mut drawn_any = false;
             for key in &plan {
@@ -19488,36 +21694,166 @@ fn menu_body(d: &mut Draw, ui: &mut Ui, menu: MenuId, tree: &Node, right: f32) {
 }
 
 /// 「查看」菜单（View / SubView 共用）：按 menu_cfg 的「查看菜单」顺序与显隐渲染。
-fn draw_view_menu(d: &mut Draw, ui: &mut Ui, tree: &Node, t: Theme, _right: f32) {
-    let leaf = d.active_leaf;
-    let cur = tree.pane(leaf).map(|p| p.tab().view_mode);
-    let plan = d.menu_cfg.plan("查看菜单");
-    let mut drawn_any = false;
-    for key in &plan {
-        let key: &str = key;
-        if drawn_any && key == "vw_hidden" { menu_sep(d, ui, t); }
-        let mode = match key {
-            "vw_xlarge" => Some(ViewMode::ExtraLarge),
-            "vw_large" => Some(ViewMode::Large),
-            "vw_medium" => Some(ViewMode::Medium),
-            "vw_small" => Some(ViewMode::Small),
-            "vw_list" => Some(ViewMode::List),
-            "vw_details" => Some(ViewMode::Details),
-            "vw_tiles" => Some(ViewMode::Tiles),
-            "vw_content" => Some(ViewMode::Content),
-            _ => None,
-        };
-        if let Some(m) = mode {
-            let sc = if cur == Some(m) { MENU_CHECK } else { "" };
-            menu_item(d, ui, m.label(), MonoIcon::View, sc, true, Action::SetViewMode(m));
-        } else {
-            match key {
-                "vw_hidden" => menu_item(d, ui, "显示隐藏的项目", MonoIcon::Filter, "", true, Action::ToggleHidden),
-                "vw_preview" => menu_item(d, ui, "预览窗格", MonoIcon::PanelRight, "", true, Action::TogglePreview),
-                _ => {}
+/// 「查看」菜单的一格：图标居中 + 布局名。
+const VIEW_CELL_W: f32 = 74.0;
+const VIEW_CELL_H: f32 = 52.0;
+const VIEW_COLS: usize = 3;
+
+/// 视图模式的缩略图：直接画出**这个布局长什么样**（2×2 大格 / 4×3 中格 /
+/// 列表的三行短横 / 详细信息的列 / 平铺的格子 + 文字条 / 内容的大图标 +
+/// 两行说明）。八种模式共用一个通用图标等于没标，所以这里按模式现画。
+fn view_mode_glyph(p: &Painter, r: Rect, color: Color32, mode: ViewMode) {
+    let stroke = Stroke::new(1.2_f32, color);
+    // 网格类：cols×rows 的小方块，格子越大数量越少——和真实布局一致。
+    let grid = |cols: usize, rows: usize, pad: f32, round: f32| {
+        let gap = pad;
+        let w = (r.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+        let h = (r.height() - gap * (rows as f32 - 1.0)) / rows as f32;
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let cell = Rect::from_min_size(
+                    egui::pos2(r.left() + cx as f32 * (w + gap),
+                               r.top() + cy as f32 * (h + gap)),
+                    egui::vec2(w, h));
+                p.rect_filled(cell, CornerRadius::same(round as u8), color);
             }
         }
-        drawn_any = true;
+    };
+    // 行式：左边一个小方块 + 右边一到两条细横线。
+    let rows = |n: usize, lines: usize, square: f32| {
+        let step = r.height() / n as f32;
+        for i in 0..n {
+            let y = r.top() + step * (i as f32 + 0.5);
+            let sq = Rect::from_center_size(
+                egui::pos2(r.left() + square * 0.5, y), egui::vec2(square, square));
+            p.rect_filled(sq, CornerRadius::same(1), color);
+            for l in 0..lines {
+                let ly = y + (l as f32 - (lines as f32 - 1.0) * 0.5) * 3.4;
+                let x0 = r.left() + square + 3.0 + if l > 0 { 8.0 } else { 0.0 };
+                p.line_segment([egui::pos2(x0, ly), egui::pos2(r.right(), ly)], stroke);
+            }
+        }
+    };
+    match mode {
+        ViewMode::ExtraLarge => grid(2, 2, 2.0, 2.0),
+        ViewMode::Large => grid(3, 2, 1.8, 2.0),
+        ViewMode::Medium => grid(4, 3, 1.6, 1.0),
+        ViewMode::Small => grid(5, 4, 1.4, 1.0),
+        ViewMode::List => rows(3, 1, 5.0),
+        ViewMode::Details => rows(3, 2, 5.0),
+        ViewMode::Tiles => {
+            // 平铺：两列「图标 + 文字条」。
+            for i in 0..2 {
+                let cx = r.left() + r.width() * (0.25 + 0.5 * i as f32);
+                p.rect_filled(Rect::from_center_size(
+                    egui::pos2(cx, r.top() + r.height() * 0.36),
+                    egui::vec2(9.0, 9.0)), CornerRadius::same(2), color);
+                p.rect_filled(Rect::from_min_size(
+                    egui::pos2(cx - 7.0, r.top() + r.height() * 0.72),
+                    egui::vec2(14.0, 2.0)), CornerRadius::same(1), color);
+            }
+        }
+        ViewMode::Content => {
+            // 内容：左边大图标 + 右边两行文字。
+            p.rect_filled(Rect::from_center_size(
+                egui::pos2(r.left() + 7.0, r.center().y),
+                egui::vec2(12.0, 12.0)), CornerRadius::same(2), color);
+            for l in 0..2 {
+                let y = r.center().y + (l as f32 - 0.5) * 4.5;
+                p.line_segment([egui::pos2(r.left() + 16.0, y),
+                                egui::pos2(r.right(), y)], stroke);
+            }
+        }
+    }
+}
+
+/// 「查看」菜单：八种布局排成一行三格的网格（图标就是布局缩略图），
+/// 与下面三个开关（显示隐藏 / 显示受保护 / 预览窗格）用分隔线分开。
+fn draw_view_menu(d: &mut Draw, ui: &mut Ui, tree: &Node, t: Theme, _right: f32) {
+    let leaf = d.active_leaf;
+    let tab = tree.pane(leaf).map(|p| p.tab());
+    let cur = tab.map(|x| x.view_mode);
+    let plan = d.menu_cfg.plan("查看菜单");
+
+    let mut modes: Vec<ViewMode> = Vec::new();
+    let mut toggles: Vec<&'static str> = Vec::new();
+    for key in &plan {
+        match *key {
+            "vw_xlarge" => modes.push(ViewMode::ExtraLarge),
+            "vw_large" => modes.push(ViewMode::Large),
+            "vw_medium" => modes.push(ViewMode::Medium),
+            "vw_small" => modes.push(ViewMode::Small),
+            "vw_list" => modes.push(ViewMode::List),
+            "vw_details" => modes.push(ViewMode::Details),
+            "vw_tiles" => modes.push(ViewMode::Tiles),
+            "vw_content" => modes.push(ViewMode::Content),
+            "vw_hidden" => toggles.push("vw_hidden"),
+            "vw_protected" => toggles.push("vw_protected"),
+            "vw_preview" => toggles.push("vw_preview"),
+            _ => {}
+        }
+    }
+
+    if !modes.is_empty() {
+        view_mode_grid(d, ui, t, &modes, cur);
+    }
+    if !toggles.is_empty() {
+        if !modes.is_empty() { menu_sep(d, ui, t); }
+        for key in toggles {
+            match key {
+                "vw_hidden" => menu_item(
+                    d, ui, "显示隐藏的项目",
+                    if tab.map(|x| x.show_hidden).unwrap_or(false) { MonoIcon::Eye } else { MonoIcon::EyeOff },
+                    "", true, Action::ToggleHidden),
+                "vw_protected" => menu_item(
+                    d, ui, "显示受保护的隐藏文件", MonoIcon::Shield, "", true,
+                    Action::ToggleProtected),
+                _ => menu_item(d, ui, "预览窗格", MonoIcon::PanelRight, "", true,
+                               Action::TogglePreview),
+            }
+        }
+    }
+}
+
+/// 视图网格：一行 `VIEW_COLS` 格，当前布局用 accent 边框 + accent 文字标出。
+fn view_mode_grid(d: &mut Draw, ui: &mut Ui, t: Theme, modes: &[ViewMode],
+                  cur: Option<ViewMode>) {
+    let a = d.menu_alpha;
+    let p_owned = ui.painter().clone();
+    let p = &p_owned;
+    for (ri, chunk) in modes.chunks(VIEW_COLS).enumerate() {
+        let (band, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), VIEW_CELL_H), Sense::hover());
+        let cw = band.width() / VIEW_COLS as f32;
+        for (i, m) in chunk.iter().enumerate() {
+            let r = Rect::from_min_size(
+                egui::pos2(band.left() + cw * i as f32 + 2.0, band.top()),
+                egui::vec2(cw - 4.0, VIEW_CELL_H - 3.0));
+            let resp = ui.interact(r, ui.id().with(("zf-vw-cell", ri, i)), Sense::click());
+            let on = cur == Some(*m);
+            let hv = if d.ghost { 0.0 } else {
+                anim::fade(d.ctx, ("zf-vw-h", m.label()), resp.hovered() && !on, anim::HOVER)
+            };
+            let selected = if on { 1.0 } else { hv * 0.6 };
+            if selected > 0.001 {
+                p.rect_filled(r, CornerRadius::same(6),
+                              anim::dim(anim::mix(t.popup_hover, t.row_selected, 0.5 * selected), a * selected));
+                p.rect_stroke(r, CornerRadius::same(6),
+                              Stroke::new(1.0_f32, anim::dim(t.accent, a * selected)),
+                              egui::StrokeKind::Inside);
+            }
+            let fg = if on { t.accent } else { t.text_sub };
+            // 图标区：格子上方 26pt；文字贴在底部。
+            let gr = Rect::from_center_size(
+                egui::pos2(r.center().x, r.top() + 17.0), egui::vec2(26.0, 16.0));
+            view_mode_glyph(p, gr, anim::dim(fg, a), *m);
+            text(p, egui::pos2(r.center().x, r.bottom() - 11.0), Align2::CENTER_CENTER,
+                 &fit(p, m.label(), 11.0, r.width() - 4.0), 11.0,
+                 anim::dim(if on { t.text } else { t.text_sub }, a));
+            if menu_hit(d, ui, r, &resp) {
+                emit(d, Action::SetViewMode(*m));
+            }
+        }
     }
 }
 
@@ -19549,16 +21885,15 @@ fn draw_sort_menu(d: &mut Draw, ui: &mut Ui, tree: &Node, t: Theme) {
 
 /// 命令栏「更多」下拉（MenuId::More）。
 fn draw_more_menu(d: &mut Draw, ui: &mut Ui, t: Theme, leaf: u64) {
-    let _ = t;
+    let _ = (t, leaf);
     let plan = d.menu_cfg.plan("更多下拉");
     for key in &plan {
         match *key {
             "more_newwin" => menu_item(d, ui, "新建窗口", MonoIcon::Open, "", true, Action::NewWindow { path: None }),
-            "more_undo" => menu_item(d, ui, "撤销 / 重做占位", MonoIcon::More, "", false, Action::CloseMenu),
-            "more_copy_path" => menu_item(d, ui, "复制路径", MonoIcon::Link, "", true, Action::CopyPath { leaf }),
-            "more_hidden" => menu_item(d, ui, "显示隐藏的项目", MonoIcon::Filter, "", true, Action::ToggleHidden),
             "more_ops" => menu_item(d, ui, "文件操作", MonoIcon::HardDrive, "", true, Action::ToggleOperations),
             "more_settings" => menu_item_sc(d, ui, "设置", MonoIcon::Settings, Cmd::OpenSettings, true, Action::OpenSettings),
+            // 已合并/删除的旧键（更多里不再重复别的菜单已有的功能）：
+            // more_undo / more_copy_path / more_hidden / more_protected。
             _ => {}
         }
     }
@@ -19648,6 +21983,46 @@ mod settings_layout_tests {
         assert_eq!(rects.len(), 4);
         assert!((h - (44.0 + body + 10.0)).abs() < 0.01,
                 "实际高度 {h}，期望 {}", 44.0 + body + 10.0);
+    }
+
+    /// 「曲线」页 = 6 条曲线 + 恢复默认 + 保底说明 + 归一化说明，共 9 行，
+    /// 每行各占一列，正好排成 3 行 3 列。分组高度必须等于逐行量出来的高度，
+    /// 否则外层滚动区的长度与实际内容对不上（滚不到底 / 底部留白）。
+    #[test]
+    fn chart_group_fits_a_three_by_three_grid() {
+        let p = painter();
+        let rows = || {
+            let mut rows: Vec<SetRow> = crate::opchart::Series::ALL.iter()
+                .map(|s| SetRow::Series { idx: s.index() as u8 })
+                .collect();
+            rows.push(info());
+            rows.push(info());
+            rows.push(info());
+            rows
+        };
+        let g = SetGroup::new("文件操作窗曲线", "选择指标与配色", MonoIcon::Spark, rows());
+        let h = g.height(3, 700.0, 900.0, &p);
+        let (rects, body) = layout_rows(&rows(), 3, 0.0, 0.0, 900.0, 8.0, 700.0, &p);
+        assert_eq!(rects.len(), 9);
+        // 3 行 × 54 高 + 2 × 8 行距。
+        assert!((body - 178.0).abs() < 0.01, "内容高度 {body}");
+        assert!((h - (44.0 + body + 10.0)).abs() < 0.01, "分组高度 {h}");
+    }
+
+    /// 曲线行必须和 Toggle 行同高同列：混排时栅格才对得齐。
+    #[test]
+    fn series_rows_are_single_column_toggle_height() {
+        let p = painter();
+        for s in crate::opchart::Series::ALL {
+            let row = SetRow::Series { idx: s.index() as u8 };
+            assert!(!row.full_width());
+            assert_eq!(row.span(3, 280.0, 8.0, &p), 1);
+            assert_eq!(row.height(), 54.0);
+            // 设置搜索要能按「速度」「硬盘读取」这类词命中。
+            let (label, hint) = row.search_text();
+            assert_eq!(label, s.label());
+            assert_eq!(hint, s.hint());
+        }
     }
 
     /// 五种材质的预览参数必须两两不同，否则设置页又会出现几张一样的纯色块。
@@ -19974,16 +22349,104 @@ mod crumb_fade_tests {
 mod shell_settings_tests {
     use super::*;
 
+    /// 不带插件的版次没有「插件」「系统集成」「索引」三个分区，它们的常量是
+    /// `usize::MAX` 占位，索引分区表会 panic，所以这条测试只在带插件的版次跑。
+    #[cfg(feature = "plugins")]
     #[test]
     fn menu_and_integration_sections_are_registered() {
-        // 右键菜单自定义独立成「菜单」分区，排在「系统」之前。
-        assert_eq!(SETTINGS_SECTIONS.len(), 9);
-        assert_eq!(SETTINGS_SECTIONS[5].0, "菜单");
+        // 右键菜单自定义独立成「菜单」分区，排在「系统」之前；
+        // 「曲线」插在「个性化」之后，其后的分区整体后移一位。
+        #[cfg(feature = "shell")]
+        assert_eq!(SETTINGS_SECTIONS.len(), 12);
+        #[cfg(not(feature = "shell"))]
+        assert_eq!(SETTINGS_SECTIONS.len(), 11);
+        assert_eq!(SETTINGS_SECTIONS[SEC_LOOK].0, "个性化");
+        assert_eq!(SETTINGS_SECTIONS[SEC_CHART].0, "曲线");
+        assert!(matches!(SETTINGS_SECTIONS[SEC_CHART].1, MonoIcon::Spark));
+        assert_eq!(SETTINGS_SECTIONS[SEC_MENU].0, "菜单");
         assert_eq!(SETTINGS_SECTIONS[SEC_SYSTEM].0, "系统");
         assert_eq!(SETTINGS_SECTIONS[SEC_INTEGRATION].0, "系统集成");
         assert!(matches!(SETTINGS_SECTIONS[SEC_INTEGRATION].1, MonoIcon::Link));
         assert_eq!(SETTINGS_SECTIONS[SEC_CLOUD].0, "云盘账号");
         assert!(matches!(SETTINGS_SECTIONS[SEC_CLOUD].1, MonoIcon::Cloud));
+        // 「索引」紧跟「云盘账号」；max 版次最后再多一个「外壳」。
+        assert_eq!(SETTINGS_SECTIONS[SEC_INDEX].0, "索引");
+        assert!(matches!(SETTINGS_SECTIONS[SEC_INDEX].1, MonoIcon::Search));
+        #[cfg(feature = "shell")]
+        {
+            assert_eq!(SETTINGS_SECTIONS[SEC_SHELL].0, "外壳");
+            assert_eq!(SEC_SHELL, SETTINGS_SECTIONS.len() - 1, "「外壳」必须排在最后");
+        }
+        #[cfg(not(feature = "shell"))]
+        assert_eq!(SEC_INDEX, SETTINGS_SECTIONS.len() - 1, "「索引」必须排在最后");
+        // 每个 SEC_* 常量必须正好等于它在表里的位置：导航栏、面包屑、右键菜单
+        // 全部按这些常量取分区，任何一个写错都会跳到别的分区去。
+        #[cfg(feature = "shell")]
+        let order = [SEC_GENERAL, SEC_LOOK, SEC_CHART, SEC_PLUGINS, SEC_LAYOUT,
+                     SEC_SHORTCUTS, SEC_MENU, SEC_SYSTEM, SEC_INTEGRATION, SEC_CLOUD,
+                     SEC_INDEX, SEC_SHELL];
+        #[cfg(not(feature = "shell"))]
+        let order = [SEC_GENERAL, SEC_LOOK, SEC_CHART, SEC_PLUGINS, SEC_LAYOUT,
+                     SEC_SHORTCUTS, SEC_MENU, SEC_SYSTEM, SEC_INTEGRATION, SEC_CLOUD,
+                     SEC_INDEX];
+        for (pos, sec) in order.iter().enumerate() {
+            assert_eq!(*sec, pos, "SEC_* 常量与分区表顺序不一致（下标 {pos}）");
+        }
+    }
+
+    /// 分区栏里的分割线必须落在「第一条插件新增分区」之前，且分割线左右两侧
+    /// 的分区归属正确 —— 挪动分区顺序时最容易把它挪到软件自带分区中间去。
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn settings_plugin_divider_sits_before_the_first_plugin_added_section() {
+        // 「插件新增」的是云盘账号、索引，以及 max 独有的一节「外壳」。
+        assert_eq!(SETTINGS_PLUGIN_ADDED_FROM, SEC_CLOUD);
+        assert_eq!(SETTINGS_SECTIONS[SETTINGS_PLUGIN_ADDED_FROM].0, "云盘账号");
+        assert_eq!(SETTINGS_PLUGIN_ADDED_FROM + 1, SEC_INDEX);
+        #[cfg(feature = "shell")]
+        const PLUGIN_ADDED: [&str; 3] = ["云盘账号", "索引", "外壳"];
+        #[cfg(not(feature = "shell"))]
+        const PLUGIN_ADDED: [&str; 2] = ["云盘账号", "索引"];
+        for (i, (label, _, _)) in SETTINGS_SECTIONS.iter().enumerate() {
+            if i >= SETTINGS_PLUGIN_ADDED_FROM {
+                assert!(PLUGIN_ADDED.contains(label),
+                        "「{label}」在分割线右侧却不是插件新增分区");
+            } else {
+                assert!(!PLUGIN_ADDED.contains(label),
+                        "插件新增分区「{label}」跑到分割线左侧了");
+            }
+        }
+    }
+
+    /// 分区下标重排过一次，`sec == 2` 从「插件」静默变成「曲线」：插件面包屑
+    /// 挂到了曲线页，插件页反而丢了面包屑和标题。常量表救不了裸数字，所以这里
+    /// 直接扫源码把它焊死——任何按分区号做的比较/取表都必须走 `SEC_*`。
+    #[test]
+    fn section_offsets_are_never_compared_as_bare_numbers() {
+        let sep = format!("{}{}", " ==", " ");
+        let mut bad: Vec<String> = Vec::new();
+        for (file, src) in [("ui.rs", include_str!("ui.rs")), ("app.rs", include_str!("app.rs"))] {
+            for (i, line) in src.lines().enumerate() {
+                // 注释里的举例不算（`// 使 sec == SEC_PLUGINS 恒 false`）。
+                let code = line.split("//").next().unwrap_or(line);
+                let needles = [format!("sec{sep}"), format!("settings_section{sep}")];
+                for needle in needles {
+                    if let Some(pos) = code.find(&needle) {
+                        let tail = code[pos + needle.len()..].trim_start();
+                        if tail.starts_with(|c: char| c.is_ascii_digit()) {
+                            bad.push(format!("{file}:{}: {}", i + 1, line.trim()));
+                        }
+                    }
+                }
+                if let Some(pos) = code.find("SETTINGS_SECTIONS[") {
+                    let tail = &code[pos + "SETTINGS_SECTIONS[".len()..];
+                    if tail.starts_with(|c: char| c.is_ascii_digit()) {
+                        bad.push(format!("{file}:{}: {}", i + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "分区下标必须走 SEC_* 常量，禁止裸数字：{bad:#?}");
     }
 
     #[test]
@@ -20458,47 +22921,24 @@ mod marquee_start_tests {
     #[test]
     fn blank_space_inside_body_starts_a_marquee() {
         assert!(marquee_may_start(
-            egui::pos2(400.0, 300.0), body(), false, false, false, false, false, None, |_| false));
+            egui::pos2(400.0, 300.0), body(), false, false, false));
     }
 
     /// 分界条上按下是「调整尺寸」，不能再起一个选择框——两套手势都读 raw input。
     #[test]
     fn sash_blocks_the_marquee() {
         assert!(!marquee_may_start(
-            egui::pos2(400.0, 300.0), body(), false, true, false, false, false, None, |_| false));
-    }
-
-    #[test]
-    fn window_resize_edge_blocks_the_marquee() {
-        let mut queried = None;
-        assert!(!marquee_may_start(
-            egui::pos2(799.0, 300.0), body(), false, false, false, false, false,
-            Some((1487, 500)), |p| { queried = Some(p); true }));
-        assert_eq!(queried, Some((1487, 500)), "必须查询物理按下原点，而不是帧末光标");
-    }
-
-    #[test]
-    fn owned_resize_blocks_later_frames_without_rechecking_geometry() {
-        assert!(!marquee_may_start(
-            egui::pos2(400.0, 300.0), body(), false, false, false, false, true,
-            Some((1487, 500)), |_| panic!("已由缩放接管后不应再查询边缘")));
-    }
-
-    #[test]
-    fn blocked_resize_never_queries_the_edge() {
-        assert!(marquee_may_start(
-            egui::pos2(799.0, 300.0), body(), false, false, false, true, false,
-            Some((1487, 500)), |_| panic!("最大化/弹层期间不应查询缩放边缘")));
+            egui::pos2(400.0, 300.0), body(), false, true, false));
     }
 
     #[test]
     fn item_and_menu_also_block_it() {
         assert!(!marquee_may_start(
-            egui::pos2(400.0, 300.0), body(), true, false, false, false, false, None, |_| false));
+            egui::pos2(400.0, 300.0), body(), true, false, false));
         assert!(!marquee_may_start(
-            egui::pos2(400.0, 300.0), body(), false, false, true, false, false, None, |_| false));
+            egui::pos2(400.0, 300.0), body(), false, false, true));
         assert!(!marquee_may_start(
-            egui::pos2(900.0, 300.0), body(), false, false, false, false, false, None, |_| false));
+            egui::pos2(900.0, 300.0), body(), false, false, false));
     }
 
     #[test]
@@ -20812,31 +23252,12 @@ mod split_egui_input_probe {
 }
 
 #[cfg(test)]
-mod tray_lazy_tests {
-    use super::should_skip_tray_viewport;
-
-    #[test]
-    fn opening_frame_is_never_skipped() {
-        // 打开帧（visible=true）无论预热与否、开关如何，都必须创建窗口。
-        assert!(!should_skip_tray_viewport(true, false, true));
-        assert!(!should_skip_tray_viewport(true, true, true));
-        assert!(!should_skip_tray_viewport(true, false, false));
-    }
-
-    #[test]
-    fn closed_frame_skips_only_when_lazy_on() {
-        assert!(should_skip_tray_viewport(false, false, true), "懒创建关闭时应跳过");
-        assert!(!should_skip_tray_viewport(false, false, false), "懒创建关闭时保留常驻窗口");
-        assert!(!should_skip_tray_viewport(false, true, true), "预热中不能跳过");
-    }
-}
-
-#[cfg(test)]
 mod menu_window_tests {
     /// 菜单渲染方式缺省必须是「整合」（0），否则老配置升级后会莫名切到独立窗口。
     #[test]
     fn menu_window_defaults_to_integrated() {
         assert_eq!(crate::app::UiConfig::default().menu_window, 0);
+        assert_eq!(crate::app::UiConfig::default().menu_max_height, 55);
     }
 }
 
@@ -21029,6 +23450,22 @@ mod context_menu_preview_tests {
 }
 
 #[cfg(test)]
+mod alt_double_tests {
+    use super::*;
+
+    #[test]
+    fn both_presses_must_hold_alt() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let plain = Modifiers::default();
+        assert!(alt_double_modifiers(Some(alt), Some(alt), true));
+        assert!(!alt_double_modifiers(Some(plain), Some(alt), true));
+        assert!(!alt_double_modifiers(Some(alt), Some(plain), true));
+        assert!(!alt_double_modifiers(None, Some(alt), true));
+        assert!(!alt_double_modifiers(Some(alt), Some(alt), false));
+    }
+}
+
+#[cfg(test)]
 mod command_bar_right_cluster_tests {
     /// 回归：自定义按钮分支（用户改过命令栏顺序）曾经只画那排按钮就返回，
     /// 右侧簇（排序/查看/更多）与 AI 按钮整段丢失，表现为「右边一大块空白 +
@@ -21036,7 +23473,7 @@ mod command_bar_right_cluster_tests {
     #[test]
     fn both_branches_draw_the_right_cluster() {
         let src = include_str!("ui.rs");
-        let custom = src.find("native_chip_row(d, ui, rect.left() + 8.0, y, h, list, 77, !compact);")
+        let custom = src.find("native_chip_row(d, ui, rect.left() + 8.0, Some(rect.right() - right_reserved),")
             .expect("自定义按钮分支存在");
         let tail = &src[custom..];
         let cluster_calls = tail.matches("draw_command_right_cluster(").count();
@@ -21079,5 +23516,273 @@ mod command_row_fit_tests {
         assert!((command_row_compact_width(1) - (CHIP_W_LABEL + CHIP_GAP)).abs() < 0.01);
         // 紧凑宽度必须明显小于「全带文字」的宽度。
         assert!(command_row_compact_width(10) < 10.0 * (CHIP_W_LABEL + CHIP_GAP));
+    }
+}
+
+
+
+
+
+#[cfg(test)]
+mod index_size_bar_tests {
+    use super::*;
+
+    fn file(name: &str, size: u64) -> Entry {
+        let path = PathBuf::from(format!("C:/d/{name}"));
+        Entry {
+            name: name.to_owned(),
+            path,
+            is_dir: false,
+            size,
+            modified: 0,
+            kind: FileKind::Other,
+            attributes: 0,
+        }
+    }
+
+    fn dir(name: &str) -> Entry {
+        let path = PathBuf::from(format!("C:/d/{name}"));
+        Entry {
+            name: name.to_owned(),
+            path,
+            is_dir: true,
+            size: 0,
+            modified: 0,
+            kind: FileKind::Other,
+            attributes: 0,
+        }
+    }
+
+    fn child(size: u64, state: u8) -> IndexChild {
+        IndexChild { size, state }
+    }
+
+    /// 索引未启用 / 旧快照：分母必须还是「只算文件」，行为不能回退。
+    #[test]
+    fn folder_total_without_snapshot_counts_files_only() {
+        let entries = vec![file("a.bin", 100), file("b.bin", 40), dir("sub")];
+        assert_eq!(folder_total_of(&entries, None), 140);
+    }
+
+    /// 有快照时把「已完整索引」目录的子树字节算进分母，扫光中的目录不算
+    /// （它的大小还没定，算进去所有条会一起跳），未收录的也不算。
+    #[test]
+    fn folder_total_adds_only_fully_indexed_subtrees() {
+        let entries = vec![file("a.bin", 100), dir("done"), dir("busy"), dir("absent")];
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("done".into(), child(900, 0));
+        m.insert("busy".into(), child(5_000, 1));
+        m.insert("absent".into(), child(4_000, 2));
+        assert_eq!(folder_total_of(&entries, Some(&m)), 1000);
+    }
+
+    /// 文件永远用真实字节数（和大小列显示一致），不跟着索引里的 `s` 跑；
+    /// 目录没有名字命中时贡献 0。
+    #[test]
+    fn folder_total_uses_real_file_sizes_and_ignores_unknown_dirs() {
+        let entries = vec![file("a.bin", 10), dir("nodata")];
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("a.bin".into(), child(999, 0));
+        assert_eq!(folder_total_of(&entries, Some(&m)), 10);
+    }
+
+    /// 三种状态各自的画法：0 = 实心霓虹，1 = 扫光，2 = 未收录
+    /// （文件用宿主自己的 size 补回普通蓝条，目录只剩轨道）。
+    #[test]
+    fn size_bar_model_maps_every_index_state() {
+        let total = 1000;
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("idx.bin".into(), child(250, 0));
+        m.insert("scan.bin".into(), child(0, 1));
+        m.insert("gone.bin".into(), child(0, 2));
+        let c = Some(&m);
+        assert_eq!(size_bar_model(&file("idx.bin", 250), total, c, 2), SizeBar::Solid(0.25));
+        assert_eq!(size_bar_model(&file("scan.bin", 250), total, c, 2), SizeBar::Busy);
+        // k=2 的文件：目录已在索引里，但这个文件被 exclude / 刚新建挡住。
+        // 不能退化成空轨道 —— 用宿主手里的 size 画和旧实现一样的普通蓝条。
+        assert_eq!(size_bar_model(&file("gone.bin", 250), total, c, 2), SizeBar::Plain(0.25));
+        // 表里没有这个名字：扫描中 = 索引中（扫光），已完整 = 未收录。
+        assert_eq!(size_bar_model(&file("new.bin", 250), total, c, 1), SizeBar::Busy);
+        assert_eq!(size_bar_model(&file("new.bin", 250), total, c, 2), SizeBar::Plain(0.25));
+    }
+
+    /// 未收录的文件条不能是回退：k=2 且不是目录时，条宽必须按真实 size 走；
+    /// 目录在 k=2 时仍然只有轨道（没有可信的子树字节和）。
+    #[test]
+    fn unindexed_file_keeps_its_proportional_bar() {
+        let total = 400;
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("old.bin".into(), child(100, 0));
+        // 目录已在快照里（exclude 挡住了这个文件），文件自己不在表里。
+        m.insert("sub".into(), child(300, 0));
+        let c = Some(&m);
+        let fresh = file("fresh.bin", 100);
+        assert_eq!(size_bar_model(&fresh, total, c, 2), SizeBar::Plain(0.25));
+        // 明确 k=2 的文件也一样（有的插件会给未收录条目也留一条记录）。
+        let mut m2: HashMap<String, IndexChild> = HashMap::new();
+        m2.insert("fresh.bin".into(), child(0, 2));
+        m2.insert("sub".into(), child(300, 2));
+        let c2 = Some(&m2);
+        assert_eq!(size_bar_model(&fresh, total, c2, 2), SizeBar::Plain(0.25));
+        assert_eq!(size_bar_model(&dir("sub"), total, c2, 2), SizeBar::Track);
+        // 分母为 0 时文件也没比例可画：保持「不画」而不是画一条空轨道。
+        assert_eq!(size_bar_model(&fresh, 0, c2, 2), SizeBar::Hidden);
+    }
+
+    /// 首次建库：索引开着、快照里一条子项都没有、插件 state = scanning。
+    /// 这时**必须**当「有表」交出去，让每行拿到 `Busy`，否则最该有缓冲动画的
+    /// 场景反而一条扫光都没有。
+    #[test]
+    fn empty_snapshot_while_scanning_still_shows_busy_rows() {
+        let empty: HashMap<String, IndexChild> = HashMap::new();
+        assert!(index_children_view(true, &empty, 1).is_some(),
+                "空表 + 扫描中不能退回旧画法");
+        let c = index_children_view(true, &empty, 1);
+        // 每行都是扫光：文件、文件夹都一样，分母为 0 也照画（那是「正在量」）。
+        assert_eq!(size_bar_model(&file("a.bin", 0), 0, c, 1), SizeBar::Busy);
+        assert_eq!(size_bar_model(&dir("sub"), 0, c, 1), SizeBar::Busy);
+        assert_eq!(size_bar_model(&file("a.bin", 10), 10, c, 1), SizeBar::Busy);
+    }
+
+    /// 空表 + 不在扫描（ready / idle）：这一帧没有任何数据，别凭空画条 ——
+    /// 交 `None` 退回旧画法。
+    #[test]
+    fn empty_snapshot_when_ready_keeps_the_old_painting() {
+        let empty: HashMap<String, IndexChild> = HashMap::new();
+        assert!(index_children_view(true, &empty, 2).is_none());
+        assert!(index_children_view(true, &empty, 0).is_none());
+        // 索引关了也一样，哪怕表里有东西。
+        assert!(index_children_view(false, &empty, 1).is_none());
+    }
+
+    /// 非空快照 + 扫描中：仍然按名字查表 —— 命中就用命中那条的状态
+    /// （已完整的继续画霓虹），缺失才走 `missing_state = 1`（扫光）。
+    #[test]
+    fn non_empty_snapshot_while_scanning_looks_names_up() {
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("done.bin".into(), child(400, 0));
+        m.insert("half.bin".into(), child(0, 1));
+        let c = index_children_view(true, &m, 1);
+        assert!(c.is_some());
+        assert_eq!(size_bar_model(&file("done.bin", 400), 1000, c, 1), SizeBar::Solid(0.4));
+        assert_eq!(size_bar_model(&file("half.bin", 400), 1000, c, 1), SizeBar::Busy);
+        // 表里没有的名字：扫描中 → 扫光。
+        assert_eq!(size_bar_model(&file("unseen.bin", 100), 1000, c, 1), SizeBar::Busy);
+        assert_eq!(size_bar_model(&dir("unseen"), 1000, c, 1), SizeBar::Busy);
+    }
+
+    /// 文件夹：没有快照就一条都不画（旧行为）；有快照且已索引就按子树占比画；
+    /// 索引中同样是扫光。
+    #[test]
+    fn directory_bars_need_a_snapshot_and_a_complete_state() {
+        let total = 1000;
+        assert_eq!(size_bar_model(&dir("sub"), total, None, 2), SizeBar::Hidden);
+
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("sub".into(), child(400, 0));
+        m.insert("busy".into(), child(0, 1));
+        let c = Some(&m);
+        assert_eq!(size_bar_model(&dir("sub"), total, c, 2), SizeBar::Solid(0.4));
+        assert_eq!(size_bar_model(&dir("busy"), total, c, 2), SizeBar::Busy);
+        // 未收录的目录：只剩极淡的轨道（文件才会补普通蓝条）。
+        assert_eq!(size_bar_model(&dir("gone"), total, c, 2), SizeBar::Track);
+    }
+
+    /// 索引关闭时文件仍是原来的纯蓝色条；总数为 0 时整行不画。
+    #[test]
+    fn plain_bar_is_kept_when_the_index_is_off() {
+        assert_eq!(size_bar_model(&file("a.bin", 300), 1000, None, 2), SizeBar::Plain(0.3));
+        assert_eq!(size_bar_model(&file("a.bin", 0), 0, None, 2), SizeBar::Hidden);
+        // 占比夹在 0..1，坏数据也不会画出轨道的条。
+        assert_eq!(size_bar_model(&file("a.bin", 5_000), 1000, None, 2), SizeBar::Plain(1.0));
+    }
+
+    /// 扫光相位：0..1 之间来回（三角波），并且真的扫到轨道两端。
+    #[test]
+    fn shimmer_phase_ping_pongs_inside_the_track() {
+        let mut prev = shimmer_pos(0.0);
+        assert!(prev.abs() < 1e-6);
+        let mut max = 0.0f32;
+        for i in 0..=200 {
+            let t = i as f64 * 0.02;
+            let p = shimmer_pos(t);
+            assert!((0.0..=1.0).contains(&p), "phase out of range at t={t}");
+            // 相邻两帧的位移很小：高光带是滑过去的，不会跳。
+            assert!((p - prev).abs() < 0.05, "phase jumped at t={t}");
+            max = max.max(p);
+            prev = p;
+        }
+        assert!(max > 0.98, "扫光必须扫到轨道末端");
+        // 半个周期到另一端，一个整周期回到起点（来回，不是一路往前）。
+        assert!(shimmer_pos(SHIMMER_PERIOD) > 0.98);
+        assert!(shimmer_pos(SHIMMER_PERIOD * 2.0).abs() < 1e-3);
+    }
+
+    /// 分屏用错表（major）的回归：两栏两个标签、两个目录，**行模型必须各自
+    /// 取自己那张表**。
+    ///
+    /// 旧实现只有一个（活动标签的）`index_children`，另一栏的行会拿自己目录的
+    /// 名字去查对面目录的表：名字撞上就画出错位的比例，撞不上就把有索引的文件
+    /// 画成「未收录」（普通蓝条）。这里用同一批行名分别走两栏的 `PaneIndex`，
+    /// 断言结果互不相同且各自正确。
+    #[test]
+    fn split_view_rows_use_their_own_pane_table() {
+        fn stats(entries: &[(&str, u64)]) -> crate::app::IndexPaneStats {
+            let mut m: HashMap<String, IndexChild> = HashMap::new();
+            for (name, size) in entries { m.insert((*name).to_owned(), child(*size, 0)); }
+            crate::app::IndexPaneStats {
+                children: std::sync::Arc::new(m),
+                missing_state: 2,
+                truncated: false,
+            }
+        }
+        let mut by_tab: HashMap<u64, crate::app::IndexPaneStats> = HashMap::new();
+        by_tab.insert(7, stats(&[("报告.docx", 250)]));
+        by_tab.insert(9, stats(&[("音乐.mp3", 900)]));
+
+        let left = pane_index_of(&by_tab, true, 7);
+        let right = pane_index_of(&by_tab, true, 9);
+        let total = 1000;
+        // 左栏：自己的名字命中 → 实心霓虹；右栏同名的行是「未收录」→ 普通蓝条
+        // （文件用宿主自己的 size，而不是 0 或错位的 900/1000）。
+        assert_eq!(size_bar_model(&file("报告.docx", 250), total,
+                                   left.children, left.missing_state), SizeBar::Solid(0.25));
+        assert_eq!(size_bar_model(&file("报告.docx", 250), total,
+                                   right.children, right.missing_state), SizeBar::Plain(0.25));
+        // 右栏反过来，且条宽按**自己目录**的子树字节算（900/1000）。
+        assert_eq!(size_bar_model(&file("音乐.mp3", 900), total,
+                                   right.children, right.missing_state), SizeBar::Solid(0.9));
+        assert_eq!(size_bar_model(&file("音乐.mp3", 900), total,
+                                   left.children, left.missing_state), SizeBar::Plain(0.9));
+
+        // 不在表里的标签（虚拟页 / 枚举未完成）：旧画法，不借用别人的表。
+        let none = pane_index_of(&by_tab, true, 42);
+        assert!(none.children.is_none());
+        assert_eq!(none.missing_state, 2);
+        assert_eq!(size_bar_model(&file("报告.docx", 250), total,
+                                   none.children, none.missing_state), SizeBar::Plain(0.25));
+        // 索引关掉时即使有表也一律退回旧画法。
+        assert!(pane_index_of(&by_tab, false, 7).children.is_none());
+    }
+
+    /// 截断的目录**照常**用它已有的条目画条：`truncated` 只是状态栏的一句
+    /// 说明，绝不能因此把整列降级成「未收录」。
+    #[test]
+    fn truncated_directory_still_paints_its_known_rows() {
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert("a.bin".to_owned(), child(400, 0));
+        let mut by_tab: HashMap<u64, crate::app::IndexPaneStats> = HashMap::new();
+        by_tab.insert(1, crate::app::IndexPaneStats {
+            children: std::sync::Arc::new(m),
+            missing_state: 2,
+            truncated: true,
+        });
+        let idx = pane_index_of(&by_tab, true, 1);
+        // 表里有的条目：实心霓虹，和没被截断时一模一样。
+        assert_eq!(size_bar_model(&file("a.bin", 400), 1000, idx.children, idx.missing_state),
+                   SizeBar::Solid(0.4));
+        // 被砍掉的尾巴按「未收录」处理（普通蓝条），不是整页退化。
+        assert_eq!(size_bar_model(&file("tail.bin", 100), 1000, idx.children, idx.missing_state),
+                   SizeBar::Plain(0.1));
     }
 }

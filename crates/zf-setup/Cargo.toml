@@ -1,7 +1,12 @@
 [features]
-# mini 版：独立安装身份（ZenFile Mini），且向导里不含插件宿主与系统集成。
-# 身份字面量集中在 src/identity.rs。
-default = []
+# 三个版次与 zf-shell 保持同一套阶梯 mini ⊂ plus ⊂ max：
+#   mini = 无 feature（独立安装身份 ZenFile Mini，向导里没有插件与系统集成）
+#   plus = plugins
+#   max  = plugins + shell（默认）
+# 身份字面量集中在 src/identity.rs，一律按 edition 常量取，不再写 cfg(feature = "mini")。
+default = ["plugins", "shell"]
+plugins = []
+shell = ["plugins"]
 mini = []
 
 [package]

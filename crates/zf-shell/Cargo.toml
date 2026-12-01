@@ -1,7 +1,19 @@
 [features]
-# mini 版精简发行：随包不带 zenfile_plugins.dll，因此插件宿主、插件分区、
-# 系统集成分区、菜单模糊与自定义背景全部不参与编译产物的运行路径。
-default = []
+# 三个版次是能力阶梯 mini ⊂ plus ⊂ max，由两个能力 feature 组合推导：
+#
+#   mini  = 不带任何 feature          仅资源管理器
+#   plus  = plugins                   资源管理器 + 插件（压缩包 / 阅读器 / 索引 /
+#                                     任务管理器 / AI / 系统集成）
+#   max   = plugins + shell           以上全部 + 外壳层（任务栏 / 桌面 / 托盘 /
+#                                     Shell 接管），**默认构建**
+#
+# 版次判定一律走 edition::EDITION / WITH_PLUGINS / WITH_SHELL，禁止在别处写
+# cfg(feature = "mini")。`mini` 仅作为命令行兼容别名保留：它本身不开启任何
+# 能力，必须配合 --no-default-features 使用，否则会和默认 feature 冲突并被
+# 下面的编译期断言拦下。
+default = ["plugins", "shell"]
+plugins = []
+shell = ["plugins"]
 mini = []
 
 [package]

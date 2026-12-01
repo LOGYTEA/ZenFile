@@ -8,30 +8,30 @@
 | 版本 | 0.1.1 |
 | 工具链 | Rust 1.80+，Cargo，Python 3（发版脚本） |
 | 许可 | MIT（第三方资源与字体另有约定，见 [许可与合规](#许可与合规)） |
-| 发布物 | 两个单文件安装器：`ZenFile-Max-0.1.1-setup.exe`（完整版）、`ZenFile-Mini-0.1.1-setup.exe`（迷你版）；绿色目录 `dist/ZenFile` |
+| 发布物 | 三个单文件安装器：`ZenFile-Max-0.1.1-setup.exe`（完整版，默认）、`ZenFile-Plus-0.1.1-setup.exe`（标准版）、`ZenFile-Mini-0.1.1-setup.exe`（迷你版）；绿色目录 `dist/ZenFile` |
 
 > [English (summary)](README.en.md) · [完整文档索引](docs/README.md)
 
 ---
 
-## 两个发行版
+## 三个发行版
 
-同一套源码编译出两种版次，装在同一台机器上可以并存：目录、注册表卸载项、快捷方式、窗口标题、单实例槽位、配置目录、热启动交接目录全部按版次区分。
+同一套源码编译出三种版次，能力是严格阶梯 `Mini ⊂ Plus ⊂ Max`，装在同一台机器上可以并存：目录、注册表卸载项、快捷方式、窗口标题、单实例槽位、配置目录、热启动交接目录全部按版次区分。
 
-| 对比项 | 完整版 `ZenFile Max`（`max`） | 迷你版 `ZenFile Mini`（`mini`，`--features mini`） |
-| --- | --- | --- |
-| 安装器 | `ZenFile-Max-0.1.1-setup.exe`（10.8 MiB） | `ZenFile-Mini-0.1.1-setup.exe`（8.9 MiB） |
-| 产品树 | 约 14.0 MiB | 约 9.8 MiB |
-| 组件 | `ZenFile.exe` + shell / core / media / plugins + 64/32 位钩子 DLL | `ZenFile.exe` + shell / core / media（**不含** `zenfile_plugins.dll`，也不含钩子） |
-| 插件能力 | 压缩包、文档阅读器、全盘索引、Office 预览、任务管理器、AI 助手 | 全部不提供（连加载尝试都不做） |
-| 系统集成 | 文件夹 / 此电脑 / 库 / 压缩包 / 回收站接管、文件选择接管、图标与打开方式接管 | 不提供 |
-| 设置分区 | 9 个：常规 / 个性化 / **插件** / 布局 / 快捷键 / 菜单 / 系统 / **系统集成** / 云盘账号 | 7 个：常规 / 个性化 / 布局 / 快捷键 / 菜单 / 系统 / 云盘账号 |
-| 外观 | 菜单与主窗口各有 5 档材质（含自研模糊、可设图片 / 视频背景） | 材质固定为「无」，菜单不自绘模糊；无自定义背景 |
-| 默认安装目录 | `%LOCALAPPDATA%\Programs\ZenFile` | `%LOCALAPPDATA%\Programs\ZenFile Mini` |
-| 卸载项 / 快捷方式 | `ZenFile` / `ZenFile.lnk` | `ZenFileMini` / `ZenFile Mini.lnk` |
-| 可执行文件名 | `ZenFile.exe` | `ZenFile.exe`（同名，装在不同目录） |
+| 对比项 | 迷你版 `ZenFile Mini` | 标准版 `ZenFile Plus` | 完整版 `ZenFile Max`（默认） |
+| --- | --- | --- | --- |
+| 构建 | `--no-default-features --features mini` | `--no-default-features --features plugins` | 默认（`plugins + shell`） |
+| 定位 | 纯文件管理器 | 文件管理器 + 插件 | 文件管理器 + 插件 + **Windows 外壳** |
+| 组件 | exe + shell / core / media | 再加 `zenfile_plugins.dll` + 64/32 位钩子 | 同 Plus |
+| 插件能力（压缩包 / 阅读器 / 全盘索引 / Office 预览 / 任务管理器 / AI / 系统集成） | 全部不提供 | 可用 | 可用 |
+| 外壳层（任务栏 / 桌面 / 托盘 / 登录 Shell 接管） | 无 | 无 | 可用（P1 阶段：看护 + 登录外壳接管） |
+| 设置分区 | 8 个 | 11 个 | 12 个（多「外壳」） |
+| 默认安装目录 | `%LOCALAPPDATA%\Programs\ZenFile Mini` | `...\ZenFile Plus` | `...\ZenFile` |
+| 安装器 | `ZenFile-Mini-0.1.1-setup.exe` | `ZenFile-Plus-0.1.1-setup.exe` | `ZenFile-Max-0.1.1-setup.exe` |
 
-迷你版的取舍很直接：**去掉一切依赖 `zenfile_plugins.dll` 的能力**，换来更小的包体和更少的外部依赖；浏览、搜索当前目录、文件操作、标签与布局、预览与图形、属性与校验、回收站、云盘账号这些宿主内建能力保持完整。
+三个版次的取舍很直接：**Mini** 去掉一切依赖 `zenfile_plugins.dll` 的能力换来最小包体；**Plus** 补齐插件但仍是「一个文件管理器」；**Max** 在此之上接管任务栏、桌面与登录外壳。浏览、搜索当前目录、文件操作、标签与布局、预览与图形、属性与校验、回收站、云盘账号这些宿主内建能力三版都完整保留。
+
+> 外壳层的设计与分阶段落地计划见 [Max 外壳接管设计](docs/superpowers/specs/2026-12-01-max-shell-takeover-design.md)。
 
 ---
 
@@ -128,10 +128,11 @@ ZenFile 的目标不是「功能最多」，而是**在大目录、慢磁盘、�
 
 从 [Releases](../../releases/latest) 下载安装器，双击运行：
 
-- `ZenFile-Max-0.1.1-setup.exe` — 完整版，装到 `%LOCALAPPDATA%\Programs\ZenFile`；
-- `ZenFile-Mini-0.1.1-setup.exe` — 迷你版，装到 `%LOCALAPPDATA%\Programs\ZenFile Mini`。
+- `ZenFile-Max-0.1.1-setup.exe` — 完整版（外壳 + 插件），装到 `%LOCALAPPDATA%\Programs\ZenFile`；
+- `ZenFile-Plus-0.1.1-setup.exe` — 标准版（仅插件），装到 `%LOCALAPPDATA%\Programs\ZenFile Plus`；
+- `ZenFile-Mini-0.1.1-setup.exe` — 迷你版（仅资源管理器），装到 `%LOCALAPPDATA%\Programs\ZenFile Mini`。
 
-发布物命名固定为 `ZenFile-<版次>-<版本>-setup.exe`（版次为 `Max` 或 `Mini`），本地 `installer/` 与 Release 附件同名。
+发布物命名固定为 `ZenFile-<版次>-<版本>-setup.exe`（版次为 `Max` / `Plus` / `Mini`），本地 `installer/` 与 Release 附件同名。
 
 安装器为**单文件**：整个产品树在链接期以 `ZFSETUP2` 格式内嵌（逐文件 deflate），无需解压到临时目录、无需 UAC。完整版流程固定 4 步：复制程序文件 → 创建快捷方式 → 登记卸载信息 → 应用系统集成；迷你版没有系统集成这一步，末步为「完成注册」。卸载时先还原系统集成，再删除文件，避免「先删 DLL 导致无法还原」。
 
@@ -146,12 +147,12 @@ python tools/build_dist.py release
 python tools/build_setup.py
 
 # 迷你版
-cargo build -p zf-shell --release --features mini
+cargo build -p zf-shell --release --no-default-features --features mini
 python tools/build_dist.py release mini
 python tools/build_setup.py mini
 ```
 
-顺序不可颠倒：`build_dist.py` 组装唯一发布目录 `dist/ZenFile`（完整版缺钩子 DLL 时自动调用 `build_hooks.py`；迷你版跳过钩子），`build_setup.py` 的构建脚本会把整个 `dist/ZenFile` 内嵌进安装器。两个脚本都以 `max` / `mini` 为版次参数，`build_setup.py` 会校验 `dist/ZenFile/manifest.json` 里的 `edition` 与请求一致，防止把完整版 payload 打进迷你版安装器。
+顺序不可颠倒：`build_dist.py` 组装唯一发布目录 `dist/ZenFile`（完整版缺钩子 DLL 时自动调用 `build_hooks.py`；迷你版跳过钩子），`build_setup.py` 的构建脚本会把整个 `dist/ZenFile` 内嵌进安装器。两个脚本都以 `max` / `plus` / `mini` 为版次参数，`build_dist.py` 用 `zenfile_plugins.dll` 与 `--taskbar` 两个字面量判定 target 目录里的产物属于哪个版次，`build_setup.py` 再校验 `dist/ZenFile/manifest.json` 的 `edition` 与请求一致，两道闸门共同防止把错版次的 payload 打进安装器。
 
 > **目录约束（项目硬性约定）**：唯一可发布构建目录是 `dist/ZenFile`；工作区内**不允许存在 `target/`**。Cargo 中间产物由 `.cargo/config.toml` 写死到工作区外的 `C:/Users/Administrator/AppData/Local/ZenFile/cargo-target`。发版脚本在检测到 `<workspace>/target` 时直接报错退出。详见 [构建与发版](docs/build.md)。
 
@@ -176,10 +177,10 @@ flowchart LR
   SHELL -->|全局热键| PICK["ZenFile.exe --pick<br/>独立文件选择器"]
   AGENT["ZenFile.exe --agent<br/>常驻热键进程"] -.完整版.-> HOOK["zenfile_hook64/32.dll<br/>WH_GETMESSAGE + IAT Hook"]
   AGENT --> PICK
-  SETUP["ZenFile-Max / ZenFile-Mini 安装器<br/>编译期内嵌 dist/ZenFile"] -.-> EXE
+  SETUP["ZenFile-Max / Plus / Mini 安装器<br/>编译期内嵌 dist/ZenFile"] -.-> EXE
 ```
 
-边界清晰：`zf-hook` 是零依赖、自包含的 32/64 位 cdylib，被注入第三方进程时**不加载任何项目组件**；所有 DLL 边界都是「裸指针 + 长度 + i32 返回码」的 C ABI，不含 `#[repr(C)]` 结构体。迷你版通过 `mini` feature 在编译期摘掉插件宿主：`loader::plugins()` 恒为 `None`、插件分区与系统集成分区连下标都不进分区表、`zenfile_plugins.dll` 的名字不出现在二进制里。详见 [架构与实现](docs/architecture.md)。
+边界清晰：`zf-hook` 是零依赖、自包含的 32/64 位 cdylib，被注入第三方进程时**不加载任何项目组件**；所有 DLL 边界都是「裸指针 + 长度 + i32 返回码」的 C ABI，不含 `#[repr(C)]` 结构体。不带插件的版次（Mini）通过关闭 `plugins` feature 在编译期摘掉插件宿主：`loader::plugins()` 恒为 `None`、插件分区与系统集成分区连下标都不进分区表、`zenfile_plugins.dll` 的名字不出现在二进制里。详见 [架构与实现](docs/architecture.md)。
 
 ---
 

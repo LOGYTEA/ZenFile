@@ -53,3 +53,5 @@ probe_resize.py
 # Keep: .cargo/config.toml, assets/**/*.svg, assets/themes/*.json,
 #       assets/fluent-color/LICENSE.txt, assets/**/SOURCES.txt, tools/, docs/,
 #       crates/, Cargo.toml, Cargo.lock, AGENTS.md, LICENSE, README*.md
+.openbitfun/
+/.openbitfun/search/flashgrep-index/

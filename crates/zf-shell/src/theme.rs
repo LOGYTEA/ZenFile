@@ -19,16 +19,10 @@ pub const TAB_MAX_W: f32 = 212.0;
 pub const WINBTN_W: f32 = 46.0;
 pub const SASH_W: f32 = 6.0;
 /// Properties is a real, fixed-size OS viewport - never a floating egui window.
-pub const PROP_W: f32 = 560.0;
-/// 660 -> 760 -> 800: 常规 tab gained a 132 pt 文件校验 card
-/// (MD5 / SHA-1 / SHA-256). The
-/// other three tabs use top-anchored fixed-height cards, so extra room only
-/// lengthens their bottom gutter and never shifts any control.
-///
-/// 800 -> 912: 驱动器「常规」tab 的「硬盘信息」卡从单行 76 pt 改为
-/// 两行类别 chip 102 pt（+26）。属性页内容区不可滚动，窗口同步 +26，
-/// 保持下方「磁盘占用」卡高度不变；其它 tab 只增加底部留白。
-pub const PROP_H: f32 = 912.0;
+pub const PROP_W: f32 = 520.0;
+/// Compact fixed-size OS viewport; each property page scrolls independently so
+/// content remains reachable without stretching the window to the largest tab.
+pub const PROP_H: f32 = 680.0;
 pub const PROP_TITLE_H: f32 = 40.0;
 pub const PROP_TAB_H: f32 = 38.0;
 pub const PROP_FOOT_H: f32 = 60.0;
@@ -50,11 +44,13 @@ pub const OPS_H: f32 = 460.0;
 /// Kept public so the operations dialog can size the window to the task count.
 pub const OPS_MIN_H: f32 = 236.0;
 pub const OPS_TASK_H: f32 = 104.0;
-/// 文件操作窗口：每个任务一个固定尺寸。进度与速度视图共用同一高度，
-/// 切换视图只换图表内容，窗口不再跳变。
+/// 文件操作窗口：每个任务一个固定尺寸。窗口里只剩一张全程曲线卡（没有
+/// 进度条、也没有「速度 / 进度」两个视图），所以两个高度常量取同一个更
+/// 紧凑的值；`OP_H_SPEED` 只为 app.rs 的历史引用保留，不再代表第二个视图。
+/// 高度与 dialogs.rs 的 `OP_BLOCKS` 严格对齐：40 + 14 + 264 + 58 = 376。
 pub const OP_W: f32 = 480.0;
-pub const OP_H_BAR: f32 = 408.0;
-pub const OP_H_SPEED: f32 = 408.0;
+pub const OP_H_BAR: f32 = 376.0;
+pub const OP_H_SPEED: f32 = 376.0;
 
 /// Segoe MDL2 Assets / Segoe Fluent Icons PUA glyphs (Win10/Win11 share these).
 pub mod ic {

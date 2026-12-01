@@ -158,7 +158,8 @@ where
 
 pub fn selection_cloud_action_paths(action: &Action, selected: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = match action {
-        Action::CopySel { .. } | Action::CutSel { .. } | Action::DeleteSel { .. } => {
+        Action::CopySel { .. } | Action::CutSel { .. } | Action::DeleteSel { .. }
+        | Action::ShowPropertiesSelected { .. } => {
             selected.to_vec()
         }
         Action::RenameStart { path, .. } => path

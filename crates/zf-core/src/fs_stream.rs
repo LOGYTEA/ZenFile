@@ -46,7 +46,7 @@ impl Enumerator {
         }
     }
 
-    pub fn start(&mut self, tab_id: u64, path: PathBuf, show_hidden: bool) -> u64 {
+    pub fn start(&mut self, tab_id: u64, path: PathBuf, show_hidden: bool, show_system: bool) -> u64 {
         if let Some((_, flag)) = self.cancels.get(&tab_id) {
             flag.store(true, Ordering::Relaxed);
         }
@@ -61,7 +61,7 @@ impl Enumerator {
             .name(format!("zenfile-enum-{tab_id}"))
             .stack_size(256 * 1024)
             .spawn(move || {
-                enumerate_worker(tab_id, gen, work_path, show_hidden, cancel, tx);
+                enumerate_worker(tab_id, gen, work_path, show_hidden, show_system, cancel, tx);
             })
             .ok();
         gen
@@ -113,6 +113,7 @@ fn enumerate_worker(
     generation: u64,
     path: PathBuf,
     show_hidden: bool,
+    show_system: bool,
     cancel: Arc<AtomicBool>,
     tx: SyncSender<EnumEvent>,
 ) {
@@ -150,7 +151,7 @@ fn enumerate_worker(
                 let md = de.metadata().ok();
                 let attributes = md.as_ref()
                     .map(crate::model::attributes_from_metadata).unwrap_or(0);
-                if !show_hidden && md.as_ref().map(hidden_from).unwrap_or(false) { return None; }
+                if !keep_entry(show_hidden, show_system, attributes) { return None; }
                 let ft = de.file_type().ok()?;
                 let (size, modified) = md
                     .map(|m| {
@@ -208,16 +209,17 @@ fn enumerate_worker(
     });
 }
 
-#[cfg(windows)]
-fn hidden_from(md: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    md.file_attributes() & 0x2 != 0
-}
-
-#[cfg(not(windows))]
-fn hidden_from(md: &std::fs::Metadata) -> bool {
-    let _ = md;
-    false
+/// 与资源管理器一致的两级显示开关：带 SYSTEM 属性的「受保护」条目只由
+/// `show_system` 决定；仅带 HIDDEN 属性的普通隐藏条目只由 `show_hidden`
+/// 决定。非 Windows 平台 attributes 恒为 0，任何开关都不过滤。
+fn keep_entry(show_hidden: bool, show_system: bool, attributes: u32) -> bool {
+    const ATTR_HIDDEN: u32 = 0x2;
+    const ATTR_SYSTEM: u32 = 0x4;
+    if !show_system && attributes & ATTR_SYSTEM != 0 { return false; }
+    if !show_hidden && attributes & ATTR_SYSTEM == 0 && attributes & ATTR_HIDDEN != 0 {
+        return false;
+    }
+    true
 }
 
 /// Cheap change signal for the currently open directories only. No recursive
@@ -239,3 +241,39 @@ pub fn dir_stamp(path: &Path) -> Option<(u64, u64)> {
 /// Drive letter convenience for the "This PC" virtual folder icon.
 #[allow(dead_code)]
 pub fn drive_letter_entry(letter: char) -> Entry { drive_entry(letter) }
+
+#[cfg(test)]
+mod hidden_filter_tests {
+    use super::keep_entry;
+
+    const ARCHIVE: u32 = 0x20;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+
+    #[test]
+    fn plain_entries_are_never_filtered() {
+        assert!(keep_entry(false, false, 0));
+        assert!(keep_entry(false, false, ARCHIVE));
+        assert!(keep_entry(true, true, ARCHIVE));
+    }
+
+    #[test]
+    fn hidden_only_follows_the_hidden_toggle() {
+        assert!(!keep_entry(false, false, HIDDEN | ARCHIVE));
+        assert!(keep_entry(true, false, HIDDEN | ARCHIVE));
+        // 「受保护」开关不影响纯隐藏条目：它仍是关的。
+        assert!(!keep_entry(false, true, HIDDEN | ARCHIVE));
+    }
+
+    #[test]
+    fn system_attributes_follow_the_protected_toggle_only() {
+        // pagefile.sys 这类 Hidden+System 条目：关「受保护」必须隐藏，
+        // 开「受保护」即显示——即使「显示隐藏的项目」仍是关的。
+        assert!(!keep_entry(false, false, HIDDEN | SYSTEM | ARCHIVE));
+        assert!(!keep_entry(true, false, HIDDEN | SYSTEM | ARCHIVE));
+        assert!(keep_entry(false, true, HIDDEN | SYSTEM | ARCHIVE));
+        // 只带 SYSTEM 不带 HIDDEN 的条目同样归「受保护」开关。
+        assert!(!keep_entry(false, false, SYSTEM | ARCHIVE));
+        assert!(keep_entry(false, true, SYSTEM | ARCHIVE));
+    }
+}

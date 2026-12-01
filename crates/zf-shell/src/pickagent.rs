@@ -420,9 +420,9 @@ static WIN_E_ARMED: std::sync::atomic::AtomicBool =
 static WIN_E_HOOK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// 打开 ZenFile。和资源管理器的 Win+E 一致：**每次按下都开一个新窗口**，
-/// 而不是把已有窗口提到前台。没有实例时这一步会抢到单实例、成为带托盘的
+/// 而不是把已有窗口提到前台。没有实例时这一步会抢到单实例、成为常驻的
 /// 主窗口；已有实例时抢锁失败，走 `--detached` 分支另开一个级联错位的
-/// 新窗口（无第二托盘、不覆盖主窗口会话）。
+/// 新窗口（不覆盖主窗口会话）。
 fn open_zenfile() {
     if crate::hotwindow::try_claim(&crate::hotwindow::OpenCommand::ThisPc) {
         return;

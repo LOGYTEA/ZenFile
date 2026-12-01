@@ -22,15 +22,22 @@ WORKSPACE_TARGET = ROOT / "target"
 DIST = ROOT / "dist" / "ZenFile"
 CARGO_TARGET = pathlib.Path("C:/Users/Administrator/AppData/Local/ZenFile/cargo-target")
 
-# 版次：max 出 installer/ZenFile-Max-<版本>-setup.exe，mini 出 installer/ZenFile-Mini-<版本>-setup.exe。
-# 两个安装器互不覆盖，安装后的目录与卸载项也彼此独立。历史参数 full 等价于 max，保留兼容。
+# 版次：三个版次各自产出 installer/ZenFile-<Max|Plus|Mini>-<版本>-setup.exe，
+# 互不覆盖，安装后的目录与卸载项也彼此独立。历史参数 full 等价于 max，保留兼容。
 EDITION = (sys.argv[1] if len(sys.argv) > 1 else "max").strip().lower()
 if EDITION == "full":
     EDITION = "max"
-if EDITION not in ("max", "mini"):
-    raise SystemExit(f"build_setup: unknown edition {EDITION!r} (expected max|mini)")
+if EDITION not in ("max", "plus", "mini"):
+    raise SystemExit(f"build_setup: unknown edition {EDITION!r} (expected max|plus|mini)")
 IS_MINI = EDITION == "mini"
-LABEL = "Mini" if IS_MINI else "Max"
+LABEL = {"mini": "Mini", "plus": "Plus", "max": "Max"}[EDITION]
+# 安装器与 zf-shell 用同一套能力 feature，不能靠猜：写错组合会产出「带外壳
+# 却没有插件」这种不存在的版次。
+SETUP_FEATURES = {
+    "mini": "mini",
+    "plus": "plugins",
+    "max": "plugins,shell",
+}[EDITION]
 
 
 def fail(msg: str) -> int:
@@ -103,9 +110,8 @@ def main() -> int:
     # 与 hook DLL 同样处理：静态链接 CRT，做到零外部依赖。
     env = os.environ.copy()
     env["RUSTFLAGS"] = "-C target-feature=+crt-static"
-    cmd = ["cargo", "build", "-p", "zf-setup", "--release"]
-    if IS_MINI:
-        cmd += ["--features", "mini"]
+    cmd = ["cargo", "build", "-p", "zf-setup", "--release",
+           "--no-default-features", "--features", SETUP_FEATURES]
     r = subprocess.run(
         cmd,
         cwd=ROOT, text=True, env=env,

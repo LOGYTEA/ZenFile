@@ -32,6 +32,9 @@ pub struct ProcInfo {
     /// Bytes per second, derived from two IO counter samples. Cumulative
     /// `read_bytes`/`write_bytes` are kept for sorting; this is what the UI shows.
     pub io_rate: u64,
+    pub priority: String,
+    pub efficiency: bool,
+    pub handles: u32,
     pub critical: bool,
     pub safe_to_end: bool,
     /// Real application icon, resolved once per executable path on the worker.
@@ -155,6 +158,15 @@ pub fn snapshot() -> Option<Snapshot> {
     state().lock().ok().and_then(|s| s.snap.clone())
 }
 
+/// 只读整机 CPU 占比。`snapshot()` 会把整张进程表（几百条、每条数个
+/// `String`）连同图标 `Arc` 一起克隆，文件操作窗每帧都要这个数，用
+/// `snapshot()` 就是每秒 60 次整表克隆——那才是操作期间卡顿的主因。
+pub fn total_cpu() -> f32 {
+    state().lock().ok()
+        .and_then(|s| s.snap.as_ref().map(|x| x.total_cpu))
+        .unwrap_or(0.0)
+}
+
 /// Schedule one sample. `force` bypasses the short duplicate-request guard;
 /// the worker itself is always single-flight.
 pub fn refresh(force: bool) {
@@ -253,6 +265,108 @@ pub fn end_process(pid: u32) -> Result<String, String> {
     crate::filelock::terminate_holder(pid)
 }
 
+fn priority_name(v: u32) -> String {
+    match v {
+        0x0040 => "低".into(),
+        0x4000 => "低于正常".into(),
+        0x0020 => "正常".into(),
+        0x8000 => "高于正常".into(),
+        0x0080 => "高".into(),
+        0x0100 => "实时".into(),
+        _ => "未知".into(),
+    }
+}
+
+fn priority_value(name: &str) -> Option<u32> {
+    match name {
+        "低" => Some(0x0040),
+        "低于正常" => Some(0x4000),
+        "正常" => Some(0x0020),
+        "高于正常" => Some(0x8000),
+        "高" => Some(0x0080),
+        "实时" => Some(0x0100),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub fn set_priority(pid: u32, name: &str) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, SetPriorityClass, PROCESS_SET_INFORMATION};
+    if pid == std::process::id() { return Err("不能修改 ZenFile 自己的优先级".into()); }
+    let Some(value) = priority_value(name) else { return Err("未知优先级".into()); };
+    let h: HANDLE = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if h.is_null() { return Err("无法打开进程；可能需要管理员权限".into()); }
+    let ok = unsafe { SetPriorityClass(h, value) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 { return Err(format!("设置失败：{}", std::io::Error::last_os_error())); }
+    Ok(format!("PID {pid} 优先级已设为{name}"))
+}
+
+#[cfg(not(windows))]
+pub fn set_priority(_pid: u32, _name: &str) -> Result<String, String> {
+    Err("仅 Windows 支持进程优先级".into())
+}
+
+#[cfg(windows)]
+pub fn set_efficiency(pid: u32, enabled: bool) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, SetProcessInformation, ProcessPowerThrottling,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_SET_INFORMATION,
+    };
+    if pid == std::process::id() { return Err("不能修改 ZenFile 自己的效率模式".into()); }
+    let h: HANDLE = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if h.is_null() { return Err("无法打开进程；可能需要管理员权限".into()); }
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: 1,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    let ok = unsafe {
+        SetProcessInformation(h, ProcessPowerThrottling, &mut state as *mut _ as *mut _,
+                              std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32)
+    };
+    unsafe { CloseHandle(h) };
+    if ok == 0 { return Err(format!("设置失败：{}", std::io::Error::last_os_error())); }
+    Ok(format!("PID {pid} 效率模式已{}", if enabled { "开启" } else { "关闭" }))
+}
+
+#[cfg(not(windows))]
+pub fn set_efficiency(_pid: u32, _enabled: bool) -> Result<String, String> {
+    Err("仅 Windows 支持效率模式".into())
+}
+
+#[cfg(windows)]
+pub fn set_suspended(pid: u32, suspended: bool) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    if pid == std::process::id() { return Err("不能暂停 ZenFile 自己".into()); }
+    let h: HANDLE = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+    if h.is_null() { return Err("无法打开进程；可能需要管理员权限".into()); }
+    let proc_name = if suspended { c"NtSuspendProcess".as_ptr().cast::<u8>() } else { c"NtResumeProcess".as_ptr().cast::<u8>() };
+    let ntdll_name: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    let proc = if ntdll.is_null() { None } else {
+        unsafe { GetProcAddress(ntdll, proc_name) }
+    };
+    let status = if let Some(proc) = proc {
+        type Fn = unsafe extern "system" fn(HANDLE) -> i32;
+        let f: Fn = unsafe { std::mem::transmute(proc) };
+        unsafe { f(h) }
+    } else { -1 };
+    unsafe { CloseHandle(h) };
+    if status != 0 { return Err(format!("操作失败：NTSTATUS 0x{status:08X}")); }
+    Ok(format!("PID {pid} 已{}", if suspended { "暂停" } else { "恢复" }))
+}
+
+#[cfg(not(windows))]
+pub fn set_suspended(_pid: u32, _suspended: bool) -> Result<String, String> {
+    Err("仅 Windows 支持暂停进程".into())
+}
+
 #[cfg(windows)]
 fn collect(
     prev_proc: &HashMap<u32, (u64, u64)>,
@@ -336,6 +450,9 @@ fn collect(
         let mut private = 0u64;
         let mut read = 0u64;
         let mut written = 0u64;
+        let mut priority = String::from("未知");
+        let mut efficiency = false;
+        let mut handles = 0u32;
         let h: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if !h.is_null() {
             let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe {
@@ -370,6 +487,26 @@ fn collect(
             }
             if let std::collections::hash_map::Entry::Vacant(e) = users.entry(pid) {
                 if let Some(u) = user_name(h) { e.insert(u); }
+            }
+            unsafe {
+                use windows_sys::Win32::System::Threading::GetProcessHandleCount;
+                GetProcessHandleCount(h, &mut handles);
+            }
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetPriorityClass, GetProcessInformation, ProcessPowerThrottling,
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+                };
+                priority = priority_name(GetPriorityClass(h));
+                let mut power = PROCESS_POWER_THROTTLING_STATE {
+                    Version: 1,
+                    ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask: 0,
+                };
+                efficiency = GetProcessInformation(
+                    h, ProcessPowerThrottling, &mut power as *mut _ as *mut _,
+                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                ) != 0 && power.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0;
             }
             unsafe { CloseHandle(h) };
         }
@@ -409,6 +546,9 @@ fn collect(
             read_bytes: read,
             write_bytes: written,
             io_rate,
+            priority,
+            efficiency,
+            handles,
             critical,
             safe_to_end: safe,
             icon,

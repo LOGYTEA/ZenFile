@@ -113,6 +113,17 @@ pub fn snapshot() -> Option<Snapshot> {
     state().lock().ok().and_then(|s| s.snap.clone())
 }
 
+/// 只读磁盘吞吐合计 (读, 写) 字节/秒。理由同 `procman::total_cpu`：整张
+/// 快照含 GPU / 网卡 / 五条直方图，文件操作窗每帧只需要这两个 u64。
+pub fn disk_throughput() -> (u64, u64) {
+    state().lock().ok()
+        .and_then(|s| s.snap.as_ref().map(|x| {
+            (x.disks.iter().map(|d| d.read_bps).sum::<u64>(),
+             x.disks.iter().map(|d| d.write_bps).sum::<u64>())
+        }))
+        .unwrap_or((0, 0))
+}
+
 pub fn refresh(force: bool) {
     let (prev_disk, prev_nic, old_hist) = {
         let Ok(mut s) = state().lock() else { return; };

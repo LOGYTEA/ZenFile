@@ -2,6 +2,16 @@
 // helpers and the plugin ABI are kept resident by design.
 #![allow(dead_code)]
 
+// 误配保护：`cargo build --features mini` 不关默认 feature 时，mini 与
+// plugins / shell 会同时成立。那既不是 mini 也不是 max，版次身份（配置目录、
+// 单实例槽位、窗口标题）会与真正的 max 撞车。必须在编译期报错，而不是静默
+// 产出一个错版次的包。
+#[cfg(all(feature = "mini", feature = "plugins"))]
+compile_error!(
+    "zf-shell: `mini` 不能与 `plugins` / `shell` 同时启用；构建迷你版请用 \
+     --no-default-features --features mini"
+);
+
 mod ai;
 mod addrinput;
 mod anim;
@@ -33,6 +43,7 @@ mod monoicons;
 mod native_drag;
 mod newitem;
 mod notify;
+mod opchart;
 mod ops;
 mod recycle;
 mod openwith;
@@ -43,22 +54,27 @@ mod preview;
 mod previewkey;
 mod foldericon;
 mod hash;
+mod hit;
 mod inject;
 mod shellmenu;
 mod shortcut;
 mod shortcuts;
+#[cfg(all(windows, feature = "shell"))]
+mod shellmode;
 mod sysbackdrop;
 mod space;
 mod sysinfo;
 mod sysmon;
 mod sysservices;
+mod sysconnections;
+mod taskhistory;
+mod taskprefs;
 mod theme;
 mod thumbdisk;
 mod thumbhost;
 mod thumbs;
 mod tray;
 mod ui;
-mod winresize;
 mod hotwindow;
 
 /// `--bench` 开关：`run()` 解析参数后置位，首帧绘制完成处（`app::update`）
@@ -162,12 +178,12 @@ fn run() -> eframe::Result<()> {
     if hot_mode && !crate::hotwindow::claim_hot_instance() { return Ok(()); }
     BENCH_MODE.store(bench_mode, std::sync::atomic::Ordering::Relaxed);
     // 提权助手：UAC 以管理员身份启动同一个 exe，只执行一次创建就退出，
-    // 不建窗口、不建托盘。由 newitem::elevate_create 通过 runas 调起。
+    // 不建窗口、不常驻。由 newitem::elevate_create 通过 runas 调起。
     if args.first().map(|s| s.as_str()) == Some("--elevated-create") {
         std::process::exit(crate::newitem::elevated_create(&args));
     }
     // 文件选择接管常驻进程：无窗口，只有热键/注入器消息循环。必须早于
-    // 单实例检查与 eframe 初始化，否则会和主窗口抢托盘。
+    // 单实例检查与 eframe 初始化，否则会和主窗口抢单实例锁。
     if args.iter().any(|a| a == "--agent") {
         return crate::pickagent::run();
     }
@@ -200,6 +216,12 @@ fn run() -> eframe::Result<()> {
     if args.iter().any(|a| a == crate::thumbhost::HOST_ARG) {
         crate::thumbhost::run();
         return Ok(());
+    }
+    // 外壳层（仅 max）：宿主 / 任务栏 / 桌面 / 注册表接管。三者都是独立进程，
+    // 必须早于文件管理器的单实例检查分流，否则会和主窗口抢锁。
+    #[cfg(all(windows, feature = "shell"))]
+    if let Some(mode) = crate::shellmode::parse(&args) {
+        return crate::shellmode::run(mode);
     }
     // --pick 由 zenfile-pick:// 协议调起：一个独立的文件选择器窗口。
     let picker_mode = args.iter().any(|a| a == "--pick");
@@ -264,35 +286,18 @@ fn run() -> eframe::Result<()> {
     if hot_mode {
         detached = Some(zenfile_core::model::this_pc_path());
         select_path = None;
-    } else if !bench_mode && select_path.is_none() {
-        // 普通启动（无路径参数）同样尝试激活热窗口：热窗口收到命令后从
-        // ZenFileHot 变身为 ZenFile 显示出来，当前进程直接退出。
-        // 这样就永远只有一个可见窗口，而不是「主窗口 + 未被消费的 ZenFileHot」。
-        let claim_cmd = if let Some(ref path) = detached {
-            crate::hotwindow::OpenCommand::Path(path.clone())
-        } else {
-            crate::hotwindow::OpenCommand::ThisPc
-        };
-        if crate::hotwindow::try_claim(&claim_cmd) {
-            return Ok(());
-        }
     }
-    // Exactly one main instance (one tray). A second plain launch (shortcut or
-    // the exe again) becomes a SEPARATE window through the same detached path
-    // a dragged-out tab uses: no second tray icon, and it never overwrites the
-    // main window's saved session.
-    // --detached 是拖出来的新窗口，故意绕过；--recycle 则必须走单实例，
-    // 否则双击桌面回收站会再起一个带托盘的 ZenFile。
-    let mut second_instance = false;
+    // 常驻进程：进程活着就只有一个主窗口。第二次启动不再开新窗口，只把
+    // 已有窗口从隐藏状态要回来（需要打开的路径交给它自己处理），然后退出。
+    // --detached 是拖出来的独立窗口，故意绕过单实例；--recycle 必须走单实例。
     let real_detached = detached.is_some() && !recycle_start;
     if !real_detached && !picker_mode && !tray::claim_single_instance() {
-        if recycle_start {
-            tray::activate_existing();
-            tray::send_path_to_existing(&zenfile_core::model::recycle_path());
-            return Ok(());
+        tray::activate_existing();
+        let _ = tray::wake_existing();
+        if let Some(ref path) = detached {
+            tray::send_path_to_existing(path);
         }
-        detached = Some(zenfile_core::model::this_pc_path());
-        second_instance = true;
+        return Ok(());
     }
     bench::mark("single_instance");
 
@@ -317,15 +322,12 @@ fn run() -> eframe::Result<()> {
     let saved = st.window;
     // 所有没有显式落点的新窗口都避开已有窗口；标签拖出自带父窗口偏移，
     // 热窗口首帧后再由交接逻辑定位，不能在这里提前占位。
-    if (second_instance || (real_detached && !hot_mode))
+    if real_detached
+        && !hot_mode
         && std::env::var_os("ZENFILE_WINDOW_POS").is_none()
     {
         if let Some((x, y)) = tray::cascade_pos() {
             std::env::set_var("ZENFILE_WINDOW_POS", format!("{x},{y}"));
-        } else if second_instance {
-            if let Some([x, y, ..]) = saved {
-                std::env::set_var("ZENFILE_WINDOW_POS", format!("{},{}", x + 32.0, y + 32.0));
-            }
         }
     }
     // 带 ZENFILE_WINDOW_POS 的 detached 窗口继承尺寸但使用独立落点；
@@ -342,7 +344,7 @@ fn run() -> eframe::Result<()> {
         && !(silent_start && detached.is_none() && !picker_mode);
     // 窗口标题按版次身份生成：预热态用 hot 标题，选择器态用「选择文件」，
     // 其余用产品名。正式版与精简版并排运行时，标题必须能区分，否则跨进程
-    // 的窗口查找（托盘、拖放、菜单弹层）会认错版次的窗口。
+    // 的窗口查找（拖放、菜单弹层）会认错版次的窗口。
     let initial_title = if hot_mode {
         crate::edition::HOT_TITLE.to_string()
     } else if picker_mode {
@@ -354,7 +356,8 @@ fn run() -> eframe::Result<()> {
         .with_title(initial_title.clone())
         .with_min_inner_size([900.0, 560.0])
         .with_decorations(false)
-        .with_visible(!hot_mode)
+        // 首帧提交前不露脸：显示时机由 `App::update` 控制，避免白闪与空窗。
+        .with_visible(false)
         .with_active(initially_active)
         // 客户区带 alpha：系统 DWM 背板（Acrylic / Mica）必须透过窗口才能
         // 显示。材质关闭时 clear_color 用不透明色，窗口外观不受影响。
@@ -397,6 +400,8 @@ fn run() -> eframe::Result<()> {
         viewport = viewport.with_visible(false);
     }
 
+    // 冷启动交给系统：窗口在 GL 交换链和字体准备好之前不显示，首帧提交后
+    // 由 `App::update` 一次 `ShowWindow` 露脸，没有中间态占位窗。
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()

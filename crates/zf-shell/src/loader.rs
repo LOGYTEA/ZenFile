@@ -504,12 +504,12 @@ pub fn shell_thumb(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
 pub fn plugin_preview_text(path: &Path) -> Option<String> {
     // mini 版没有插件宿主，Office 预览整块不存在，连 DLL 名都不必出现在
     // 二进制里。
-    #[cfg(feature = "mini")]
+    #[cfg(not(feature = "plugins"))]
     {
         let _ = path;
         None
     }
-    #[cfg(not(feature = "mini"))]
+    #[cfg(feature = "plugins")]
     {
     let lib = unsafe { Library::new(dll_path("zenfile_plugins.dll")).ok()? };
     type FnPreview = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
@@ -802,25 +802,33 @@ pub struct PluginsApi {
     pub idx_release: Option<unsafe extern "C" fn() -> i32>,
     pub idx_rebuild: Option<unsafe extern "C" fn() -> i32>,
     pub idx_cancel: Option<unsafe extern "C" fn() -> i32>,
+    /// v10.2：某目录子项「状态 + 子树大小」，画列表占用条用（可选符号）。
+    pub idx_dir_stats: Option<unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32>,
+    /// v11：NTFS 已删除文件恢复插件（可选符号，旧组件缺失时功能关闭）。
+    pub recovery_probe: Option<unsafe extern "C" fn(*mut u8, usize) -> i32>,
+    pub recovery_set: Option<unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i32>,
+    pub recovery_scan: Option<unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32>,
+    pub recovery_restore:
+        Option<unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut u8, usize) -> i32>,
 }
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 static PLUGINS: OnceLock<Option<PluginsApi>> = OnceLock::new();
 
 pub fn plugins() -> Option<&'static PluginsApi> {
     // mini 版不随包发 zenfile_plugins.dll：连载入尝试都不做，插件宿主
     // 在这个发行版里根本不存在（`dll_path` 也永远不会被查到）。
-    #[cfg(feature = "mini")]
+    #[cfg(not(feature = "plugins"))]
     {
         None
     }
-    #[cfg(not(feature = "mini"))]
+    #[cfg(feature = "plugins")]
     {
         PLUGINS.get_or_init(|| unsafe { load_plugins().ok() }).as_ref()
     }
 }
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 unsafe fn load_plugins() -> Result<PluginsApi, String> {
     let lib = Library::new(dll_path("zenfile_plugins.dll")).map_err(|e| format!("{e}"))?;
     let api = PluginsApi {
@@ -861,6 +869,11 @@ unsafe fn load_plugins() -> Result<PluginsApi, String> {
         idx_release: sym(&lib, b"zf_index_release").ok(),
         idx_rebuild: sym(&lib, b"zf_index_rebuild").ok(),
         idx_cancel: sym(&lib, b"zf_index_cancel").ok(),
+        idx_dir_stats: sym(&lib, b"zf_index_dir_stats").ok(),
+        recovery_probe: sym(&lib, b"zf_recovery_probe").ok(),
+        recovery_set: sym(&lib, b"zf_recovery_set").ok(),
+        recovery_scan: sym(&lib, b"zf_recovery_scan").ok(),
+        recovery_restore: sym(&lib, b"zf_recovery_restore").ok(),
         _lib: lib,
     };
     for (i, id) in ["builtin.preview", "builtin.context_menu", "builtin.command"].iter().enumerate() {
@@ -928,6 +941,62 @@ pub fn index_status() -> Option<String> {
     ow_sized(|p, c| unsafe { f(p, c) })
 }
 
+/// 某目录的「子项状态 + 子树大小」JSON（`zf_index_dir_stats`，真实契约）。
+///
+/// ```json
+/// {"state":"ready","complete":true,"truncated":false,
+///  "items":{"报告.docx":{"s":12345,"k":0,"d":0},
+///           "照片":{"s":99887766,"k":0,"d":1}}}
+/// ```
+///
+/// 键序固定（`state`、`complete`、`truncated`、`items`），但解析方**不得依赖
+/// 顺序**：宿主按名取字段，未知的顶层 / 子项字段一律忽略（插件以后加字段不该
+/// 把整列打成「未收录」）。
+///
+/// * `state`：`ready|scanning|idle|error`，与 `zf_index_status` 的 `state`
+///   同源；
+/// * `complete`：当前内存索引是否已完整（= `state == "ready"`）。重建期间内存
+///   里仍是上一次已提交的快照，所以 `scanning` 时 `items` 里的 `s` 是「马上
+///   要变的值」，但条目本身确实在索引里，`k` 依旧报 0；
+/// * `truncated`：`items` 是否被插件侧的上界截断（`DIR_STATS_MAX_ITEMS` =
+///   20,000 条，或 `DIR_STATS_MAX_BYTES` = 3 MiB 的字节兜底）。它**只**说明
+///   「这张表是前缀」：宿主照画已有条目，被砍掉的尾巴按「缺失」处理，
+///   绝不能因此把整个目录降级成「未收录 / 出错」；当前可见目录被截断时，
+///   状态栏会多一句非阻塞说明（`App::poll_index_trunc_note`）；
+/// * `items`：**只包含索引里真实存在的子项**，key 是子项名（不是路径）。
+///   * `s`：文件 = 文件本身字节数；目录 = 整棵子树的文件字节和；
+///   * `d`：1 = 目录，0 = 文件（宿主目前不依赖它，用自己的枚举判断）；
+///   * `k`：**插件只输出 `0`** —— 出现在 `items` 里就表示「这一条在索引里」，
+///     与 `state` 无关（`scanning` 时返回的是上一次已提交的快照）。`1`
+///     （索引中）/ `2`（未收录）**不由插件输出**，由宿主推导：`items` 里没有
+///     这个名字时，`complete == false && state == "scanning"` → 1（画扫光），
+///     其余（`ready|idle|error`）→ 2（只留极淡的轨道）。解析器仍然接受插件
+///     未来可能输出的 0/1/2 并原样保留（超出范围夹到 2）。
+///
+/// 缓冲约定：本接口走 `ow_sized` 的「负长度重试」——
+/// 先用 4096 B 缓冲调一次；DLL 写不下时返回 `-(实际需要的字节数)`，宿主按该
+/// 值把缓冲扩到**恰好**那么大再调一次（只重试一次，上限 4 MiB，挡住损坏 /
+/// 恶意长度）；返回 `>= 0` 即已写入的字节数（按 UTF-8 解码，非法 UTF-8 视为
+/// 失败）。`-1` 是插件的通用失败码，不重试。
+///
+/// 返回 `None` 的情形只有四种：符号缺失（旧版 DLL）、插件返回 `-1`（通用
+/// 失败码）、所需缓冲超过 4 MiB 上限、以及内容不是合法 UTF-8。注意「目录不在
+/// 索引里 / 索引为空 / 路径非法」**不是** `None` —— 那种情况插件返回的是
+/// `{"state":…,"complete":…,"truncated":false,"items":{}}`。调用方拿到 `None`
+/// 时整体退回旧画法（文件画纯蓝条、文件夹不画条），不会 panic，也不会把列表
+/// 当成错误。
+pub fn index_dir_stats(dir: &str) -> Option<String> {
+    let f = plugins()?.idx_dir_stats?;
+    let b = dir.as_bytes();
+    ow_sized(|p, c| unsafe { f(b.as_ptr(), b.len(), p, c) })
+}
+
+/// `zf_index_dir_stats` 符号是否存在。旧版 DLL 缺这个符号时列表必须整体
+/// 退回旧画法（文件夹不画条、文件画纯蓝条），调用方用它避免无谓的调用。
+pub fn index_dir_stats_available() -> bool {
+    plugins().and_then(|p| p.idx_dir_stats).is_some()
+}
+
 /// limit <= 0 表示使用插件设置里的 max_results。
 pub fn index_query(q: &str, limit: i32) -> Option<String> {
     let f = plugins()?.idx_query?;
@@ -958,6 +1027,44 @@ pub fn index_cancel() {
 
 pub fn index_available() -> bool {
     plugins().map(|p| p.idx_query.is_some() && p.idx_status.is_some()).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// zenfile.recovery：NTFS 已删除文件恢复插件
+// ---------------------------------------------------------------------------
+
+pub fn recovery_available() -> bool {
+    plugins().map(|p| p.recovery_scan.is_some() && p.recovery_restore.is_some())
+        .unwrap_or(false)
+}
+
+pub fn recovery_probe() -> Option<String> {
+    call_buf(plugins().and_then(|p| p.recovery_probe), 1 << 12)
+}
+
+pub fn recovery_set(key: &str, value: &str) -> bool {
+    let Some(p) = plugins() else { return false };
+    let Some(f) = p.recovery_set else { return false };
+    let k = key.as_bytes();
+    let v = value.as_bytes();
+    unsafe { f(k.as_ptr(), k.len(), v.as_ptr(), v.len()) == 0 }
+}
+
+pub fn recovery_push_settings(pairs: &[(String, String)]) {
+    for (k, v) in pairs { recovery_set(k, v); }
+}
+
+pub fn recovery_scan(drive: char) -> Option<String> {
+    let f = plugins()?.recovery_scan?;
+    let b = [drive as u8];
+    ow_sized(|p, c| unsafe { f(b.as_ptr(), b.len(), p, c) })
+}
+
+pub fn recovery_restore(id: &str, dest: &str) -> Option<String> {
+    let f = plugins()?.recovery_restore?;
+    let a = id.as_bytes();
+    let b = dest.as_bytes();
+    ow_sized(|p, c| unsafe { f(a.as_ptr(), a.len(), b.as_ptr(), b.len(), p, c) })
 }
 
 

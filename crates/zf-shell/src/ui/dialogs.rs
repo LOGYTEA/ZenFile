@@ -6,9 +6,9 @@
 
 use super::*;
 use crate::ops::OpUnit;
-use crate::theme::{OP_W, OP_H_BAR, OP_H_SPEED, RENAME_FAIL_H, RENAME_FAIL_W};
+use crate::theme::{OP_W, OP_H_BAR, RENAME_FAIL_H, RENAME_FAIL_W};
 use crate::app::RenameFailure;
-use crate::{anim, sysinfo};
+use crate::{anim, opchart, sysinfo};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const PAD: f32 = 20.0;
@@ -605,9 +605,14 @@ fn dinfo_cell(
          &fit(p, value, 11.0, (r.right() - 6.0 - vx).max(20.0)), 11.0, t.text);
 }
 
-/// 「硬盘信息」卡片高度：38 表头 + 6 间距 + 两行各 24 + 6 行距 + 4 下留白。
-const DISK_CARD_H: f32 = 38.0 + 6.0 + 24.0 + 6.0 + 24.0 + 4.0;
+/// 「硬盘信息」卡片高度：38 表头 + 6 间距 + 单行 24 + 4 下留白。
+const DISK_CARD_H: f32 = 38.0 + 6.0 + 24.0 + 4.0;
 const DISK_CHIP_COUNT: usize = 6;
+const DISK_CHIP_W: f32 = 136.0;
+const DISK_CHIP_H: f32 = 24.0;
+const DISK_CHIP_GAP: f32 = 6.0;
+/// 跑马灯速度：约 6.8 秒走完一个 chip，保证长链路串也能读清。
+const DISK_SCROLL_SPEED: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiskChipKind {
@@ -665,29 +670,38 @@ fn disk_chip_color(kind: DiskChipKind) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn disk_chip_rects(card: Rect) -> [Rect; DISK_CHIP_COUNT] {
-    let inner = Rect::from_min_max(
+/// 单行 chip 轨道：表头 38 pt 下留 6 pt，左右各 14 pt。
+fn disk_chip_row(card: Rect) -> Rect {
+    Rect::from_min_size(
         egui::pos2(card.left() + 14.0, card.top() + 44.0),
-        egui::pos2(card.right() - 14.0, card.bottom() - 4.0),
-    );
-    let gap = 6.0;
-    let w = ((inner.width() - gap * 2.0) / 3.0).max(20.0);
-    let h = ((inner.height() - gap) / 2.0).max(18.0);
-    std::array::from_fn(|i| {
-        let col = i % 3;
-        let row = i / 3;
-        Rect::from_min_size(
-            egui::pos2(inner.left() + col as f32 * (w + gap), inner.top() + row as f32 * (h + gap)),
-            egui::vec2(w, h),
-        )
-    })
+        egui::vec2((card.width() - 28.0).max(40.0), DISK_CHIP_H),
+    )
 }
 
-/// 硬盘信息已拆成类别 chip；保留此名称给状态栏以外需要完整单行文本的调用点。/// 驱动器属性页的「硬盘信息」卡（常规信息之后）。
+/// 固定 chip 宽度，避免长链路串被挤成省略号；超出轨道宽度时由跑马灯补偿。
+fn disk_chip_xs(count: usize) -> (Vec<f32>, f32) {
+    let xs = (0..count)
+        .map(|i| i as f32 * (DISK_CHIP_W + DISK_CHIP_GAP))
+        .collect();
+    let content_w = count as f32 * DISK_CHIP_W
+        + count.saturating_sub(1) as f32 * DISK_CHIP_GAP;
+    (xs, content_w)
+}
+
+/// 超出可视宽度才滚动；循环长度多留一个 GAP，让首尾副本无缝衔接。
+fn disk_marquee_offset(time_s: f64, content_w: f32, viewport_w: f32) -> f32 {
+    if content_w <= viewport_w { return 0.0; }
+    let cycle = (content_w + DISK_CHIP_GAP) as f64;
+    (time_s * DISK_SCROLL_SPEED as f64).rem_euclid(cycle) as f32
+}
+
+/// 驱动器属性页的「硬盘信息」卡（常规信息之后）。
 ///
-/// 只读 `diskinfo::cached()`：缓存未命中立刻画占位，绝不在这条绘制路径上
-/// 查询 WMI / SetupAPI（后台采集完成后由 `diskinfo::request` 的 `wake_ui()`
-/// 触发重绘）。`?` 悬停用 `Area(Order::Tooltip)` 逐条列出判定依据。
+/// 彩色 chip 现在排成单行轨道；内容超出窗口宽度时以慢速跑马灯无缝循环，
+/// 避免两行布局挤到下方卡片。只读 `diskinfo::cached()`：缓存未命中立刻画
+/// 占位，绝不在这条绘制路径上查询 WMI / SetupAPI（后台采集完成后由
+/// `diskinfo::request` 的 `wake_ui()` 触发重绘）。`?` 悬停用
+/// `Area(Order::Tooltip)` 逐条列出判定依据。
 fn draw_disk_info_card(
     d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect,
     view: &PropertiesView,
@@ -713,32 +727,57 @@ fn draw_disk_info_card(
     hline(p, cr.left() + 12.0, cr.right() - 12.0, cr.top() + 38.0,
           anim::dim(t.divider, a));
 
-    let chip_rects = disk_chip_rects(cr);
+    let row = disk_chip_row(cr);
+    let clipped = p.with_clip_rect(row);
+    let (chip_xs, content_w) = disk_chip_xs(DISK_CHIP_COUNT);
     let Some(info) = info else {
         d.ctx.request_repaint_after(Duration::from_millis(40));
         let pulse = 0.5 + 0.5 * (d.ctx.input(|i| i.time) as f32 * 3.0).sin();
         let fill = anim::mix(t.control_bg, t.control_hover, 0.12 + 0.10 * pulse);
-        for chip in chip_rects {
-            p.rect_filled(chip, CornerRadius::same(6), anim::dim(fill, a));
-            p.rect_stroke(chip, CornerRadius::same(6),
-                          Stroke::new(1.0_f32, anim::dim(t.control_border, a)),
-                          egui::StrokeKind::Inside);
+        for x in &chip_xs {
+            let chip = Rect::from_min_size(
+                egui::pos2(row.left() + x, row.top()),
+                egui::vec2(DISK_CHIP_W, DISK_CHIP_H));
+            clipped.rect_filled(chip, CornerRadius::same(6), anim::dim(fill, a));
+            clipped.rect_stroke(chip, CornerRadius::same(6),
+                                Stroke::new(1.0_f32, anim::dim(t.control_border, a)),
+                                egui::StrokeKind::Inside);
         }
         return;
     };
 
-    for (spec, chip) in disk_chip_specs(&info).into_iter().zip(chip_rects) {
-        let color = disk_chip_color(spec.kind);
-        p.rect_filled(chip, CornerRadius::same(6),
-                      anim::mix(anim::dim(t.control_bg, a), color, 0.16 * a));
-        p.rect_stroke(chip, CornerRadius::same(6),
-                      Stroke::new(1.0_f32, anim::mix(anim::dim(t.control_border, a), color, 0.42 * a)),
-                      egui::StrokeKind::Inside);
-        text(p, egui::pos2(chip.left() + 9.0, chip.top() + 8.0), Align2::LEFT_CENTER,
-             spec.label, 9.0, anim::dim(anim::mix(t.text_sub, color, 0.45), a));
-        text(p, egui::pos2(chip.left() + 9.0, chip.top() + 17.0), Align2::LEFT_CENTER,
-             &fit(p, &spec.value, 10.5, chip.width() - 18.0), 10.5,
-             anim::dim(t.text, a));
+    let specs = disk_chip_specs(&info);
+    let overflow = content_w > row.width() + 0.5;
+    if overflow { d.ctx.request_repaint_after(Duration::from_millis(40)); }
+    let off = if overflow {
+        disk_marquee_offset(d.ctx.input(|i| i.time), content_w, row.width())
+    } else {
+        0.0
+    };
+    // 首尾各画一份：偏移走到一个循环时第二份正好接上第一份，没有跳帧。
+    let copies = if overflow { 2 } else { 1 };
+    for copy in 0..copies {
+        let base = row.left() - off + copy as f32 * (content_w + DISK_CHIP_GAP);
+        for (spec, x) in specs.iter().zip(chip_xs.iter()) {
+            let chip = Rect::from_min_size(
+                egui::pos2(base + x, row.top()),
+                egui::vec2(DISK_CHIP_W, DISK_CHIP_H));
+            if chip.right() < row.left() || chip.left() > row.right() { continue; }
+            let color = disk_chip_color(spec.kind);
+            clipped.rect_filled(chip, CornerRadius::same(6),
+                                anim::mix(anim::dim(t.control_bg, a), color, 0.16 * a));
+            clipped.rect_stroke(chip, CornerRadius::same(6),
+                                Stroke::new(1.0_f32,
+                                            anim::mix(anim::dim(t.control_border, a), color, 0.42 * a)),
+                                egui::StrokeKind::Inside);
+            text(&clipped, egui::pos2(chip.left() + 9.0, chip.top() + 7.0),
+                 Align2::LEFT_CENTER, spec.label, 9.0,
+                 anim::dim(anim::mix(t.text_sub, color, 0.45), a));
+            text(&clipped, egui::pos2(chip.left() + 9.0, chip.top() + 17.0),
+                 Align2::LEFT_CENTER,
+                 &fit(&clipped, &spec.value, 10.5, chip.width() - 18.0), 10.5,
+                 anim::dim(t.text, a));
+        }
     }
 
     // 行尾 `?`：悬停展示每项判定依据。
@@ -1502,13 +1541,13 @@ fn draw_format_card(
         .unwrap_or_else(|| crate::devices::default_fs(class));
     let unit = crate::devices::current_allocation_unit(&view.path)
         .map(crate::devices::unit_label).unwrap_or_else(|| "未知".to_owned());
-    text(p, egui::pos2(r.left() + 14.0, r.top() + 58.0), Align2::LEFT_CENTER,
+    text(p, egui::pos2(r.left() + 14.0, r.top() + 50.0), Align2::LEFT_CENTER,
          &format!("文件系统 {fs}  ·  分配单位 {unit}"), 11.0, t.text);
-    text(p, egui::pos2(r.left() + 14.0, r.top() + 78.0), Align2::LEFT_CENTER,
+    text(p, egui::pos2(r.left() + 14.0, r.top() + 65.0), Align2::LEFT_CENTER,
          "可指定簇大小、卷标与快速格式化；需二次确认", 9.5, t.text_sub);
     let bw = 128.0;
     let br = Rect::from_min_size(
-        egui::pos2(r.right() - 14.0 - bw, r.bottom() - 38.0), egui::vec2(bw, 28.0));
+        egui::pos2(r.right() - 14.0 - bw, r.bottom() - 30.0), egui::vec2(bw, 26.0));
     if dbutton(d, ui, p, br, "格式化…", true, true, "fmt", "wizard") {
         actions.push(Action::OpenFormat { path: view.path.clone() });
     }
@@ -1525,12 +1564,12 @@ fn draw_disk_cleanup_card(
     let mut actions = Vec::new();
     dcard_head(d, p, r, "磁盘清理", MonoIcon::Puzzle);
     let desc = "清理系统垃圾 / 回收站，或用 TreeMap 分析各目录实际占用";
-    text(p, egui::pos2(r.left() + 14.0, r.top() + 54.0), Align2::LEFT_CENTER,
+    text(p, egui::pos2(r.left() + 14.0, r.top() + 50.0), Align2::LEFT_CENTER,
          &fit(p, desc, 10.0, r.width() - 28.0), 10.0, t.text_sub);
     let bw = 110.0;
-    let by = r.bottom() - 34.0;
+    let by = r.bottom() - 28.0;
     let bx = r.right() - 14.0 - bw;
-    let br = Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, 28.0));
+    let br = Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, 26.0));
     let al = br.translate(egui::vec2(-(bw + 8.0), 0.0));
     if dbutton(d, ui, p, al, "空间分析", false, true, "clean", "analyse") {
         actions.push(Action::OpenSpaceAnalysis { path: view.path.clone() });
@@ -1559,6 +1598,9 @@ struct PropDraft {
     acl_principal: String,
     acl_right: String,
     acl_allow: bool,
+    /// Two-step destructive-action confirmation, scoped to this dialog.
+    confirm_delete_share: bool,
+    acl_confirm: Option<String>,
     /// Selected target filesystem for the 格式化 card (NTFS / FAT32 / exFAT / ReFS).
     format_fs: String,
 }
@@ -1569,7 +1611,8 @@ fn draft_id(view: &PropertiesView) -> Id {
 
 fn seed_draft(view: &PropertiesView) -> PropDraft {
     let st = view.stat.as_ref();
-    let own = st.and_then(|s| s.own_share.clone());
+    let own_name = st.and_then(|s| s.own_share.clone());
+    let own_entry = st.and_then(|s| s.share.shares.iter().find(|s| s.name == own_name.as_deref().unwrap_or("")));
     PropDraft {
         // Before the async stat arrives the icon file is empty; applying the
         // default draft then wrote "IconResource=,3" into desktop.ini. Always
@@ -1577,14 +1620,16 @@ fn seed_draft(view: &PropertiesView) -> PropDraft {
         icon_file: st.map(|s| s.icon.file.clone()).filter(|f| !f.is_empty())
             .unwrap_or_else(|| crate::foldericon::presets()[0].1.clone()),
         icon_index: st.map(|s| s.icon.index).unwrap_or(3),
-        share_on: own.is_some(),
-        share_name: own.unwrap_or_else(|| folder_name(&view.path)),
-        share_remark: String::new(),
-        share_all: false,
-        share_max: 0,
+        share_on: own_name.is_some(),
+        share_name: own_name.unwrap_or_else(|| folder_name(&view.path)),
+        share_remark: own_entry.map(|s| s.remark.clone()).unwrap_or_default(),
+        share_all: own_entry.map(|s| s.perm.contains("完全") || s.perm.contains("ALL")).unwrap_or(false),
+        share_max: own_entry.map(|s| s.max_uses).unwrap_or(0),
         acl_principal: String::new(),
         acl_right: "RX".to_string(),
         acl_allow: true,
+        confirm_delete_share: false,
+        acl_confirm: None,
         format_fs: {
             // Only drive roots need a device classification; classifying a
             // regular file would issue a storage IOCTL on every dialog open.
@@ -1768,7 +1813,7 @@ fn draw_general_tab(
     }
 
     // --- attribute switches / 格式化 + 磁盘清理 -------------------------------
-    let mut prev_bottom = c2.bottom() + 10.0;
+    let mut prev_bottom = c2.bottom() + if view.is_drive { 6.0 } else { 10.0 };
     if view.is_drive {
         // 「硬盘信息」卡：介质 / 通道·协议 / 形态 / 连接方式 / 实测顺序读 / 容量。
         // 只读 `diskinfo::cached()`，未命中先画骨架（后台采集完成会 request_repaint）。
@@ -1776,21 +1821,21 @@ fn draw_general_tab(
         let cd = Rect::from_min_size(egui::pos2(body.left() + PAD, prev_bottom),
                                      egui::vec2(cw, DISK_CARD_H));
         draw_disk_info_card(d, ui, p, cd, view);
-        prev_bottom = cd.bottom() + 10.0;
+        prev_bottom = cd.bottom() + 6.0;
         // Drives replace the file-only 属性 / 文件检验 cards with 格式化
         // (choose a filesystem, then confirm) and 磁盘清理. Both are gated by
         // the device class: optical / floppy / network volumes get a short
         // explanatory card instead of hard-disk-only controls.
         let class = crate::devices::classify(&view.path);
         let cf = Rect::from_min_size(egui::pos2(body.left() + PAD, prev_bottom),
-                                     egui::vec2(cw, 132.0));
+                                     egui::vec2(cw, 98.0));
         actions.extend(draw_format_card(d, ui, p, cf, view));
-        prev_bottom = cf.bottom() + 10.0;
+        prev_bottom = cf.bottom() + 6.0;
         if crate::devices::can_cleanup(class) {
             let cc = Rect::from_min_size(egui::pos2(body.left() + PAD, prev_bottom),
-                                         egui::vec2(cw, 92.0));
+                                         egui::vec2(cw, 72.0));
             actions.extend(draw_disk_cleanup_card(d, ui, p, cc, view));
-            prev_bottom = cc.bottom() + 10.0;
+            prev_bottom = cc.bottom() + 6.0;
         }
     } else {
     // --- attribute switches: two aligned columns on one COMPACT row ---------
@@ -1843,7 +1888,8 @@ fn draw_general_tab(
     let c4 = Rect::from_min_max(
         egui::pos2(body.left() + PAD, prev_bottom),
         egui::pos2(body.right() - PAD, body.bottom() - 12.0));
-    if c4.height() > 86.0 {
+    // 驱动器根已经有「容量 / 占用空间」，不再画一份会顶到底部按钮的「磁盘占用」。
+    if !view.is_drive && c4.height() > 86.0 {
         dcard_head(d, p, c4, "磁盘占用", MonoIcon::HardDrive);
         let rf = Rect::from_min_size(
             egui::pos2(c4.right() - 82.0, c4.top() + 7.0), egui::vec2(74.0, 24.0));
@@ -1960,7 +2006,7 @@ fn draw_share_tab(
     let mut actions = Vec::new();
     let cw = body.width() - PAD * 2.0;
     let st = view.stat.as_ref();
-    let bottom = body.bottom() - 30.0;
+    let is_shared = st.and_then(|s| s.own_share.as_ref()).is_some();
     let mut dr = read_draft(d, view);
 
     let c1 = Rect::from_min_size(egui::pos2(body.left() + PAD, body.top() + 14.0),
@@ -1979,7 +2025,16 @@ fn draw_share_tab(
     }
     let row = |top: f32| Rect::from_min_size(egui::pos2(c1.left() + 16.0, c1.top() + top),
                                             egui::vec2(c1.width() - 32.0, 27.0));
-    dinput(d, ui, p, row(78.0), "共享名", &mut dr.share_name);
+    if is_shared {
+        let rr = row(78.0);
+        p.rect_filled(rr, CornerRadius::same(5), t.control_bg);
+        text(p, egui::pos2(rr.left() + 10.0, rr.center().y), Align2::LEFT_CENTER,
+             &fit(p, &dr.share_name, 10.5, rr.width() - 20.0), 10.5, t.text);
+        text(p, egui::pos2(rr.right() - 10.0, rr.center().y), Align2::RIGHT_CENTER,
+             "共享名创建后不可修改", 9.0, t.text_faint);
+    } else {
+        dinput(d, ui, p, row(78.0), "共享名", &mut dr.share_name);
+    }
     dinput(d, ui, p, row(110.0), "备注", &mut dr.share_remark);
     text(p, egui::pos2(row(142.0).left(), row(142.0).center().y),
          Align2::LEFT_CENTER, "共享权限", 10.5, t.text_sub);
@@ -2020,19 +2075,26 @@ fn draw_share_tab(
                                                 c1.bottom() - 34.0),
                                      egui::vec2(bw, 28.0));
     let del_r = apply_r.translate(egui::vec2(bw + 8.0, 0.0));
-    if dbutton(d, ui, p, apply_r, "创建共享", true, dr.share_on, "share", "apply") {
+    if dbutton(d, ui, p, apply_r, if is_shared { "保存更改" } else { "创建共享" }, true, dr.share_on, "share", "apply") {
         actions.push(Action::CreateShare {
             path: view.path.clone(), name: dr.share_name.clone(),
             remark: dr.share_remark.clone(), all_access: dr.share_all,
             max_uses: dr.share_max,
         });
     }
-    if dbutton(d, ui, p, del_r, "删除共享", false, true, "share", "delete") {
-        actions.push(Action::DeleteShare { name: dr.share_name.clone() });
+    if dbutton(d, ui, p, del_r, if dr.confirm_delete_share { "确认删除" } else { "删除共享" }, false, is_shared, "share", "delete") {
+        if dr.confirm_delete_share {
+            actions.push(Action::DeleteShare { path: view.path.clone(), name: dr.share_name.clone() });
+            dr.confirm_delete_share = false;
+        } else {
+            dr.confirm_delete_share = true;
+        }
     }
 
+    let share_count = st.map(|s| s.share.shares.len()).unwrap_or(0);
+    let c2h = (54.0 + share_count as f32 * 36.0).clamp(96.0, 420.0);
     let c2 = Rect::from_min_size(egui::pos2(body.left() + PAD, c1.bottom() + 10.0),
-                                 egui::vec2(cw, 158.0));
+                                 egui::vec2(cw, c2h));
     dcard_head(d, p, c2, "本机共享", MonoIcon::Apps);
     if let Some(si) = st.map(|s| &s.share) {
         let list: Vec<&sysinfo::ShareEntry> = si.shares.iter().collect();
@@ -2040,7 +2102,7 @@ fn draw_share_tab(
             text(p, egui::pos2(c2.left() + 16.0, c2.top() + 56.0), Align2::LEFT_CENTER,
                  &fit(p, err, 10.0, c2.width() - 32.0), 10.0, t.danger);
         }
-        for (i, sh) in list.iter().take(3).enumerate() {
+        for (i, sh) in list.iter().enumerate() {
             let rr = Rect::from_min_size(
                 egui::pos2(c2.left() + 8.0, c2.top() + 42.0 + i as f32 * 36.0),
                 egui::vec2(c2.width() - 16.0, 36.0));
@@ -2067,8 +2129,8 @@ fn draw_share_tab(
              "正在读取共享信息…", 10.5, t.text_sub);
     }
 
-    let c3 = Rect::from_min_max(egui::pos2(body.left() + PAD, c2.bottom() + 10.0),
-                                egui::pos2(body.right() - PAD, bottom));
+    let c3 = Rect::from_min_size(egui::pos2(body.left() + PAD, c2.bottom() + 10.0),
+                                 egui::vec2(cw, 78.0));
     if c3.height() > 30.0 {
         dcard(p, c3, t);
         let own = st.and_then(|s| s.own_share.as_ref());
@@ -2144,7 +2206,6 @@ fn draw_security_tab(
     let mut actions = Vec::new();
     let cw = body.width() - PAD * 2.0;
     let st = view.stat.as_ref();
-    let bottom = body.bottom() - 30.0;
     let mut dr = read_draft(d, view);
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "当前用户".into());
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
@@ -2158,7 +2219,7 @@ fn draw_security_tab(
     let rows: [(MonoIcon, &str, String); 4] = [
         (MonoIcon::Info, "名称", name.to_string()),
         (MonoIcon::FolderOpen, "类型", kind),
-        (MonoIcon::Apps, "当前用户", who.clone()),
+        (MonoIcon::Apps, "进程账户", who.clone()),
         (MonoIcon::Shield, "权限来源", "对象安全描述符".into()),
     ];
     for (i, (ic, label, value)) in rows.iter().enumerate() {
@@ -2173,8 +2234,9 @@ fn draw_security_tab(
         dinfo_cell(d, p, cell, *ic, label, value, t);
     }
 
+    let acl_count = st.map(|s| s.acl.entries.len()).unwrap_or(0);
     let c2 = Rect::from_min_size(egui::pos2(body.left() + PAD, c1.bottom() + 10.0),
-                                 egui::vec2(cw, 176.0));
+                                 egui::vec2(cw, (60.0 + acl_count as f32 * 28.0).max(112.0)));
     dcard_head(d, p, c2, "组或用户权限", MonoIcon::Shield);
     let refresh = Rect::from_min_size(egui::pos2(c2.right() - 88.0, c2.top() + 7.0),
                                      egui::vec2(74.0, 24.0));
@@ -2275,8 +2337,8 @@ fn draw_security_tab(
         }
     }
 
-    let c3 = Rect::from_min_max(egui::pos2(body.left() + PAD, c2.bottom() + 10.0),
-                                egui::pos2(body.right() - PAD, bottom));
+    let c3 = Rect::from_min_size(egui::pos2(body.left() + PAD, c2.bottom() + 10.0),
+                                 egui::vec2(cw, 236.0));
     dcard_head(d, p, c3, "编辑权限", MonoIcon::Shield);
     // Which trustee the cards act on: picked in the list above, or typed here
     // for a new one. A live lookup of that trustee's actual rights drives the
@@ -2329,10 +2391,15 @@ fn draw_security_tab(
         if dclick(d.ctx, &resp) {
             dr.acl_right = (*code).to_string();
             dr.acl_allow = true;
-            actions.push(Action::SetAccessRight {
-                path: view.path.clone(), principal: dr.acl_principal.clone(),
-                right: dr.acl_right.clone(), allow: true,
-            });
+            if dr.acl_confirm.as_deref() == Some(dr.acl_principal.as_str()) {
+                actions.push(Action::SetAccessRight {
+                    path: view.path.clone(), principal: dr.acl_principal.clone(),
+                    right: dr.acl_right.clone(), allow: true,
+                });
+                dr.acl_confirm = None;
+            } else {
+                dr.acl_confirm = Some(dr.acl_principal.clone());
+            }
         }
     }
     // Clicking a permission block above already applies it directly as
@@ -2349,11 +2416,18 @@ fn draw_security_tab(
     let rr = anim::scale(rem_r, press);
     p.rect_filled(rr, CornerRadius::same(8), anim::mix(anim::dim(t.danger, 0.12), t.control_hover, hov));
     p.rect_stroke(rr, CornerRadius::same(8), Stroke::new(1.0_f32, anim::dim(t.danger, 0.55)), egui::StrokeKind::Inside);
-    text(p, rr.center(), Align2::CENTER_CENTER, "移除此用户", 12.0, t.danger);
+    let confirming = dr.acl_confirm.as_deref() == Some(dr.acl_principal.as_str());
+    text(p, rr.center(), Align2::CENTER_CENTER,
+         if confirming { "再次点击确认移除" } else { "移除此用户" }, 12.0, t.danger);
     if dclick(d.ctx, &resp) {
-        actions.push(Action::RemoveAccessPrincipal {
-            path: view.path.clone(), principal: dr.acl_principal.clone(),
-        });
+        if confirming {
+            actions.push(Action::RemoveAccessPrincipal {
+                path: view.path.clone(), principal: dr.acl_principal.clone(),
+            });
+            dr.acl_confirm = None;
+        } else {
+            dr.acl_confirm = Some(dr.acl_principal.clone());
+        }
     }
     write_draft(d, view, &dr);
     draw_prop_status(d, p, body, &view.status);
@@ -2996,11 +3070,11 @@ fn draw_prop_footer(
     let mut actions = Vec::new();
     let ro = view.draft_readonly;
     let hi = view.draft_hidden;
-    let dirty = view.tab == 0 && (ro != view.readonly || hi != view.hidden);
+    let dirty = ro != view.readonly || hi != view.hidden;
     // 个性化: the icon draft is applied by THESE buttons, never by the
     // preset grid. An independent "应用图标" button used to duplicate this.
     let icon_draft = read_draft(d, view);
-    let icon_dirty = view.tab == 3 && view.is_dir && view.stat.as_ref()
+    let icon_dirty = view.is_dir && view.stat.as_ref()
         .map(|s| icon_draft.icon_file != s.icon.file || icon_draft.icon_index != s.icon.index)
         .unwrap_or(false);
     let enabled = dirty || icon_dirty;
@@ -3016,28 +3090,17 @@ fn draw_prop_footer(
     if dbutton(d, ui, p, cancel_r, "取消", false, true, "prop", "cancel") {
         actions.push(Action::CloseProperties);
     }
+    let commit = |close: bool| Action::CommitProperties {
+        path: view.path.clone(), readonly: ro, hidden: hi,
+        write_attributes: dirty,
+        icon: if icon_dirty { Some((icon_draft.icon_file.clone(), icon_draft.icon_index)) } else { None },
+        close,
+    };
     if dbutton(d, ui, p, apply_r, "应用", false, enabled, "prop", "apply") {
-        actions.push(Action::SetFileAttributes {
-            path: view.path.clone(), readonly: ro, hidden: hi,
-        });
-        if view.tab == 3 && view.is_dir {
-            actions.push(Action::ApplyFolderIcon {
-                path: view.path.clone(), file: icon_draft.icon_file.clone(),
-                index: icon_draft.icon_index,
-            });
-        }
+        actions.push(commit(false));
     }
     if dbutton(d, ui, p, ok_r, "确定", true, true, "prop", "ok") {
-        actions.push(Action::SetFileAttributes {
-            path: view.path.clone(), readonly: ro, hidden: hi,
-        });
-        if view.tab == 3 && view.is_dir {
-            actions.push(Action::ApplyFolderIcon {
-                path: view.path.clone(), file: icon_draft.icon_file.clone(),
-                index: icon_draft.icon_index,
-            });
-        }
-        actions.push(Action::CloseProperties);
+        actions.push(commit(true));
     }
     let note_w = (cancel_r.left() - r.left() - PAD - 12.0).max(40.0);
     text(p, egui::pos2(r.left() + PAD, r.center().y - 9.0), Align2::LEFT_CENTER,
@@ -3075,12 +3138,27 @@ fn draw_prop_page(
 ) -> Vec<Action> {
     let p = ui.painter().clone();
     let p = &p;
-    match page {
-        1 => draw_share_tab(d, ui, p, body, view, name),
-        2 => draw_security_tab(d, ui, p, body, view, name),
-        3 => draw_personalize_tab(d, ui, p, body, view, name),
-        _ => draw_general_tab(d, ui, p, body, view, name),
-    }
+    let share_count = view.stat.as_ref().map(|s| s.share.shares.len()).unwrap_or(0);
+    let acl_count = view.stat.as_ref().map(|s| s.acl.entries.len()).unwrap_or(0);
+    let content_h = match page {
+        0 => if view.is_drive { 1180.0 } else if view.is_dir { 840.0 } else { 660.0 },
+        1 => 14.0 + 244.0 + 10.0 + (54.0 + share_count as f32 * 36.0).clamp(96.0, 420.0) + 10.0 + 78.0 + 14.0,
+        2 => 14.0 + 100.0 + 10.0 + (60.0 + acl_count as f32 * 28.0).max(112.0) + 10.0 + 236.0 + 14.0,
+        _ => body.height(),
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("zf-prop-scroll", view.page_gen, page))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content = Rect::from_min_size(body.min,
+                egui::vec2(body.width(), content_h.max(body.height())));
+            match page {
+                1 => draw_share_tab(d, ui, p, content, view, name),
+                2 => draw_security_tab(d, ui, p, content, view, name),
+                3 => draw_personalize_tab(d, ui, p, content, view, name),
+                _ => draw_general_tab(d, ui, p, content, view, name),
+            }
+        }).inner
 }
 
 fn draw_properties_content(
@@ -3144,7 +3222,7 @@ fn draw_properties_content(
     // 多开属性窗口时一个窗口切页就会让另一个窗口也蒙上半透明遮罩（整体变灰）。
     // 用 page_gen 把动画状态限定到本窗口。
     let reveal = anim::since_change(d.ctx, ("prop-page-reveal", view.page_gen),
-                                    (view.tab, view.compact.open), anim::NORMAL * 1.5);
+                                    (view.tab, view.compact.open), anim::SLOW);
     let vertical = if flipping { 1.0 } else { reveal };
 
     if flipping {
@@ -3340,10 +3418,12 @@ fn fmt_amount(v: u64, unit: OpUnit) -> String {
     }
 }
 
+/// 速率与图例共用 `opchart::fmt_value`，同一个数字在窗口里只允许有一种写法：
+/// 自己再搓一份 `/s` 格式化，迟早会出现统计卡「4.0 KB/s」、图例「3.9 KB/s」。
 fn fmt_rate(v: f32, unit: OpUnit) -> String {
     match unit {
-        OpUnit::Bytes => format!("{}/s", crate::loader::format_size(v.max(0.0) as u64)),
-        OpUnit::Items => format!("{:.0} 项/s", v.max(0.0)),
+        OpUnit::Bytes => opchart::fmt_value(opchart::Unit::Bytes, v),
+        OpUnit::Items => opchart::fmt_value(opchart::Unit::Count, v),
     }
 }
 
@@ -3362,117 +3442,444 @@ fn op_eta(secs: f32, remaining: f32, speed: f32,
     fmt_eta(remaining / speed)
 }
 
-/// 全程总览图的固定分箱数：索引 0 = 0% 完成，索引 55 = 100% 完成。
-/// 坐标由完成比例决定，已画出的点位置永久固定，绝不向左滚动。
-const OP_BINS: usize = 56;
-
+/// 每帧送给 `opchart::record` 的系统侧数据，同时承载连续进度模型。
+///
+/// 旧实现用 50ms 窗口对 u64 计数器做差分求速率：计数器只在「完成一项」时
+/// 才动，窗口内的增量因此是一串 0 / 1 / 3 / 12 的整数跳变，算出来的速率
+/// 天然是方块波，再经过 EMA 也只是方块波的低频版本——这就是「一帧一帧
+/// 更新」的来源。现在改由 `opchart::ProgressView`（临界阻尼二阶跟随）
+/// 每帧推进：位置与速率都是时间上连续的，即使这一帧真值没变，曲线也在
+/// 按当前速率继续前进，视觉上等同于垂直同步下的连续更新。
 #[derive(Clone, Default)]
-struct SpeedHist {
-    t: f64,
-    done: u64,
-    started: bool,
-    ema: f32,
-    last_bin: usize,
-    sampled: bool,
-    peak: f32,
-    speeds: Vec<Option<f32>>,
-    progress: Vec<Option<f32>>,
-}
-
-struct OpHistory {
+struct OpSampleState {
+    view: opchart::ProgressView,
+    /// 文件计数单独一套连续模型。「操作数」序列量的是每秒文件数，和
+    /// 「速度」序列（字节/秒或条目/秒）量纲不同，共用一条速率会在字节型
+    /// 任务里把「项/s」写成几十万。
+    files: opchart::ProgressView,
+    /// 上一帧推进得到的连续速率（单位/秒），直接喂给速度曲线。
     speed: f32,
-    peak: f32,
-    avg: f32,
-    speeds: Vec<Option<f32>>,
-    progress: Vec<Option<f32>>,
+    ops: f32,
 }
 
-/// 采样核心（纯函数，便于回归）：每 200ms 把速率写进「完成比例」对应的
-/// 固定格子。格子只向右追加，已写过的格子绝不改写，因此是全程总览而非
-/// 滚动时间窗。`sampling` 为 false（暂停 / 取消 / 完成）时只推进时间基准，
-/// 不产生任何新点，图上的线完全静止；恢复后 dt 不含暂停时长。
-fn op_record(h: &mut SpeedHist, now: f64, done: u64, total: u64, sampling: bool) {
-    if h.speeds.len() != OP_BINS || h.progress.len() != OP_BINS {
-        h.speeds = vec![None; OP_BINS];
-        h.progress = vec![None; OP_BINS];
+impl OpSampleState {
+    /// 推进一帧，返回 (连续速率, 每秒文件数, 连续进度比例)。
+    ///
+    /// `total` 为 0（字节任务还在统计目录大小）时比例返回 0，由调用方把
+    /// 文案切成「统计中」；速率仍然有效，曲线照常走。
+    fn advance(&mut self, now: f64, done: u64, total: u64, files: u64,
+               sampling: bool) -> (f32, f32, f32) {
+        let (_, rate) = self.view.advance(now, done, sampling);
+        let (_, file_rate) = self.files.advance(now, files, sampling);
+        self.speed = if sampling { rate.max(0.0) } else { 0.0 };
+        self.ops = if sampling { file_rate.max(0.0) } else { 0.0 };
+        (self.speed, self.ops, self.view.fraction(total as f32))
     }
-    if !sampling || !h.started {
-        h.t = now;
-        h.done = done;
-        h.started = true;
-        return;
-    }
-    if now - h.t < 0.2 { return; }
-    let dt = (now - h.t) as f32;
-    let raw = done.saturating_sub(h.done) as f32 / dt.max(0.001);
-    h.ema = if h.sampled { h.ema * 0.55 + raw * 0.45 } else { raw };
-    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-    let idx = ((frac * (OP_BINS - 1) as f32).round() as usize).min(OP_BINS - 1);
-    if !h.sampled {
-        h.speeds[0] = Some(h.ema.max(0.0));
-        h.progress[0] = Some(0.0);
-        h.sampled = true;
-    }
-    if idx > h.last_bin {
-        for i in (h.last_bin + 1)..=idx {
-            h.speeds[i] = Some(h.ema.max(0.0));
-            h.progress[i] = Some(frac);
-        }
-        h.last_bin = idx;
-    }
-    h.peak = h.peak.max(h.ema.max(0.0));
-    h.t = now;
-    h.done = done;
 }
 
-fn op_history(d: &Draw, id: u64, done: u64, total: u64, sampling: bool) -> OpHistory {
+/// 一帧的系统侧采样：全盘吞吐求和、整机 CPU、文件操作个数/秒。
+/// `sysmon::refresh(false)` 自带 800ms 节流，多窗口重复调用不会变成热点；
+/// 没有快照时记 0，曲线会贴着下沿走一段而不是直接断线。
+/// 系统侧指标的采样间隔（秒）。曲线靠连续模型逐帧插值，采样本身不需要
+/// 跟帧率；250ms 足以让 CPU / 磁盘曲线跟上趋势，又不会和 worker 抢 CPU。
+const SYS_SAMPLE_SECS: f64 = 0.25;
+
+fn op_sample(d: &Draw, o: &OpSnap, sampling: bool) -> (opchart::Sample, f32) {
     let now = d.ctx.input(|i| i.time);
-    let key = Id::new(("zf-op-history", id));
-    let mut h: SpeedHist = d.ctx.data(|m| m.get_temp(key).unwrap_or_default());
-    op_record(&mut h, now, done, total, sampling);
-    d.ctx.data_mut(|m| m.insert_temp(key, h.clone()));
-    let filled: Vec<f32> = h.speeds.iter().flatten().copied().collect();
-    let avg = if filled.is_empty() { 0.0 }
-              else { filled.iter().sum::<f32>() / filled.len() as f32 };
-    OpHistory {
-        speed: h.ema.max(0.0),
-        peak: h.peak.max(h.ema.max(0.0)),
-        avg,
-        speeds: h.speeds,
-        progress: h.progress,
+    let key = Id::new(("zf-op-sample", o.id));
+    let (speed, ops, frac) = d.ctx.data_mut(|m| {
+        m.get_temp_mut_or_default::<OpSampleState>(key)
+            .advance(now, o.done, o.total, o.files_done as u64, sampling)
+    });
+    // 系统侧指标只在真正采样时驱动，而且**不再每帧驱动**。
+    //
+    // 旧代码每帧都调一次 `procman::refresh`：它每次都会新建线程、拍一遍全系统
+    // 进程快照、给每个进程开句柄读 CPU / IO / 内存，还要做最多 32 次 Shell
+    // 图标提取。那是整帧里最重的调用，每秒 60 次地在文件操作期间和 worker
+    // 抢 CPU——用户感受到的「清空回收站卡一会儿」就是这么来的。
+    //
+    // 曲线本身已经由 `ProgressView` 逐帧插值，系统指标的原始采样频率根本
+    // 不需要跟帧率走：两者各自 800ms 内部节流，这里再加一道 250ms 的调用
+    // 间隔，把「每秒 60 次判断」压到「每秒 4 次」。
+    if sampling {
+        let tick = Id::new(("zf-op-sysmon-tick", o.id));
+        let due = d.ctx.data_mut(|m| {
+            let last = m.get_temp_mut_or_insert_with::<f64>(tick, || 0.0);
+            if now - *last >= SYS_SAMPLE_SECS {
+                *last = now;
+                true
+            } else {
+                false
+            }
+        });
+        if due {
+            crate::sysmon::refresh(false);
+            crate::procman::refresh(false);
+        }
+    }
+    let (disk_read, disk_write) = crate::sysmon::disk_throughput();
+    let (disk_read, disk_write) = (disk_read as f32, disk_write as f32);
+    let cpu = crate::procman::total_cpu();
+    (opchart::Sample { speed, ops, disk_read, disk_write, cpu }, frac)
+}
+
+/// 图例与曲线的序列集合：只有窗口配置里勾选的序列才出现，
+/// 顺序固定按 `Series::ALL`，避免同一条曲线因勾选顺序不同而换色。
+fn op_legend(cfg: &opchart::OpChartCfg) -> Vec<opchart::Series> {
+    opchart::Series::ALL.iter().filter(|s| cfg.on(**s)).cloned().collect()
+}
+
+/// 单条序列的数值文本。`Speed` 量的是任务自己的计数单位（复制/移动是字节，
+/// 删除/新建/回收站是条目），不能一律按 opchart 固定的 `Bytes` 写，否则条目型
+/// 任务的图例会显示成「150 B/s」而统计卡写着「150 项/s」；其余五条量纲由
+/// opchart 定义，直接照搬。图例与悬停浮层共用这一个入口。
+fn op_value_text(s: opchart::Series, unit: OpUnit, v: f32) -> String {
+    if s == opchart::Series::Speed {
+        fmt_rate(v, unit)
+    } else {
+        opchart::fmt_value(s.unit(), v)
     }
 }
 
-/// 图表卡片里的文字切换芯片：速度曲线 / 累计进度。
-fn op_chip(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect,
-           label: &str, active: bool, id: u64, key: &str) -> bool {
-    let t = d.theme;
-    let resp = ui.interact(r, Id::new(("zf-op-chip", id, key)), Sense::click());
-    let hv = anim::fade(d.ctx, ("zf-op-chip-h", id, key), resp.hovered(), anim::HOVER);
-    let bg = if active { anim::dim(t.accent, 0.22) }
-             else { anim::dim(t.control_hover, hv * 0.7) };
-    if active || hv > 0.001 { p.rect_filled(r, CornerRadius::same(5), bg); }
-    text(p, r.center(), Align2::CENTER_CENTER, label, 10.0,
-         if active { t.accent } else { t.text_sub });
-    dclick(ui.ctx(), &resp)
+/// 曲线的纵向满量程：各序列独立按自身峰值归一化（磁盘 B/s 与 CPU 百分比
+/// 差好几个数量级，共用一把尺子会把后三条压成贴底的直线）。加 10% 余量
+/// 让峰顶不贴边，峰值为 0 或异常时按 1.0 兜底，避免除零抖动。
+fn op_norm_max(peak: f32) -> f32 {
+    if peak > 0.0 && peak.is_finite() { peak * 1.1 } else { 1.0 }
 }
 
-/// 操作窗口的固定纵向节奏（逻辑像素）。`op_content_bottom()` 是唯一真源，
-/// 单测据此保证内容区永远不与页脚重叠。
+/// 曲线颜色。设置页改配色时对话框可能还开着，颜色瞬变会闪一下：用 0.18s
+/// 过渡（与设置页色块同款时长），旧槽位记在临时槽里，收敛后再更新。
+fn op_series_color(ctx: &Context, cfg: &opchart::OpChartCfg, id: u64,
+                   s: opchart::Series) -> Color32 {
+    let to = cfg.color(s);
+    let slot = cfg.slot(s);
+    let memo = Id::new(("zf-op-curve-slot", id, s.index()));
+    let prev: Option<u8> = ctx.data(|m| m.get_temp(memo));
+    // 首帧没有「上一色」可插值，直接落目标色：入场擦出已经把这层交代清楚了。
+    let Some(prev) = prev else {
+        ctx.data_mut(|m| m.insert_temp(memo, slot));
+        return to;
+    };
+    if prev == slot { return to; }
+    let p = anim::since_change(ctx, ("zf-op-curve-mix", id, s.index()), slot, 0.18);
+    if p >= 1.0 {
+        ctx.data_mut(|m| m.insert_temp(memo, slot));
+        return to;
+    }
+    let from = opchart::PALETTE[(prev as usize).min(opchart::PALETTE.len() - 1)];
+    anim::mix(from, to, p)
+}
+
+/// 图例退化的三个级别：名称+峰值 → 仅峰值 → 仅色点。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpLegendMode { Named, Value, Dots }
+
+/// 图例条目间距与「只留色点」时的固定条目宽度。
+const OP_LEGEND_DOT_W: f32 = 16.0;
+/// 尾部折叠标记「⋯N」的预留宽度。
+const OP_LEGEND_FOLD_W: f32 = 22.0;
+
+/// 图例的一帧排布：每个可见条目的绝对起始 x、退化级别、被折掉的条目数。
+struct OpLegendLayout {
+    xs: Vec<f32>,
+    mode: OpLegendMode,
+    folded: usize,
+    /// 图例块左端的硬下界（标题右边界 + 8），绘制与单测都按它判合规。
+    left_lim: f32,
+}
+
+fn op_offsets(ws: &[f32], start: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(ws.len());
+    let mut x = start;
+    for w in ws { out.push(x); x += w; }
+    out
+}
+
+/// 图例排布：右对齐、三级退化、最后用 clamp 兜底。宽度全部来自实测文字，
+/// 不靠「大概够」——6 条全开 + `999.9 GB/s` 级读数时即使丢掉名称也放不下，
+/// 这一级就必须再退到只画色点，否则图例左端会越过标题「全程曲线」并被窗口裁掉。
+fn op_legend_layout(card_r: Rect, title_w: f32, rows: &[(&str, &str)],
+                    measure: impl Fn(&str, f32) -> f32) -> OpLegendLayout {
+    let left_lim = card_r.left() + 12.0 + title_w + 8.0;
+    let room = (card_r.right() - 12.0 - left_lim).max(0.0);
+    let item_w = |name: &str, val: &str, named: bool| {
+        let nm = if named { measure(name, 8.5) + 4.0 } else { 0.0 };
+        6.0 + 4.0 + nm + measure(val, 9.0) + 12.0
+    };
+    let widths = |named: bool| -> Vec<f32> {
+        rows.iter().map(|(n, v)| item_w(n, v, named)).collect()
+    };
+    for (mode, named) in [(OpLegendMode::Named, true), (OpLegendMode::Value, false)] {
+        let w = widths(named);
+        let total: f32 = w.iter().sum();
+        if total <= room + 0.01 {
+            let start = (card_r.right() - 12.0 - total).max(left_lim);
+            let xs = op_offsets(&w, start);
+            return OpLegendLayout { xs, mode, folded: 0, left_lim };
+        }
+    }
+    // 只留色点。宽度固定，先看能否全部放下；再不行就把尾部折进「⋯N」，
+    // 宁可少画几个也不侵入标题。
+    let n = rows.len();
+    let all = n as f32 * OP_LEGEND_DOT_W;
+    if all <= room + 0.01 {
+        let start = (card_r.right() - 12.0 - all).max(left_lim);
+        let xs = op_offsets(&vec![OP_LEGEND_DOT_W; n], start);
+        return OpLegendLayout { xs, mode: OpLegendMode::Dots, folded: 0, left_lim };
+    }
+    let keep = (((room - OP_LEGEND_FOLD_W).max(0.0)) / OP_LEGEND_DOT_W).floor() as usize;
+    let keep = keep.min(n);
+    let block = keep as f32 * OP_LEGEND_DOT_W
+                + if keep < n { OP_LEGEND_FOLD_W } else { 0.0 };
+    let start = (card_r.right() - 12.0 - block).max(left_lim);
+    let xs = op_offsets(&vec![OP_LEGEND_DOT_W; keep], start);
+    OpLegendLayout { xs, mode: OpLegendMode::Dots, folded: n - keep, left_lim }
+}
+
+/// 一帧的曲线数据。先一次性取出快照再绘制，避免绘制过程中长期持有 egui
+/// 临时存储的借用（那段区间里还要画网格、悬停浮层）。
+struct OpCurves {
+    legend: Vec<opchart::Series>,
+    /// 连续时间序列快照；横轴是实际运行秒数，不是完成百分比分箱。
+    trace: opchart::Trace,
+    peaks: Vec<f32>,
+    /// 任务的计量单位：`Speed` 曲线画的就是它，图例文本要靠它选量词。
+    unit: OpUnit,
+    /// 当前完成比例（连续值），给大号百分比用。
+    frac: f32,
+    /// 速度序列的末端平滑读数，统计卡的「即时速度」也用它。
+    speed: f32,
+}
+
+impl OpCurves {
+    /// 图例读数恒为峰值。峰值是单调统计量，任务停下依然有效，而且这里是它唯一
+    /// 的展示位置（统计卡的「即时速度」一停就变「—」）——所以只有「瞬时读数」
+    /// 那类文案才该随 `live` 失效，不能把整条读数一起门控掉，否则任务一结束
+    /// 用户反而看不到全程峰值。停止后加「（峰值）」标注，说明曲线已经冻结、
+    /// 这个数是终值而不是当前速率。
+    fn legend_text(&self, i: usize, live: bool) -> String {
+        let peak = op_value_text(self.legend[i], self.unit, self.peaks[i]);
+        if live { peak } else { format!("{peak}（峰值）") }
+    }
+}
+
+fn op_curves(d: &Draw, o: &OpSnap, sampling: bool) -> OpCurves {
+    let now = d.ctx.input(|i| i.time);
+    let legend = op_legend(&d.cfg.op_chart);
+    let (sample, frac) = op_sample(d, o, sampling);
+    let key = Id::new(("zf-op-trace", o.id));
+    let (trace, peaks, speed) = d.ctx.data_mut(|m| {
+        let h = m.get_temp_mut_or_default::<opchart::Trace>(key);
+        opchart::record(h, now, o.done, o.total, sample, sampling);
+        let peaks: Vec<f32> = legend.iter().map(|s| h.stats(*s).0).collect();
+        (h.clone(), peaks, h.speed())
+    });
+    // 统计期（分母未知）把比例压到 99% 以下：worker 已经在复制，不能让进度
+    // 钉死在 0；但目录还没走完，真实比值此刻没有意义。
+    let frac = if o.finished { 1.0 }
+               else if o.counting { frac.min(0.99) }
+               else { frac };
+    OpCurves { legend, trace, peaks, unit: o.unit, frac, speed }
+}
+
+/// 唯一的可视化：全程曲线卡。横轴恒为 0%→100%，每条启用序列按自身峰值
+/// 归一化后过单调三次样条，所以曲线处处平滑、过点且不过冲。
+fn op_chart_card(d: &Draw, ui: &mut Ui, p: &Painter, card_r: Rect,
+                 id: u64, cur: &OpCurves, live: bool) {
+    use egui::{Shape, StrokeKind};
+    let t = d.theme;
+    let cfg = &d.cfg.op_chart;
+    p.rect_filled(card_r, CornerRadius::same(8), t.chrome);
+    p.rect_stroke(card_r, CornerRadius::same(8),
+                  Stroke::new(1.0_f32, t.control_border), StrokeKind::Inside);
+
+    // 入场动画：窗口首次出现时把曲线从左向右擦出、图例同时淡入。用 one-shot
+    // 的 enter()（按任务 id 建键）而不是每帧重算的值，暂停 / 取消 / 完成后
+    // 曲线静止但不会反复重放这段动画。
+    let reveal = anim::enter(d.ctx, ("zf-op-curve-in", id), 0.0, 0.45);
+    let head_y = card_r.top() + 16.0;
+    text(p, egui::pos2(card_r.left() + 12.0, head_y), Align2::LEFT_CENTER,
+         "全程曲线", 10.5, anim::dim(t.text, reveal.max(0.35)));
+
+    // --- 图例：色点 + 名称 + 峰值 -----------------------------------------
+    // 读数取该序列的峰值（瞬时值由统计卡的「即时速度」承担），任务停下后峰值
+    // 依旧有效并带「（峰值）」标注。排布按三级退化算，几何见 op_legend_layout。
+    let rows: Vec<(&'static str, String)> = cur.legend.iter().enumerate()
+        .map(|(i, s)| (s.label(), cur.legend_text(i, live)))
+        .collect();
+    let row_refs: Vec<(&str, &str)> =
+        rows.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let lay = op_legend_layout(card_r, width(p, "全程曲线", 10.5), &row_refs,
+                               |s, size| width(p, s, size));
+    for (i, &x) in lay.xs.iter().enumerate() {
+        p.circle_filled(egui::pos2(x + 3.0, head_y), 3.0,
+                        anim::dim(op_series_color(d.ctx, cfg, id, cur.legend[i]),
+                                  reveal));
+        match lay.mode {
+            OpLegendMode::Named => {
+                let (name, val) = row_refs[i];
+                text(p, egui::pos2(x + 10.0, head_y), Align2::LEFT_CENTER, name, 8.5,
+                     anim::dim(t.text_sub, reveal));
+                text(p, egui::pos2(x + 14.0 + width(p, name, 8.5), head_y),
+                     Align2::LEFT_CENTER, val, 9.0, anim::dim(t.text, reveal));
+            }
+            OpLegendMode::Value => {
+                text(p, egui::pos2(x + 10.0, head_y), Align2::LEFT_CENTER,
+                     row_refs[i].1, 9.0, anim::dim(t.text, reveal));
+            }
+            OpLegendMode::Dots => {}
+        }
+    }
+    if lay.folded > 0 {
+        if let Some(&last) = lay.xs.last() {
+            text(p, egui::pos2(last + OP_LEGEND_DOT_W, head_y), Align2::LEFT_CENTER,
+                 &format!("⋯{}", lay.folded), 8.5, anim::dim(t.text_faint, reveal));
+        }
+    }
+
+    // --- 绘图区：横轴是实际运行时间。起步 domain=8s，曲线只占左侧一小块；
+    // 之后 domain 随 elapsed 逐帧增长，旧点被连续压向左侧，新点从右端进入。
+    let plot_r = Rect::from_min_max(
+        egui::pos2(card_r.left() + 12.0, card_r.top() + 34.0),
+        egui::pos2(card_r.right() - 12.0, card_r.bottom() - 18.0));
+    for i in 1..3 {
+        let gy = plot_r.top() + plot_r.height() * i as f32 / 3.0;
+        p.line_segment([egui::pos2(plot_r.left(), gy), egui::pos2(plot_r.right(), gy)],
+                       Stroke::new(1.0_f32, anim::dim(t.border, 0.6)));
+    }
+    let domain = cur.trace.domain();
+    let x_at = |sec: f32| plot_r.left()
+               + plot_r.width() * (sec / domain).clamp(0.0, 1.0);
+    let labels = ["0s".to_owned(), format!("{:.0}s", domain * 0.5),
+                  format!("{:.0}s", domain)];
+    for (i, label) in labels.iter().enumerate() {
+        let x = plot_r.left() + plot_r.width() * i as f32 / 2.0;
+        text(p, egui::pos2(x, card_r.bottom() - 9.0), Align2::CENTER_CENTER,
+             label, 9.0, t.text_faint);
+    }
+    // 擦出只夹曲线本身，网格与刻度始终在位，避免整张卡一起闪。
+    let wipe = Rect::from_min_max(
+        plot_r.min,
+        egui::pos2(plot_r.left() + plot_r.width() * reveal, plot_r.bottom()));
+    let cp = p.with_clip_rect(p.clip_rect().intersect(wipe));
+    let mut ends: Vec<(Pos2, Color32)> = Vec::new();
+    for (i, s) in cur.legend.iter().enumerate() {
+        let col = op_series_color(d.ctx, cfg, id, *s);
+        let maxv = op_norm_max(cur.peaks[i]);
+        let pts = cur.trace.get(*s);
+        if pts.len() >= 2 {
+            // 先低通去帧级噪声，再用 C² 自然三次样条逐像素取值：
+            // 曲线处处连续可导、没有台阶，也不再依赖 56 格完成度分箱。
+            let raw: Vec<f32> = pts.iter().map(|p| p.1).collect();
+            let vals = opchart::smooth_values(&raw);
+            let smooth: Vec<(f32, f32)> = pts.iter().zip(vals)
+                .map(|(p, v)| (p.0, v)).collect();
+            let sp = opchart::Spline::new(&smooth);
+            let end_t = pts.last().map(|p| p.0.min(domain)).unwrap_or(0.0);
+            if end_t > 0.0 {
+                let steps = ((end_t / domain) * plot_r.width() * 1.5)
+                            .max(2.0) as usize;
+                let line: Vec<Pos2> = (0..=steps).map(|k| {
+                    let sec = end_t * k as f32 / steps as f32;
+                    let y = plot_r.bottom()
+                            - (sp.at(sec) / maxv).clamp(0.0, 1.0)
+                              * (plot_r.height() - 3.0);
+                    egui::pos2(x_at(sec), y)
+                }).collect();
+                cp.add(Shape::line(line, Stroke::new(1.6_f32, col)));
+                // 末端点必须落在**样条**上，不能取原始采样值：平滑之后两者
+                // 会有差值，取原始值会让末端圆点偏离曲线，看起来像断了一截。
+                let y = plot_r.bottom()
+                        - (sp.at(end_t) / maxv).clamp(0.0, 1.0)
+                          * (plot_r.height() - 3.0);
+                ends.push((egui::pos2(x_at(end_t), y), col));
+            }
+        } else if let Some(last) = pts.last() {
+            let y = plot_r.bottom()
+                    - (last.1 / maxv).clamp(0.0, 1.0) * (plot_r.height() - 3.0);
+            ends.push((egui::pos2(x_at(last.0.min(domain)), y), col));
+        }
+    }
+    // 光晕先画、实心点后画，否则末端的点会被自己的光晕盖住。
+    for (e, col) in &ends {
+        cp.circle_filled(*e, 4.0, anim::dim(*col, 0.28));
+        cp.circle_filled(*e, 2.2, *col);
+    }
+
+    // --- 悬停：竖线 + 自绘浮层 --------------------------------------------
+    // 不用 egui 默认 tooltip：它的底色 / 圆角 / 字体与这个窗口的材质不同。
+    let resp = ui.interact(plot_r, Id::new(("zf-op-plot", id)), Sense::hover());
+    let Some(cursor) = resp.hover_pos() else { return; };
+    let rel = ((cursor.x - plot_r.left()) / plot_r.width().max(1.0)).clamp(0.0, 1.0);
+    let hover_sec = rel * domain;
+    let vx = x_at(hover_sec);
+    p.line_segment([egui::pos2(vx, plot_r.top()), egui::pos2(vx, plot_r.bottom())],
+                   Stroke::new(1.0_f32, anim::dim(t.accent, 0.5)));
+    let near = cur.trace.points.iter().min_by(|a, b| {
+        (a.t - hover_sec).abs().partial_cmp(&(b.t - hover_sec).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut lines: Vec<(Color32, String)> =
+        vec![(t.accent, format!("{hover_sec:.1}s"))];
+    lines.extend(cur.legend.iter().map(|s| {
+        let txt = match near {
+            Some(pt) => format!("{} {}", s.label(),
+                                op_value_text(*s, cur.unit, pt.vals[s.index()])),
+            None => format!("{} —", s.label()),
+        };
+        (op_series_color(d.ctx, cfg, id, *s), txt)
+    }));
+    let box_w = lines.iter().map(|(_, s)| width(p, s, 8.5))
+                    .fold(0.0_f32, f32::max) + 23.0;
+    let box_h = lines.len() as f32 * 12.0 + 8.0;
+    // 浮层跟着指针走：右侧放不下就翻到左边，最后再整体夹进卡片（靠左时翻到
+    // 左边会顶出左边界，只夹一侧不够）。
+    let left_lim = card_r.left() + 6.0;
+    let right_lim = (card_r.right() - 6.0 - box_w).max(left_lim);
+    let want = if vx + 8.0 + box_w > card_r.right() - 6.0 { vx - 8.0 - box_w }
+               else { vx + 8.0 };
+    let bx = want.clamp(left_lim, right_lim);
+    let top_lim = card_r.top() + 4.0;
+    let low_lim = (card_r.bottom() - box_h - 4.0).max(top_lim);
+    let box_r = Rect::from_min_size(
+        egui::pos2(bx, (cursor.y - box_h / 2.0).clamp(top_lim, low_lim)),
+        egui::vec2(box_w, box_h));
+    p.rect_filled(box_r, CornerRadius::same(6), t.surface);
+    p.rect_stroke(box_r, CornerRadius::same(6),
+                  Stroke::new(1.0_f32, t.control_border), StrokeKind::Inside);
+    for (i, (col, s)) in lines.iter().enumerate() {
+        let ly = box_r.top() + 10.0 + i as f32 * 12.0;
+        p.circle_filled(egui::pos2(box_r.left() + 8.0, ly), 2.5, *col);
+        text(p, egui::pos2(box_r.left() + 15.0, ly), Align2::LEFT_CENTER,
+             s, 8.5, t.text);
+    }
+}
+
+/// 操作窗口的固定纵向节奏（逻辑像素）。`op_content_bottom()` 是唯一真源：
+/// 单测据此保证内容区既不与页脚重叠、也没有一处多余留白。
 const OP_TITLE_H: f32 = 40.0;
 const OP_FOOT_H: f32 = 58.0;
 const OP_PAD_TOP: f32 = 14.0;
-const OP_BLOCKS: [f32; 6] = [52.0, 36.0, 18.0, 26.0, 62.0, 96.0];
+/// 概要 / 状态+百分比 / 三项统计卡 / 曲线卡（含与页脚之间的间隙）。
+/// 进度条一块已删除：全程进度只由曲线横轴与顶部大号百分比表达，
+/// 窗口里不允许出现第二套进度控件。
+const OP_BLOCKS: [f32; 4] = [48.0, 34.0, 60.0, 122.0];
+/// 曲线卡与页脚之间留的呼吸间隙，从最后一个块里扣除。
+const OP_CHART_GAP: f32 = 8.0;
 
 fn op_content_bottom() -> f32 {
     OP_TITLE_H + OP_PAD_TOP + OP_BLOCKS.iter().sum::<f32>()
 }
 
-/// 单个任务的操作窗口内容。按纵向游标顺序排布：标题 / 概要 / 状态 /
-/// 进度条 / 三项统计 / 图表 / 按钮，所有区块对齐同一左右边距。
+/// 曲线卡的实际高度（块高扣掉与页脚之间的间隙）。
+fn op_chart_height() -> f32 { OP_BLOCKS[3] - OP_CHART_GAP }
+
+/// 单个任务的操作窗口内容。按纵向游标顺序排布：标题 / 概要 / 状态+百分比 /
+/// 三项统计 / 全程曲线 / 按钮，所有区块对齐同一左右边距。
 fn draw_op_content(
     d: &mut Draw, ui: &mut Ui, rect: Rect,
-    o: &OpSnap, view: u8, close_action: Action,
+    o: &OpSnap, close_action: Action,
 ) -> Vec<Action> {
     use egui::StrokeKind;
     let t = d.theme;
@@ -3510,9 +3917,12 @@ fn draw_op_content(
                 || p.cancelled.load(Ordering::Relaxed))
         .unwrap_or(o.paused || o.cancelled);
     let counting_bytes = o.counting;
-    let sampling = !frozen && !o.finished && !counting_bytes;
-    let hist = op_history(d, o.id, o.done, o.total, sampling);
-    let speed = if sampling { hist.speed } else { 0.0 };
+    // 暂停/取消/完成才冻结曲线；「正在统计」期间 worker 已经在复制，必须继续
+    // 采样，否则文件在写而图一动不动。统计中仍由徽标 / 状态文案标明分母未定。
+    let sampling = !frozen && !o.finished;
+    // 每帧一次系统侧采样 + 一次落格；暂停/取消/完成时 record 不再产生新点。
+    let cur = op_curves(d, o, sampling);
+    let speed = if sampling { cur.speed } else { 0.0 };
     let remaining = o.total.saturating_sub(o.done) as f32;
     let eta = if failed { "—".to_owned() }
               else { op_eta(o.secs, remaining, speed, o.finished, o.paused, o.cancelled) };
@@ -3538,11 +3948,16 @@ fn draw_op_content(
     let label_w = (inner_w - badge_w - 16.0).max(80.0);
     text(p, egui::pos2(x0, y + 12.0), Align2::LEFT_CENTER,
          &fit(p, &o.label, 14.0, label_w), 14.0, t.text);
-    let sub = if o.detail.is_empty() {
+    // 失败原因占用说明行（此时任务已停，说明行原本要显示的细节不再重要），
+    // 这样删掉旧的「已处理 / ETA」信息行也不会丢掉错误信息。
+    let sub = if failed {
+        o.error.clone().unwrap_or_default()
+    } else if o.detail.is_empty() {
         format!("{}/{} 个文件", o.files_done, o.files_total)
     } else { o.detail.clone() };
     text(p, egui::pos2(x0, y + 34.0), Align2::LEFT_CENTER,
-         &fit(p, &sub, 10.0, label_w), 10.0, t.text_faint);
+         &fit(p, &sub, 10.0, label_w), 10.0,
+         if failed { t.danger } else { t.text_faint });
     y += OP_BLOCKS[0];
 
     // --- 状态 + 大号百分比 -------------------------------------------------
@@ -3553,7 +3968,13 @@ fn draw_op_content(
                      else { t.text_sub };
     text(p, egui::pos2(x0, y + 14.0), Align2::LEFT_CENTER,
          status, 11.0, status_col);
-    let pct = format!("{:.0}%", (o.frac.clamp(0.0, 1.0) * 100.0).round());
+    // 大号百分比直接取连续进度值，不再套第二层缓动。
+    // 旧代码在连续值外面又走了一遍 `anim::number`：它的目标每帧都在变，
+    // 于是每帧都重置起点、`p` 永远接近 0，输出被钉在上一帧的值上，看起来
+    // 就是「百分比不动、只偶尔跳一格」。连续模型本身已经是 C¹ 的，再缓动
+    // 一次只会引入滞后，两处读数（百分比与曲线末端）也就对不上了。
+    let pct_raw = cur.frac.clamp(0.0, 1.0);
+    let pct = format!("{:.1}%", pct_raw * 100.0);
     let pct_col = if o.cancelled { warn_col }
                   else if failed { t.danger }
                   else if o.finished { done_col }
@@ -3562,32 +3983,6 @@ fn draw_op_content(
     text(p, egui::pos2(x0 + inner_w, y + 14.0), Align2::RIGHT_CENTER,
          &pct, 26.0, pct_col);
     y += OP_BLOCKS[1];
-
-    // --- 进度条 ------------------------------------------------------------
-    let track_r = Rect::from_min_size(egui::pos2(x0, y), egui::vec2(inner_w, 10.0));
-    p.rect_filled(track_r, CornerRadius::same(5), t.control_bg);
-    let fill_w = track_r.width() * o.frac.clamp(0.0, 1.0);
-    if fill_w > 1.0 {
-        p.rect_filled(Rect::from_min_size(track_r.min, egui::vec2(fill_w, 10.0)),
-                      CornerRadius::same(5),
-                      if o.cancelled { warn_col }
-                      else if failed { t.danger }
-                      else if o.finished { done_col }
-                      else { t.accent });
-    }
-    y += OP_BLOCKS[2];
-
-    let info = if failed {
-        format!("操作失败 · {}", o.error.as_deref().unwrap_or_default())
-    } else if counting_bytes {
-        format!("正在统计文件大小… · {eta}")
-    } else {
-        format!("已处理 {} / {}  ·  {}",
-                fmt_amount(o.done, o.unit), fmt_amount(o.total, o.unit), eta)
-    };
-    text(p, egui::pos2(x0, y + 8.0), Align2::LEFT_CENTER,
-         &fit(p, &info, 10.0, inner_w), 10.0, t.text_sub);
-    y += OP_BLOCKS[3];
 
     // --- 三项统计卡 --------------------------------------------------------
     let gap = 8.0;
@@ -3617,76 +4012,12 @@ fn draw_op_content(
         text(p, egui::pos2(r.left() + 12.0, r.top() + 36.0),
              Align2::LEFT_CENTER, &fit(p, v, 12.0, cw - 22.0), 12.0, t.text);
     }
-    y += OP_BLOCKS[4];
+    y += OP_BLOCKS[2];
 
-    // --- 全程总览图：横轴固定 0% → 100%，点只追加不滚动 -----------------
+    // --- 全程曲线：唯一可视化，横轴固定 0% → 100%，点只追加不滚动 ------
     let card_r = Rect::from_min_size(egui::pos2(x0, y),
-                                    egui::vec2(inner_w, OP_BLOCKS[5]));
-    p.rect_filled(card_r, CornerRadius::same(8), t.chrome);
-    p.rect_stroke(card_r, CornerRadius::same(8),
-                  Stroke::new(1.0_f32, t.control_border), StrokeKind::Inside);
-    text(p, egui::pos2(card_r.left() + 12.0, card_r.top() + 15.0),
-         Align2::LEFT_CENTER,
-         if view == 0 { "全程速度总览" } else { "全程进度总览" }, 10.5, t.text);
-    let summary = if view == 0 {
-        format!("峰值 {}  ·  平均 {}",
-                fmt_rate(hist.peak, o.unit), fmt_rate(hist.avg, o.unit))
-    } else if counting_bytes {
-        "正在统计文件大小…".to_owned()
-    } else {
-        format!("{}  ·  {}", fmt_amount(o.done, o.unit), fmt_amount(o.total, o.unit))
-    };
-    text(p, egui::pos2(card_r.left() + 12.0, card_r.top() + 33.0),
-         Align2::LEFT_CENTER, &summary, 9.0, t.text_faint);
-    let chip_w = 40.0;
-    let chip_speed = Rect::from_min_size(
-        egui::pos2(card_r.right() - 12.0 - chip_w * 2.0 - 4.0, card_r.top() + 8.0),
-        egui::vec2(chip_w, 20.0));
-    let chip_progress = chip_speed.translate(egui::vec2(chip_w + 4.0, 0.0));
-    if op_chip(d, ui, p, chip_speed, "速度", view == 0, o.id, "spd") && view != 0 {
-        actions.push(Action::ToggleOperationView { id: o.id });
-    }
-    if op_chip(d, ui, p, chip_progress, "进度", view == 1, o.id, "cum") && view != 1 {
-        actions.push(Action::ToggleOperationView { id: o.id });
-    }
-
-    let plot_r = Rect::from_min_max(
-        egui::pos2(card_r.left() + 12.0, card_r.top() + 40.0),
-        egui::pos2(card_r.right() - 12.0, card_r.bottom() - 18.0));
-    for i in 1..3 {
-        let gy = plot_r.top() + plot_r.height() * i as f32 / 3.0;
-        p.line_segment([egui::pos2(plot_r.left(), gy), egui::pos2(plot_r.right(), gy)],
-                       Stroke::new(1.0_f32, anim::dim(t.border, 0.6)));
-    }
-    // 横轴是「整体完成度」而不是时间窗：第 i 个格子的 x 恒等于
-    // i / 55 * 宽度，暂停时格子不再增加，已有线段完全静止。
-    let pts: &Vec<Option<f32>> = if view == 0 { &hist.speeds } else { &hist.progress };
-    let maxv = if view == 0 {
-        (hist.peak * 1.25).max(match o.unit {
-            OpUnit::Items => 1.0,
-            OpUnit::Bytes => 4096.0,
-        })
-    } else { 1.0 };
-    let mut prev: Option<Pos2> = None;
-    for (i, slot) in pts.iter().enumerate() {
-        let Some(v) = *slot else { continue; };
-        let x = plot_r.left() + plot_r.width() * i as f32 / (OP_BINS - 1) as f32;
-        let norm = (v / maxv).clamp(0.0, 1.0);
-        let py = plot_r.bottom() - norm * (plot_r.height() - 2.0);
-        p.rect_filled(Rect::from_min_max(
-            egui::pos2(x - 1.5, py), egui::pos2(x + 1.5, plot_r.bottom())),
-            CornerRadius::ZERO, anim::dim(t.accent, 0.16));
-        let q = egui::pos2(x, py);
-        if let Some(pv) = prev {
-            p.line_segment([pv, q], Stroke::new(1.8_f32, t.accent));
-        }
-        prev = Some(q);
-    }
-    for (i, label) in [(0usize, "0%"), (OP_BINS / 2, "50%"), (OP_BINS - 1, "100%")] {
-        let x = plot_r.left() + plot_r.width() * i as f32 / (OP_BINS - 1) as f32;
-        text(p, egui::pos2(x, card_r.bottom() - 8.0), Align2::CENTER_CENTER,
-             label, 9.0, t.text_faint);
-    }
+                                    egui::vec2(inner_w, op_chart_height()));
+    op_chart_card(d, ui, p, card_r, o.id, &cur, sampling);
 
     // --- 底部按钮：点击当帧直接写原子标志，不经动作回传 -------------------
     let bw = 92.0;
@@ -3760,8 +4091,8 @@ pub(super) fn draw_operations_window(d: &mut Draw, ctx: &Context) {
             crate::popup::reset(ctx, &key);
             continue;
         }
-        let view = d.op_views.get(&o.id).copied().unwrap_or(0);
-        let size = [OP_W, if view == 1 { OP_H_SPEED } else { OP_H_BAR }];
+        // 只有一个视图：窗口尺寸不再随切换而跳变。
+        let size = [OP_W, OP_H_BAR];
         let pos = base.map(|[x, y]| {
             let off = (slot.min(5) * 26) as f32;
             [x + off, y + off]
@@ -3772,7 +4103,7 @@ pub(super) fn draw_operations_window(d: &mut Draw, ctx: &Context) {
         let title = format!("{verb} - ZenFile");
         let actions = show_dialog(
             d, ctx, &key, &title, size, pos, close.clone(), true,
-            |d, ui, rect| draw_op_content(d, ui, rect, o, view, close.clone()),
+            |d, ui, rect| draw_op_content(d, ui, rect, o, close.clone()),
         );
         for a in actions { emit(d, a); }
     }
@@ -3793,7 +4124,7 @@ struct FmtOpt {
 
 const FMT_DD_ITEM_H: f32 = 30.0;
 const FMT_DD_PAD: f32 = 4.0;
-const FMT_DD_SECS: f32 = 0.16;
+const FMT_DD_SECS: f32 = 0.12;
 
 /// Esc 被下拉框消费时打标记，阻止 show_dialog 把整个向导一起关掉。
 fn dlg_esc_key() -> Id { Id::new("zf-dlg-esc-eaten") }
@@ -4977,6 +5308,16 @@ mod permission_palette_tests {
 mod ops_window_tests {
     use super::*;
 
+    /// 真实字体度量：裸 Painter 的文字宽度恒为 0，布局断言就失去意义了。
+    /// 与 `settings_layout_tests` 走同一条路径（先装项目字体、再跑一帧）。
+    fn legend_painter() -> Painter {
+        let ctx = Context::default();
+        crate::theme::configure_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        Painter::new(ctx, egui::LayerId::background(),
+                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(2000.0, 1000.0)))
+    }
+
     #[test]
     fn eta_is_human_readable() {
         assert_eq!(fmt_eta(0.4), "即将完成");
@@ -4988,11 +5329,156 @@ mod ops_window_tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)]
-    fn both_views_share_one_fixed_window_size() {
-        // 切换视图只换图表内容，窗口尺寸不再跳变。
-        assert_eq!(OP_H_BAR, OP_H_SPEED);
-        assert!(OP_H_BAR >= 380.0, "布局需要足够高度容纳统计卡与图表");
+    fn one_compact_window_size_pinned_to_the_block_rhythm() {
+        // 只剩一个视图，两个高度常量必须一致，且总高比旧的 408 更紧凑。
+        assert_eq!(OP_H_BAR, crate::theme::OP_H_SPEED);
+        assert!(crate::theme::OP_H_SPEED >= 348.0, "紧凑但不能挤掉统计卡与曲线卡");
+        assert!(OP_H_BAR < 408.0, "新窗口必须比旧窗口矮");
+        // 固定节奏零冗余：内容区下端正好落在页脚上沿，不多不少。
+        assert_eq!(OP_TITLE_H + OP_PAD_TOP + OP_BLOCKS.iter().sum::<f32>() + OP_FOOT_H,
+                   OP_H_BAR);
+        assert_eq!(op_content_bottom(), OP_H_BAR - OP_FOOT_H);
+        assert_eq!(OP_BLOCKS.len(), 4, "概要/状态/统计/曲线，进度条块已删除");
+        assert_eq!(OP_BLOCKS[3], op_chart_height() + OP_CHART_GAP);
+        assert!(op_chart_height() > 96.0, "曲线卡要放得下图例与悬停浮层");
         assert!(OP_W < crate::theme::OPS_W, "新窗口必须比旧窗口窄");
+    }
+
+    #[test]
+    fn legend_follows_the_configured_series_not_a_hard_coded_list() {
+        let cfg = opchart::OpChartCfg::default();
+        let legend = op_legend(&cfg);
+        // 默认只看三条：图例集合就是配置里启用的那些序列，顺序按 Series::ALL。
+        assert_eq!(legend.len(), cfg.active_count());
+        assert_eq!(legend.len(), 3);
+        for (i, s) in legend.iter().enumerate() {
+            assert!(cfg.on(*s));
+            assert_eq!(*s, opchart::Series::ALL[s.index()]);
+            assert!(legend[..i].iter().all(|p| *p != *s), "图例不允许重复序列");
+        }
+        // 关掉全部 / 打开全部的极值也要跟着走，图例不能写死一份清单。
+        let none = opchart::OpChartCfg { active: 0, colors: cfg.colors };
+        assert!(op_legend(&none).is_empty());
+        let all = opchart::OpChartCfg { active: 0xFF, colors: cfg.colors };
+        assert_eq!(op_legend(&all).len(), opchart::Series::ALL.len());
+    }
+
+    #[test]
+    fn curve_scale_gives_headroom_and_never_divides_by_zero() {
+        assert!((op_norm_max(100.0) - 110.0).abs() < 0.001);
+        assert_eq!(op_norm_max(0.0), 1.0, "峰值为 0 时按 1.0 兜底");
+        assert_eq!(op_norm_max(f32::NAN), 1.0);
+        assert_eq!(op_norm_max(-5.0), 1.0);
+    }
+
+    #[test]
+    fn speed_series_reads_in_the_task_unit() {
+        // 条目型任务（删除 / 新建 / 回收站）的速度是「项/s」，不能写成 B/s。
+        assert_eq!(op_value_text(opchart::Series::Speed, OpUnit::Items, 150.0),
+                   "150 项/s");
+        assert_eq!(op_value_text(opchart::Series::Speed, OpUnit::Bytes, 4096.0),
+                   opchart::fmt_value(opchart::Unit::Bytes, 4096.0));
+        // 其余序列的量纲由 opchart 定义，不跟着任务单位走。
+        assert_eq!(op_value_text(opchart::Series::Cpu, OpUnit::Items, 42.0),
+                   opchart::fmt_value(opchart::Unit::Percent, 42.0));
+        assert!(op_value_text(opchart::Series::DiskRead, OpUnit::Items, 1024.0)
+                    .ends_with("/s"));
+        assert!(op_value_text(opchart::Series::Ops, OpUnit::Bytes, 12.0)
+                    .ends_with("项/s"));
+    }
+
+    #[test]
+    fn legend_shows_the_peak_not_the_live_reading() {
+        // 末端读数（20）与峰值（150）不同：图例必须报峰值，瞬时值留给统计卡。
+        let cur = OpCurves {
+            legend: vec![opchart::Series::Speed],
+            trace: opchart::Trace::default(),
+            peaks: vec![150.0],
+            unit: OpUnit::Items,
+            frac: 0.5,
+            speed: 20.0,
+        };
+        assert_eq!(cur.speed, 20.0);
+        assert_eq!(cur.legend_text(0, true), "150 项/s", "图例读峰值而不是瞬时值");
+        // 暂停 / 取消 / 完成：峰值是单调统计量，停下依然有效，不能跟着瞬时
+        // 读数一起消失——否则任务一结束全程峰值就再也看不到了。
+        assert_eq!(cur.legend_text(0, false), "150 项/s（峰值）");
+    }
+
+    #[test]
+    fn legend_never_creeps_into_the_title_at_worst_case_widths() {
+        // 用真实字体度量（与 settings_layout_tests 同一条路径），不是估值。
+        let p = legend_painter();
+        let card = Rect::from_min_size(egui::pos2(0.0, 0.0),
+                                       egui::vec2(OP_W, op_chart_height()));
+        let title_w = width(&p, "全程曲线", 10.5);
+        let title_right = card.left() + 12.0 + title_w;
+        // 6 条全开 + 各种量纲下的最大宽度读数。
+        let rows: Vec<(&str, String)> = opchart::Series::ALL.iter().map(|s| {
+            (s.label(), match s.unit() {
+                opchart::Unit::Bytes => "999.9 GB/s".to_owned(),
+                opchart::Unit::Count => "999.9 万项/s".to_owned(),
+                opchart::Unit::Percent => "100%（峰值）".to_owned(),
+            })
+        }).collect();
+        let refs: Vec<(&str, &str)> = rows.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let lay = op_legend_layout(card, title_w, &refs, |s, size| width(&p, s, size));
+        // 名称级、色点+读数级都装不下 6 条最宽的读数，必须再退到只画色点。
+        assert_eq!(lay.mode, OpLegendMode::Dots,
+                   "最宽读数下必须退化到色点级");
+        assert_eq!(lay.xs.len(), 6, "色点级能放下 6 条，不该折叠");
+        assert_eq!(lay.folded, 0);
+        let left = lay.xs.first().copied().unwrap_or(f32::MAX);
+        assert!(left >= lay.left_lim - 0.01,
+                "图例左端 {left} 侵入了标题右边界 {}", lay.left_lim);
+        assert!(left >= title_right, "图例必须整体落在标题右侧");
+        assert_eq!(lay.left_lim, title_right + 8.0);
+
+        // 极窄卡片：连色点都放不下时折叠出「⋯N」，但仍不越过硬下界。
+        let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(150.0, 114.0));
+        let lay2 = op_legend_layout(narrow, title_w, &refs, |s, size| width(&p, s, size));
+        assert_eq!(lay2.mode, OpLegendMode::Dots);
+        assert!(lay2.folded > 0, "放不下的尾部要折叠");
+        assert_eq!(lay2.xs.len() + lay2.folded, 6);
+        assert!(lay2.xs.first().copied().unwrap_or(f32::MAX) >= lay2.left_lim - 0.01);
+        let tail = lay2.xs.last().copied().unwrap_or(0.0) + OP_LEGEND_DOT_W
+                   + OP_LEGEND_FOLD_W;
+        assert!(tail <= narrow.right() - 12.0 + 0.01, "折叠标记不能越出卡片");
+    }
+
+    #[test]
+    fn curve_colour_never_snaps_when_the_palette_changes() {
+        let ctx = Context::default();
+        let mut cfg = opchart::OpChartCfg::default();
+        let speed = opchart::Series::Speed;
+        let before = op_series_color(&ctx, &cfg, 11, speed);
+        assert_eq!(before, cfg.color(speed), "首帧直接落目标色");
+        // 设置页换了一个槽位：换色的那一帧必须还是旧色（过渡起点），不能瞬变。
+        cfg.colors[speed.index()] = 5;
+        assert_ne!(cfg.color(speed), before);
+        assert_eq!(op_series_color(&ctx, &cfg, 11, speed), before,
+                   "配色改变的首帧必须仍返回旧色");
+    }
+
+    #[test]
+    fn sample_rates_are_continuous_and_reset_on_pause() {
+        let mut st = OpSampleState::default();
+        // 首帧只对齐真值，没有速率。
+        let (rate, ops, frac) = st.advance(1.0, 100, 200, 0, true);
+        assert_eq!(rate, 0.0);
+        assert_eq!(ops, 0.0);
+        assert!((frac - 0.5).abs() < 1e-6);
+        // 比例是连续量：真值不动时不会瞬间跳到别处，且始终在 0..1 内。
+        let (_, _, frac) = st.advance(1.1, 100, 200, 0, true);
+        assert!(frac >= 0.5 && frac <= 1.0);
+        // 真值前进：位置跟着走，比例增加。
+        let (_, _, frac2) = st.advance(1.6, 150, 200, 3, true);
+        assert!(frac2 > 0.5, "真值前进后比例必须增加，实际 {frac2}");
+        // 暂停：速率清零，位置直接对齐真值。
+        let (rate, ops, frac) = st.advance(1.7, 150, 200, 3, false);
+        assert_eq!(rate, 0.0);
+        assert_eq!(ops, 0.0);
+        assert!((frac - 0.75).abs() < 1e-6);
     }
 
     #[test]
@@ -5003,6 +5489,11 @@ mod ops_window_tests {
         // 字节型任务仍走文件大小格式，不能把两者混用。
         assert!(fmt_amount(4096, OpUnit::Bytes).contains("K"));
         assert!(fmt_rate(4096.0, OpUnit::Bytes).ends_with("/s"));
+        // 统计卡与曲线图例必须用同一套数字写法，不能各写一份阈值。
+        assert_eq!(fmt_rate(4096.0, OpUnit::Bytes),
+                   opchart::fmt_value(opchart::Unit::Bytes, 4096.0));
+        assert_eq!(fmt_rate(9000.0, OpUnit::Items),
+                   opchart::fmt_value(opchart::Unit::Count, 9000.0));
     }
 
     #[test]
@@ -5030,58 +5521,17 @@ mod ops_window_tests {
         assert_eq!(op_status(None, false, false, true, false), "已完成");
     }
 
-    #[test]
-    fn overview_bins_freeze_while_paused_and_never_move() {
-        let mut h = SpeedHist::default();
-        op_record(&mut h, 0.0, 0, 100, true);
-        op_record(&mut h, 0.4, 10, 100, true);
-        let before = h.speeds.clone();
-        let filled = before.iter().flatten().count();
-        assert!(filled >= 2, "first sample must lay down a whole segment");
-        for t in [0.6, 0.9, 1.2, 8.0] {
-            op_record(&mut h, t, 10, 100, false);
-        }
-        assert_eq!(h.speeds, before, "paused frames must not add or move points");
-        op_record(&mut h, 8.4, 25, 100, true);
-        for (i, slot) in before.iter().enumerate() {
-            if slot.is_some() {
-                assert_eq!(h.speeds[i], *slot, "bin {i} moved - that is a marquee");
-            }
-        }
-        assert!(h.speeds.iter().flatten().count() > filled,
-                "new progress must append, not scroll");
-    }
-
-    #[test]
-    fn overview_does_not_advance_without_progress() {
-        let mut h = SpeedHist::default();
-        op_record(&mut h, 0.0, 0, 100, true);
-        op_record(&mut h, 0.3, 10, 100, true);
-        let before = h.speeds.clone();
-        op_record(&mut h, 0.6, 10, 100, true);
-        assert_eq!(h.speeds, before,
-                   "time passing with no progress must not redraw the line");
-    }
+    // 「暂停不产点 / 无进度不推进」的采样语义已由 opchart::record 自身的
+    // 单测覆盖，这里不再复制一份实现细节。
 
     #[test]
     fn content_blocks_never_overlap_the_footer() {
         let footer_top = OP_H_BAR - OP_FOOT_H;
         assert!(op_content_bottom() <= footer_top,
                 "content ends at {}, footer starts at {}", op_content_bottom(), footer_top);
-        assert!(OP_H_SPEED - OP_FOOT_H >= op_content_bottom());
-        assert_eq!(OP_BLOCKS.len(), 6);
-    }
-
-    #[test]
-    fn speed_axis_scales_to_the_data_not_a_1024_floor() {
-        // 旧实现强制 maxv >= 1024，条目型任务的 66 项/s 被压成一条贴底线。
-        let peak = 66.0f32;
-        let maxv = (peak * 1.25).max(1.0);
-        let usable = 46.0f32;
-        let low = (32.0 / maxv) * usable;
-        let high = (66.0 / maxv) * usable;
-        assert!(high - low > 10.0, "曲线必须有可辨的起伏");
-        assert!(high > usable * 0.6);
+        assert!(crate::theme::OP_H_SPEED - OP_FOOT_H >= op_content_bottom());
+        // 最后一个块不含进度条：曲线卡吃掉「去掉页脚后」的全部剩余高度。
+        assert_eq!(OP_BLOCKS.len(), 4);
     }
 
     /// 回收站操作复用复制/移动那张进度卡片，动词必须正确映射。
@@ -5204,14 +5654,28 @@ mod disk_info_card_tests {
     }
 
     #[test]
-    fn disk_chip_rects_form_three_by_two_grid_inside_the_card() {
+    fn disk_chip_layout_is_single_row() {
         let card = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(520.0, DISK_CARD_H));
-        let rects = disk_chip_rects(card);
-        assert_eq!(rects.len(), DISK_CHIP_COUNT);
-        assert!(rects.iter().all(|r| card.contains_rect(*r)));
-        assert_eq!(rects[0].top(), rects[1].top());
-        assert_eq!(rects[1].top(), rects[2].top());
-        assert!(rects[3].top() > rects[0].bottom());
-        assert!(rects[3].left() < rects[4].left());
+        let row = disk_chip_row(card);
+        let (xs, content_w) = disk_chip_xs(DISK_CHIP_COUNT);
+        assert!(card.contains_rect(row));
+        assert_eq!(row.height(), DISK_CHIP_H);
+        assert_eq!(xs.len(), DISK_CHIP_COUNT);
+        assert!(xs.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(content_w,
+                   DISK_CHIP_COUNT as f32 * DISK_CHIP_W
+                   + (DISK_CHIP_COUNT - 1) as f32 * DISK_CHIP_GAP);
+    }
+
+    #[test]
+    fn marquee_scrolls_slowly_only_when_content_overflows() {
+        let (_, content_w) = disk_chip_xs(DISK_CHIP_COUNT);
+        assert_eq!(disk_marquee_offset(10.0, 200.0, 480.0), 0.0);
+        let off = disk_marquee_offset(5.0, content_w, 480.0);
+        assert_eq!(off, 5.0 * DISK_SCROLL_SPEED);
+        // 首尾副本必须无缝：多走一个循环长度后偏移应回到同一点。
+        let cycle_s = (content_w + DISK_CHIP_GAP) as f64 / DISK_SCROLL_SPEED as f64;
+        let wrapped = disk_marquee_offset(100.0 + cycle_s, content_w, 480.0);
+        assert!((wrapped - disk_marquee_offset(100.0, content_w, 480.0)).abs() < 0.01);
     }
 }

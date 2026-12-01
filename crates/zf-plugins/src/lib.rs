@@ -11,6 +11,7 @@ mod export;
 mod office;
 mod openwith;
 mod reader;
+mod recovery;
 #[cfg(windows)]
 mod shell_integration;
 
@@ -135,12 +136,12 @@ const MANIFESTS_JSON: &str = r##"[
    {"key":"auto_pair","label":"符号自动配对","kind":"bool","value":"1","options":[],"hint":"括号、引号、星号、美元符号自动补齐"},
    {"key":"completion","label":"关键词补全","kind":"bool","value":"1","options":[],"hint":"Markdown 结构与代码关键字候选，Tab 接受"}
   ]},
- {"id":"zenfile.index","name":"全盘索引搜索","version":"1.0.0",
+ {"id":"zenfile.index","name":"全盘索引搜索","version":"1.1.0",
   "description":"后台扫描本地与外接磁盘建立文件名索引并持久化快照；可按设备类型包含 U 盘、移动硬盘、光驱、软盘与网络盘。搜索框切到「全盘」后，输入即用 bigram 倒排在内存中秒搜任意文件，双击直达。",
   "builtin":true,"removable":true,"enabled":true,
   "settings":[
    {"key":"enabled","label":"启用索引搜索","kind":"bool","value":"1","options":[],"hint":"关闭后不扫描、不加载快照、全盘模式不可用"},
-   {"key":"roots","label":"索引根目录","kind":"text","value":"","options":[],"hint":"分号分隔；留空按下方的设备开关自动发现（固定盘、U 盘、移动硬盘、光驱、软盘、网络盘）"},
+   {"key":"roots","label":"索引根目录","kind":"text","value":"","options":[],"hint":"分号分隔；每项可以是目录，也可以是单个文件；留空按下方的设备开关自动发现（固定盘、U 盘、移动硬盘、光驱、软盘、网络盘）"},
    {"key":"max_depth","label":"最大扫描深度","kind":"choice","value":"8","options":["4","6","8","12","0"],"hint":"0 表示不限制层数；越深索引越大、扫描越久"},
    {"key":"exclude_dirs","label":"排除目录名","kind":"text","value":"Windows;Program Files;Program Files (x86);ProgramData;$Recycle.Bin;System Volume Information;node_modules;.git;AppData;Temp;Cache;Recovery;PerfLogs;target","options":[],"hint":"分号分隔；命中即跳过整个子树"},
    {"key":"include_hidden","label":"包含隐藏与系统文件","kind":"bool","value":"0","options":[],"hint":"默认跳过隐藏、系统与点开头的文件"},
@@ -151,10 +152,24 @@ const MANIFESTS_JSON: &str = r##"[
    {"key":"max_entries","label":"索引条目上限","kind":"choice","value":"500000","options":["100000","300000","500000","1000000","0"],"hint":"控制内存与扫描耗时；0 表示不限制"},
    {"key":"auto_rebuild","label":"启动时自动刷新","kind":"bool","value":"1","options":[],"hint":"启动时加载快照，并按下面的间隔在后台重建"},
    {"key":"rebuild_interval_min","label":"自动重建间隔（分钟）","kind":"choice","value":"60","options":["0","15","30","60","180","360"],"hint":"0 表示仅手动重建；0 之外按间隔定期刷新"},
+   {"key":"auto_idle","label":"空闲时自动索引","kind":"bool","value":"1","options":[],"hint":"输入空闲达到下面的时长后由宿主触发重建；插件只保存这个开关，判断空闲与调用重建都由宿主负责"},
+   {"key":"idle_minutes","label":"空闲判定时长（分钟）","kind":"choice","value":"5","options":["1","3","5","10","30"],"hint":"1–120；超出范围按 1 / 120 处理，非数字回落 5"},
+   {"key":"auto_schedule","label":"仅在指定时间段索引","kind":"bool","value":"0","options":[],"hint":"只在下面的时间窗内自动重建，避免上班时段被扫描占满磁盘"},
+   {"key":"schedule_start","label":"时间段开始","kind":"text","value":"02:00","options":[],"hint":"HH:MM；非法值保留上一次的有效值"},
+   {"key":"schedule_end","label":"时间段结束","kind":"text","value":"06:00","options":[],"hint":"HH:MM；可跨夜（如 23:00–06:00），是否在窗内由宿主判断"},
    {"key":"default_global","label":"搜索框默认全盘模式","kind":"bool","value":"0","options":[],"hint":"开启后每次启动搜索框默认走索引搜索"},
    {"key":"include_removable","label":"索引 U 盘 / 可移动存储","kind":"bool","value":"1","options":[],"hint":"U 盘、存储卡、软盘、RAM 盘；USB-C / HDMI 扩展坞上挂载的存储会被识别为 USB 存储并纳入。USB 移动硬盘若被识别为固定盘本就会索引"},
    {"key":"include_optical","label":"索引光盘驱动器","kind":"bool","value":"1","options":[],"hint":"CD / DVD / 蓝光；无介质时自动跳过，读盘期间可能较慢"},
    {"key":"include_network","label":"索引网络驱动器","kind":"bool","value":"0","options":[],"hint":"映射的网络盘；默认关闭，避免全盘扫描远程目录造成长时间占用"}
+  ]},
+ {"id":"zenfile.recovery","name":"已删除文件恢复","version":"1.0.0",
+  "description":"直接只读扫描本地 NTFS 卷的空闲 MFT 记录，找回从回收站清空或 Shift+Delete 彻底删除的文件；按数据运行表恢复到你指定的新目录，不修改原卷。需要管理员权限，成功率取决于数据是否已被覆盖。",
+  "builtin":true,"removable":true,"enabled":true,
+  "settings":[
+   {"key":"max_records","label":"扫描 MFT 记录上限","kind":"choice","value":"50000","options":["10000","50000","100000","200000"],"hint":"越大越可能找到旧记录，但扫描更久；只扫空闲文件记录"},
+   {"key":"max_file_mb","label":"可恢复文件最大体积","kind":"choice","value":"200","options":["50","200","512","2048"],"hint":"超过该体积的删除项不列出，避免误恢复大块残留数据"},
+   {"key":"skip_system","label":"跳过系统保留记录","kind":"bool","value":"1","options":[],"hint":"跳过 MFT 前 16 条系统记录，防止恢复出损坏的系统元数据"},
+   {"key":"default_dest","label":"默认恢复目录","kind":"path","value":"","options":[],"hint":"留空时打开系统目录选择器；恢复绝不写回原路径"}
   ]},
  {"id":"zenfile.ooxml","name":"Office 预览","version":"1.0.0",
   "description":"没有 Office 也能预览 pptx / xlsx / docx：插件自己解 OOXML（ZIP + deflate），抽出每页、每个工作表、每段文字交给宿主排版。通过 preview_provider 扩展点接在预览功能后面。",
@@ -198,7 +213,8 @@ const CONTRIBUTIONS_JSON: &str = r##"[
  {"plugin_id":"zenfile.tasks","point":"ui_inject","id":"tasks_menu_entry","label":"「+」菜单中的任务管理器入口","enabled":true,"priority":20,"payload":"{\"menu\":\"tab_bar\",\"label\":\"任务管理器\",\"icon\":\"chart\",\"command\":\"open:tasks\"}"},
  {"plugin_id":"zenfile.tasks","point":"ui_customize","id":"tasks_chrome","label":"任务管理器页面外壳自定义","enabled":true,"priority":20,"payload":"{\"page\":\"::{ZENFILE-TASKS}\",\"hide\":[\"status_counts\",\"status_view_controls\",\"preview_pane\"]}"},
  {"plugin_id":"zenfile.ooxml","point":"preview_provider","id":"office_text_preview","label":"Office 文档文字预览","enabled":true,"priority":30,"payload":"{\"extensions\":[\"docx\",\"docm\",\"xlsx\",\"xlsm\",\"pptx\",\"pptm\"]}"},
- {"plugin_id":"zenfile.ai","point":"command_bar_button","id":"ai_toggle","label":"AI 助手按钮","enabled":true,"priority":40,"payload":"{\"label\":\"AI\",\"icon\":\"spark\",\"command\":\"ai:toggle\"}"}
+ {"plugin_id":"zenfile.ai","point":"command_bar_button","id":"ai_toggle","label":"AI 助手按钮","enabled":true,"priority":40,"payload":"{\"label\":\"AI\",\"icon\":\"spark\",\"command\":\"ai:toggle\"}"},
+ {"plugin_id":"zenfile.recovery","point":"ui_inject","id":"recovery_menu_entry","label":"「+」菜单中的已删除文件恢复入口","enabled":true,"priority":25,"payload":"{\"menu\":\"tab_bar\",\"label\":\"已删除文件恢复\",\"icon\":\"history\",\"command\":\"recovery:open\"}"}
 ]"##;
 
 /// 把字节串写入调用方缓冲区，返回长度；空间不足返回 -1。
@@ -833,6 +849,8 @@ mod ext_tests {
         assert!(MANIFESTS_JSON.contains("\"removable\":false"));
         assert!(MANIFESTS_JSON.contains("delete_after_extract"));
         assert!(MANIFESTS_JSON.contains("delete_after_compress"));
+        assert!(MANIFESTS_JSON.contains("\"id\":\"zenfile.recovery\""));
+        assert!(MANIFESTS_JSON.contains("max_file_mb"));
     }
 
     #[test]
@@ -843,7 +861,7 @@ mod ext_tests {
                         "preview_provider", "command_bar_button"];
         let entries: Vec<&str> = CONTRIBUTIONS_JSON.lines()
             .filter(|l| l.contains("\"plugin_id\"")).collect();
-        assert_eq!(entries.len(), 9, "未使用的接口不应注册成贡献：{CONTRIBUTIONS_JSON}");
+        assert_eq!(entries.len(), 10, "未使用的接口不应注册成贡献：{CONTRIBUTIONS_JSON}");
         for e in &entries {
             assert!(consumed.iter().any(|p| e.contains(&format!("\"point\":\"{p}\""))),
                     "多余贡献点：{e}");
@@ -861,9 +879,19 @@ mod ext_tests {
         assert!(MANIFESTS_JSON.contains("\"id\":\"zenfile.index\""));
         assert!(MANIFESTS_JSON.contains("\"key\":\"roots\""));
         assert!(MANIFESTS_JSON.contains("\"key\":\"max_entries\""));
+        // 空闲 / 时间段自动索引：设置页按 key 读，插件 `index::set` 必须认它们
+        // （`idle_and_schedule_settings_are_validated` 覆盖校验逻辑）。
+        for k in ["auto_idle", "idle_minutes", "auto_schedule",
+                  "schedule_start", "schedule_end"] {
+            assert!(MANIFESTS_JSON.contains(&format!("\"key\":\"{k}\"")),
+                    "清单缺少设置项 {k}");
+        }
+        assert!(MANIFESTS_JSON.contains("\"value\":\"5\""));
+        assert!(MANIFESTS_JSON.contains("\"value\":\"02:00\""));
+        assert!(MANIFESTS_JSON.contains("\"value\":\"06:00\""));
         // 宿主当前消费 9 类接口（含 ui_inject / ui_customize / preview_provider /
-        // command_bar_button）。
-        assert_eq!(CONTRIBUTIONS_JSON.matches("\"plugin_id\"").count(), 9);
+        // command_bar_button）；zenfile.recovery 复用已消费的 ui_inject。
+        assert_eq!(CONTRIBUTIONS_JSON.matches("\"plugin_id\"").count(), 10);
         assert!(MANIFESTS_JSON.contains("\"id\":\"zenfile.tasks\""));
     }
 
@@ -944,6 +972,55 @@ mod archive_abi_tests {
         let json = std::str::from_utf8(&full[..n as usize]).unwrap();
         assert!(json.starts_with('[') && json.contains("entry_23.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod index_dir_stats_abi_tests {
+    use super::*;
+
+    /// 空 / 无效路径必须回一个**合法**的
+    /// `{"state":…,"complete":…,"truncated":false,"items":{}}`，并且遵守
+    /// `put_sized` 的「缓冲不足返回 -(所需字节数)」约定。
+    ///
+    /// 只测空路径与必定不在索引里的路径：不写全局索引，因此与其它单测并发安全。
+    #[test]
+    fn dir_stats_abi_honours_the_buffer_contract() {
+        let mut tiny = vec![0u8; 8];
+        let need = unsafe {
+            zf_index_dir_stats(std::ptr::null(), 0, tiny.as_mut_ptr(), tiny.len())
+        };
+        assert!(need < -1, "缓冲不足必须返回 -(所需字节数)，实际 {need}");
+        let mut full = vec![0u8; (-need) as usize];
+        let n = unsafe {
+            zf_index_dir_stats(std::ptr::null(), 0, full.as_mut_ptr(), full.len())
+        };
+        assert_eq!(n, -need, "按所需大小重试必须成功");
+        let js = std::str::from_utf8(&full[..n as usize]).expect("JSON 必须是 UTF-8");
+        assert!(js.starts_with("{\"state\":\""), "{js}");
+        assert!(js.contains("\"complete\":true") || js.contains("\"complete\":false"), "{js}");
+        // 键序固定：complete → truncated → items，且空 items 永不被标截断。
+        assert!(js.contains("\"truncated\":false"), "{js}");
+        assert!(js.ends_with(",\"truncated\":false,\"items\":{}}"), "{js}");
+        assert!(js.ends_with(",\"items\":{}}"), "空路径不应有子项: {js}");
+        assert_eq!(js.matches("\"state\":").count(), 1);
+        assert_eq!(js.matches("\"items\":").count(), 1);
+        assert_eq!(js.matches("\"truncated\":").count(), 1);
+
+        // 一定不在索引里的路径（本进程从未 load/rebuild）：同样是空 items。
+        for p in ["C:\\极其不存在的路径\\xyz", "\\\\server\\share\\dir"] {
+            let b = p.as_bytes();
+            let mut buf = vec![0u8; 256];
+            let n = unsafe { zf_index_dir_stats(b.as_ptr(), b.len(), buf.as_mut_ptr(), buf.len()) };
+            assert!(n > 0, "路径 {p:?} 应返回 JSON，实际 {n}");
+            let js = std::str::from_utf8(&buf[..n as usize]).expect("UTF-8");
+            assert!(js.contains("\"items\":{}"), "路径 {p:?} 不该有子项: {js}");
+        }
+        // 非法 UTF-8 的输入降级成空路径，不 panic。
+        let mut buf = vec![0u8; 256];
+        let bad = [0xFFu8, 0xFE, 0x41];
+        let n = unsafe { zf_index_dir_stats(bad.as_ptr(), bad.len(), buf.as_mut_ptr(), buf.len()) };
+        assert!(n > 0, "非法 UTF-8 也必须给出 JSON，实际 {n}");
     }
 }
 
@@ -1061,4 +1138,54 @@ pub unsafe extern "C" fn zf_index_query(
     let needle = str_arg(q, ql).unwrap_or_default();
     let n = if limit > 0 { limit as usize } else { 0 };
     put_sized(out, cap, &index::query_json(&needle, n))
+}
+
+/// 某个目录的子项状态 + 子树大小（宿主画「文件夹空间占用条」与「未索引用
+/// 缓冲动画」用）。**可选符号**：宿主用 `sym(...).ok()` 解析，缺失即降级。
+///
+/// 输出 JSON（无 NUL，长度即返回值），键序固定为
+/// `state` → `complete` → `truncated` → `items`：
+/// ```json
+/// {"state":"ready","complete":true,"truncated":false,
+///  "items":{"报告.docx":{"s":12345,"k":0,"d":0},
+///           "照片":{"s":99887766,"k":0,"d":1}}}
+/// ```
+/// * `state`：`ready|scanning|idle|error`，与 `zf_index_status` 的 `state` 同源；
+/// * `complete`：索引是否已完整（= `state == "ready"`）。重建期间内存里仍是
+///   上一次已提交的索引（新索引扫描完才整份替换），因此 `scanning` 时 `s` 是
+///   旧索引的值、但这些条目**确实在索引里**，`k` 仍为 0 —— 旧快照的数据有效，
+///   不能因为「正在重建」就把整页打成「索引中」；
+///   `idle`（未构建 / 已释放）与 `error` 时 `items` 为空；
+/// * `truncated`：`items` 是否被截断。上界 = 宿主单目录硬上限
+///   `model::MAX_ENTRIES`（20,000 条），按子项 id 升序保留前缀，结果稳定
+///   可复现；另有 3 MiB 字节兜底（255 字符级的长名字时先于条数生效），保证
+///   任何输入都装得进本宿主 4 MiB 的缓冲，不会白序列化一整份再被丢弃。
+///   截断只影响体积条的装饰，不影响文件列表本身；
+/// * `items`：**只含索引里真实存在的子项**，key 是子项名（不是路径）。
+///   `s` = 该子项自身大小（目录 = 整棵子树的文件字节和），`d` = 1/0，
+///   `k` 恒为 0（= 在索引里）。**本符号不输出 1 / 2**：宿主枚举到、但
+///   `items` 里没有的名字，由宿主按 `complete` / `state` 自己判 ——
+///   `scanning` 且缺失 → 1 索引中（画扫光），`ready|idle|error` 且缺失 →
+///   2 未收录。`items` 为空对象表示「该目录不在索引里」（或路径为空 / 无效）。
+///
+/// 首次建库时索引为空 → 空 `items` + `complete == false` → 宿主侧全部缺失，
+/// 于是整页画扫光，这正是首次扫描想要的动画。
+///
+/// 路径为空、无效、目录不在索引里、索引为空时返回
+/// `{"state":…,"complete":…,"truncated":false,"items":{}}`，绝不 panic。
+/// 变长结果沿用 `put_sized` 的约定：缓冲不足返回 `-(所需字节数)`，宿主扩容重试。
+///
+/// # Safety
+///
+/// `path` 若非空，必须指向连续、已初始化且可读的 `plen` 个 UTF-8 字节，无需
+/// NUL 结尾，`plen` 不得超过实际可读范围；允许空指针搭配零长度表示空路径。
+/// `out` 必须指向至少 `cap` 个可写字节且不与 `path` 重叠，`cap` 不得超过实际
+/// 分配大小。`path` 是只读输入，`out` 仅输出 JSON；两者在调用期间必须有效且
+/// 不被并发修改。内部索引由锁保护，可与重建及查询并发调用。
+#[no_mangle]
+pub unsafe extern "C" fn zf_index_dir_stats(
+    path: *const u8, plen: usize, out: *mut u8, cap: usize,
+) -> i32 {
+    let p = str_arg(path, plen).unwrap_or_default();
+    put_sized(out, cap, &index::dir_stats_json(&p))
 }

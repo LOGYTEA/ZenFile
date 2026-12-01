@@ -309,6 +309,49 @@ pub fn control_service(_name: &str, _start: bool) -> Result<String, String> {
     Err("仅 Windows 支持服务管理".into())
 }
 
+#[cfg(windows)]
+pub fn restart_service(name: &str) -> Result<String, String> {
+    control_service(name, false)?;
+    std::thread::sleep(Duration::from_millis(900));
+    control_service(name, true)?;
+    Ok(format!("服务已重新启动：{name}"))
+}
+
+#[cfg(not(windows))]
+pub fn restart_service(_name: &str) -> Result<String, String> {
+    Err("仅 Windows 支持服务管理".into())
+}
+
+#[cfg(windows)]
+pub fn set_service_start_type(name: &str, start_type: &str) -> Result<String, String> {
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW,
+        SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_NO_CHANGE,
+    };
+    let value = match start_type {
+        "自动" => 2, "手动" => 3, "已禁用" => 4, "引导" => 0, "系统" => 1,
+        _ => return Err("未知启动类型".into()),
+    };
+    unsafe {
+        let mgr = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if mgr.is_null() { return Err("无法连接服务管理器".into()); }
+        let h = OpenServiceW(mgr, name_wide(name).as_ptr(), SERVICE_CHANGE_CONFIG);
+        if h.is_null() { CloseServiceHandle(mgr); return Err("无法打开服务；可能需要管理员权限".into()); }
+        let ok = ChangeServiceConfigW(h, SERVICE_NO_CHANGE, value, SERVICE_NO_CHANGE,
+            std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null());
+        CloseServiceHandle(h);
+        CloseServiceHandle(mgr);
+        if ok == 0 { return Err(format!("设置失败：{}", std::io::Error::last_os_error())); }
+    }
+    Ok(format!("{name} 启动类型已设为{start_type}"))
+}
+
+#[cfg(not(windows))]
+pub fn set_service_start_type(_name: &str, _start_type: &str) -> Result<String, String> {
+    Err("仅 Windows 支持服务管理".into())
+}
+
 /// 禁用 / 启用自启动项。HKCU Run 使用备份值再删值的可逆方式，
 /// 启动文件夹使用 .disabled 后缀，HKLM 与普通用户不可写的项直接报错。
 #[cfg(windows)]

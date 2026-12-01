@@ -35,6 +35,7 @@ pub enum Cmd {
     CopySel,
     CutSel,
     Paste,
+    ShowProperties,
     DeleteSel,
     RenameStart,
     Refresh,
@@ -43,6 +44,7 @@ pub enum Cmd {
     OpenWith,
 
     ToggleHidden,
+    ToggleProtected,
     OpenSettings,
     ViewDetails,
     ViewList,
@@ -58,9 +60,9 @@ impl Cmd {
         Cmd::NextTab, Cmd::PrevTab, Cmd::RefreshTab,
         Cmd::Back, Cmd::Forward, Cmd::Up, Cmd::FocusAddress,
         Cmd::FocusSearch, Cmd::OpenSelected,
-        Cmd::SelectAll, Cmd::CopySel, Cmd::CutSel, Cmd::Paste,
+        Cmd::SelectAll, Cmd::CopySel, Cmd::CutSel, Cmd::Paste, Cmd::ShowProperties,
         Cmd::DeleteSel, Cmd::RenameStart, Cmd::Refresh, Cmd::NewFolder, Cmd::CopyPath,
-        Cmd::OpenWith, Cmd::ToggleHidden, Cmd::OpenSettings,
+        Cmd::OpenWith, Cmd::ToggleHidden, Cmd::ToggleProtected, Cmd::OpenSettings,
         Cmd::ViewDetails, Cmd::ViewList, Cmd::ViewIcons, Cmd::TogglePreview, Cmd::Quit,
     ];
 
@@ -93,6 +95,7 @@ impl Cmd {
             Cmd::CopySel => "copy_sel",
             Cmd::CutSel => "cut_sel",
             Cmd::Paste => "paste",
+            Cmd::ShowProperties => "show_properties",
             Cmd::DeleteSel => "delete_sel",
             Cmd::RenameStart => "rename_start",
             Cmd::Refresh => "refresh",
@@ -100,6 +103,7 @@ impl Cmd {
             Cmd::CopyPath => "copy_path",
             Cmd::OpenWith => "open_with",
             Cmd::ToggleHidden => "toggle_hidden",
+            Cmd::ToggleProtected => "toggle_protected",
             Cmd::OpenSettings => "open_settings",
             Cmd::ViewDetails => "view_details",
             Cmd::ViewList => "view_list",
@@ -135,6 +139,7 @@ impl Cmd {
             Cmd::CopySel => "复制",
             Cmd::CutSel => "剪切",
             Cmd::Paste => "粘贴",
+            Cmd::ShowProperties => "属性",
             Cmd::DeleteSel => "删除到回收站",
             Cmd::RenameStart => "重命名",
             Cmd::Refresh => "刷新",
@@ -142,6 +147,7 @@ impl Cmd {
             Cmd::CopyPath => "复制路径",
             Cmd::OpenWith => "打开方式",
             Cmd::ToggleHidden => "显示隐藏的项目",
+            Cmd::ToggleProtected => "显示受保护的隐藏文件",
             Cmd::OpenSettings => "打开设置",
             Cmd::ViewDetails => "详细信息视图",
             Cmd::ViewList => "列表视图",
@@ -160,8 +166,8 @@ impl Cmd {
             | Cmd::FocusSearch | Cmd::OpenSelected => "导航",
             Cmd::SelectAll | Cmd::CopySel | Cmd::CutSel | Cmd::Paste | Cmd::DeleteSel
             | Cmd::RenameStart | Cmd::Refresh | Cmd::NewFolder | Cmd::CopyPath
-            | Cmd::OpenWith => "文件操作",
-            Cmd::ToggleHidden | Cmd::OpenSettings | Cmd::ViewDetails
+            | Cmd::OpenWith | Cmd::ShowProperties => "文件操作",
+            Cmd::ToggleHidden | Cmd::ToggleProtected | Cmd::OpenSettings | Cmd::ViewDetails
             | Cmd::ViewList | Cmd::ViewIcons | Cmd::TogglePreview | Cmd::Quit => "视图与系统",
         }
     }
@@ -189,13 +195,15 @@ impl Cmd {
             Cmd::CopySel => "Ctrl+C",
             Cmd::CutSel => "Ctrl+X",
             Cmd::Paste => "Ctrl+V",
-            Cmd::DeleteSel => "Delete",
+            Cmd::DeleteSel => "Ctrl+D",
+            Cmd::ShowProperties => "Alt+Enter",
             Cmd::RenameStart => "F2",
             Cmd::Refresh => "F5",
             Cmd::NewFolder => "Ctrl+Shift+N",
             Cmd::CopyPath => "Ctrl+Shift+C",
             Cmd::OpenWith => "Ctrl+Shift+O",
             Cmd::ToggleHidden => "Ctrl+H",
+            Cmd::ToggleProtected => "",
             Cmd::OpenSettings => "Ctrl+Comma",
             // Alt+digit, not Ctrl+Shift+digit: with Shift, winit reports the
             // shifted glyph (e.g. "!") instead of the physical digit key.
@@ -377,6 +385,7 @@ impl Shortcuts {
         let mut s = Self::defaults();
         for (id, chord) in pairs {
             let Some(cmd) = Cmd::from_id(id) else { continue; };
+            if cmd == Cmd::DeleteSel && chord == "Delete" { continue; }
             s.binds[cmd.index()] = if chord.is_empty() {
                 None
             } else {
@@ -395,6 +404,11 @@ impl Shortcuts {
 
     pub fn get(&self, c: Cmd) -> Option<Binding> { self.binds.get(c.index()).copied().flatten() }
 
+    /// Standard keys that remain available alongside the remappable primary binding.
+    pub fn additional(c: Cmd) -> Option<Binding> {
+        (c == Cmd::DeleteSel).then_some(Binding::new(Key::Delete, false, false, false))
+    }
+
     /// Menu hint; empty string when the command has no binding.
     pub fn label(&self, c: Cmd) -> String {
         self.get(c).map(|b| b.label()).unwrap_or_default()
@@ -402,7 +416,7 @@ impl Shortcuts {
 
     pub fn conflict(&self, b: Binding, except: Cmd) -> Option<Cmd> {
         Cmd::ALL.iter().copied()
-            .find(|c| *c != except && self.get(*c) == Some(b))
+            .find(|c| *c != except && (self.get(*c) == Some(b) || Self::additional(*c) == Some(b)))
     }
 
     /// Returns the conflicting command's label on failure.
@@ -480,6 +494,30 @@ mod tests {
         let plain = Binding::parse("F5").unwrap();
         assert!(plain.released_in(&[key_event(Key::F5, false, false, false, false)]));
         assert!(!plain.released_in(&[key_event(Key::F5, false, true, false, false)]));
+    }
+
+    #[test]
+    fn delete_and_properties_defaults_dispatch_on_release() {
+        let shortcuts = Shortcuts::defaults();
+        let delete = shortcuts.get(Cmd::DeleteSel).unwrap();
+        assert_eq!(delete.chord(), "Ctrl+D");
+        assert!(delete.released_in(&[key_event(Key::D, false, true, false, false)]));
+        assert!(!delete.released_in(&[key_event(Key::D, true, true, false, false)]));
+        let delete_key = Shortcuts::additional(Cmd::DeleteSel).unwrap();
+        assert!(delete_key.released_in(&[key_event(Key::Delete, false, false, false, false)]));
+        assert!(shortcuts.conflict(delete_key, Cmd::RenameStart).is_some());
+        let properties = shortcuts.get(Cmd::ShowProperties).unwrap();
+        assert_eq!(properties.chord(), "Alt+Enter");
+        assert!(properties.released_in(&[key_event(Key::Enter, false, false, false, true)]));
+        assert!(!properties.released_in(&[key_event(Key::Enter, false, false, false, false)]));
+    }
+
+    #[test]
+    fn legacy_delete_binding_migrates_to_ctrl_d() {
+        let shortcuts = Shortcuts::from_pairs(&[("delete_sel".into(), "Delete".into())]);
+        assert_eq!(shortcuts.get(Cmd::DeleteSel).unwrap().chord(), "Ctrl+D");
+        assert!(Shortcuts::additional(Cmd::DeleteSel).unwrap()
+            .released_in(&[key_event(Key::Delete, false, false, false, false)]));
     }
 
     #[test]

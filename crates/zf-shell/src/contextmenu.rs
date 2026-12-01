@@ -117,6 +117,7 @@ pub const VIEW_ITEMS: &[(&str, &str)] = &[
     ("vw_tiles", "平铺"),
     ("vw_content", "内容"),
     ("vw_hidden", "显示隐藏的项目"),
+    ("vw_protected", "显示受保护的隐藏文件"),
     ("vw_preview", "预览窗格"),
 ];
 
@@ -130,11 +131,11 @@ pub const SORT_ITEMS: &[(&str, &str)] = &[
 ];
 
 /// 命令栏「更多」下拉（MenuId::More）。
+///
+/// 只放**别处没有**的入口：新建窗口、文件操作面板、设置。复制路径在右键菜单
+/// 里、显示隐藏项在「查看」菜单里，重复一遍只会让人以为点了不一样的东西。
 pub const MORE_ITEMS: &[(&str, &str)] = &[
     ("more_newwin", "新建窗口"),
-    ("more_undo", "撤销 / 重做"),
-    ("more_copy_path", "复制路径"),
-    ("more_hidden", "显示隐藏的项目"),
     ("more_ops", "文件操作"),
     ("more_settings", "设置"),
 ];

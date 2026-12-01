@@ -415,6 +415,128 @@ fn installed_page(
 
 /// 某个插件的独立整页设置视图：不再有嵌入卡片的动态抽屉。
 /// 整页由外层设置区统一裁剪 / 滚动，返回内容总高度即可。
+fn recovery_setting(d: &Draw, key: &str) -> String {
+    d.plugins.all_manifests().iter()
+        .find(|m| m.id == "zenfile.recovery")
+        .and_then(|m| m.setting(key))
+        .map(|s| s.value.clone()).unwrap_or_default()
+}
+
+/// zenfile.recovery 专属面板：卷选择、只读扫描、结果列表与逐项恢复。
+fn recovery_section(
+    d: &mut Draw, ui: &mut Ui, p: &Painter, x: f32, w: f32, y: f32, clip: Rect,
+) -> f32 {
+    let t = d.theme;
+    let probe = crate::loader::recovery_probe().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let available = crate::loader::recovery_available()
+        && probe.as_ref().and_then(|v| v.get("available")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let dest = recovery_setting(d, "default_dest");
+    section_title(p, x, y, w, "已删除文件恢复",
+                  "只读扫描 NTFS 空闲 MFT 记录 · 需管理员权限", t, clip);
+    let mut cy = y + 26.0;
+
+    // 扫描中的横向扫光：插件在后台线程跑，UI 用这段落明确表示「正在读卷」。
+    if d.recovery.scanning {
+        let now = d.ctx.input(|i| i.time);
+        let phase = ((now * 0.8) % 1.0) as f32;
+        let band = Rect::from_min_size(
+            egui::pos2(x + phase * (w - 140.0), cy - 4.0), egui::vec2(140.0, 3.0));
+        p.rect_filled(band, CornerRadius::same(1), anim::dim(t.accent, 0.75));
+    }
+
+    let third = (w - 16.0) / 3.0;
+    let cards = [
+        Rect::from_min_size(egui::pos2(x, cy), Vec2::new(third, PLUG_ROW_H)),
+        Rect::from_min_size(egui::pos2(x + third + 8.0, cy), Vec2::new(third, PLUG_ROW_H)),
+        Rect::from_min_size(egui::pos2(x + (third + 8.0) * 2.0, cy), Vec2::new(third, PLUG_ROW_H)),
+    ];
+    if cards[0].intersects(clip) {
+        set_info(d, p, cards[0], MonoIcon::Shield, "扫描权限",
+                 "无管理员权限时 Windows 拒绝直接读卷",
+                 if available { "插件已就绪" } else { "需要管理员权限" });
+    }
+    if cards[1].intersects(clip) {
+        set_info(d, p, cards[1], MonoIcon::Search, "最近一次扫描",
+                 "只统计仍能从空闲 MFT 记录里读出数据运行表的文件",
+                 &format!("{} 条 / {}", d.recovery.rows.len(), d.recovery.scanned));
+    }
+    if cards[2].intersects(clip) {
+        set_info(d, p, cards[2], MonoIcon::FolderOpen, "恢复目标",
+                 &fit(p, &dest, 10.0, third - 30.0),
+                 if dest.is_empty() { "未设置" } else { "独立目录" });
+    }
+    cy += PLUG_ROW_H + 14.0;
+
+    // 本地固定盘按钮：点击即开始只读扫描；不做全盘后台常驻。
+    let drives: Vec<char> = ('A'..='Z')
+        .filter(|c| std::path::Path::new(&format!("{c}:\\")).is_dir())
+        .collect();
+    let bw = 52.0;
+    let mut bx = x;
+    for c in &drives {
+        let r = Rect::from_min_size(egui::pos2(bx, cy), Vec2::new(bw, 30.0));
+        bx += bw + 6.0;
+        if !r.intersects(clip) { continue; }
+        if button(d, ui, p, r, &format!("{c}:", ), ("rec-drive", *c), *c == d.recovery.drive, clip) {
+            emit(d, Action::RecoveryScan { drive: *c });
+        }
+    }
+    if !d.recovery.error.is_empty() {
+        text(p, egui::pos2(bx + 6.0, cy + 15.0), Align2::LEFT_CENTER,
+             &fit(p, &d.recovery.error, 10.5, (x + w - bx - 8.0).max(60.0)),
+             10.5, t.danger);
+    }
+    cy += 44.0;
+
+    if !d.recovery.notice.is_empty() {
+        text(p, egui::pos2(x, cy), Align2::LEFT_CENTER,
+             &fit(p, &d.recovery.notice, 10.5, w), 10.5,
+             if d.recovery.notice.starts_with("恢复失败") { t.danger } else { t.accent });
+        // 恢复完成的小动画：一个亮点从结果区飞向恢复目标方向。
+        let fly = anim::pulse(d.ctx, "rec-restore-fly", d.recovery.notice.clone(), 0.9);
+        if fly > 0.01 && d.recovery.notice.starts_with("已恢复") {
+            let px = x + w * (1.0 - fly);
+            p.circle_filled(egui::pos2(px, cy + 14.0), 4.0 * fly + 1.0,
+                            anim::dim(t.accent, fly));
+        }
+        cy += 22.0;
+    }
+
+    let row_h = 46.0;
+    for (i, r) in d.recovery.rows.iter().take(16).enumerate() {
+        let rr = Rect::from_min_size(egui::pos2(x, cy + i as f32 * row_h),
+                                     Vec2::new(w, row_h - 4.0));
+        if !rr.intersects(clip) { continue; }
+        let enter = anim::enter(d.ctx, ("rec-row", d.recovery.scanned, i),
+                                i as f32 * 0.018, 0.20);
+        p.rect_filled(anim::rise(rr, enter, 10.0), CornerRadius::same(6),
+                      anim::mix(t.control_bg, t.chrome, 0.25));
+        let label = if r.recoverable { &r.name } else { &r.reason };
+        text(p, egui::pos2(rr.left() + 12.0, rr.top() + 12.0), Align2::LEFT_CENTER,
+             &fit(p, label, 12.0, w * 0.52), 12.0,
+             if r.recoverable { t.text } else { t.danger });
+        text(p, egui::pos2(rr.left() + 12.0, rr.top() + 30.0), Align2::LEFT_CENTER,
+             &fit(p, &format!("{} · {} · 删除于 {}", r.path,
+                              crate::loader::format_size(r.size),
+                              crate::loader::format_time(r.deleted)), 10.0, w * 0.68),
+             10.0, t.text_sub);
+        let br = Rect::from_min_size(
+            egui::pos2(rr.right() - 86.0, rr.center().y - 13.0), Vec2::new(76.0, 26.0));
+        if r.recoverable && !dest.is_empty() && !d.recovery.scanning
+            && button(d, ui, p, br, "恢复到目录", ("rec-restore", &r.id), true, clip)
+        {
+            emit(d, Action::RecoveryRestore { id: r.id.clone(), dest: dest.clone() });
+        }
+    }
+    if d.recovery.rows.len() > 16 {
+        text(p, egui::pos2(x, cy + 16.0 * row_h + 6.0), Align2::LEFT_CENTER,
+             &format!("还有 {} 条未显示；缩小扫描范围或导出后再筛选",
+                      d.recovery.rows.len() - 16), 10.0, t.text_faint);
+        cy += 22.0;
+    }
+    cy + (d.recovery.rows.len().min(16) as f32) * row_h
+}
+
 fn detail_page(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
     x: f32, w: f32, y: f32, id: &str, clip: Rect,
@@ -637,6 +759,11 @@ fn detail_page(
              "搜索框右侧「全盘」开启后，输入即在索引中秒搜；结果可直接双击打开",
              10.0, t.text_faint);
         cy += 44.0;
+    }
+
+    // ---- 已删除文件恢复（zenfile.recovery 专属） --------------------------
+    if id == "zenfile.recovery" {
+        cy = recovery_section(d, ui, p, x, w, cy, clip);
     }
 
     // ---- 插件生命周期 ----------------------------------------------------

@@ -125,9 +125,9 @@ const SHORTCUTS: Component = Component {
     required: false,
 };
 
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 pub static COMPONENTS: &[Component] = &[CORE, PLUGINS, MEDIA, SHORTCUTS];
-#[cfg(feature = "mini")]
+#[cfg(not(feature = "plugins"))]
 pub static COMPONENTS: &[Component] = &[CORE, MEDIA, SHORTCUTS];
 
 /// Registry takeover bits - identical to zf-plugins::shell_integration.
@@ -145,7 +145,7 @@ pub struct Takeover {
 }
 
 /// 系统接管项。全部由 zenfile_plugins.dll 实现，mini 版没有任何一项。
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 pub static TAKEOVERS: &[Takeover] = &[
     Takeover { bit: BIT_FOLDER, name: "文件夹右键菜单", desc: "目录 / 文件夹的「用 ZenFile 打开」" },
     Takeover { bit: BIT_THISPC, name: "此电脑入口", desc: "接管「此电脑」默认打开动作" },
@@ -156,7 +156,7 @@ pub static TAKEOVERS: &[Takeover] = &[
 ];
 
 /// 精简版没有任何接管项：实现全在 zenfile_plugins.dll 里，而包内不带它。
-#[cfg(feature = "mini")]
+#[cfg(not(feature = "plugins"))]
 pub static TAKEOVERS: &[Takeover] = &[];
 
 /// File-type association groups - mirrors loader::ASSOC_GROUPS in ZenFile.

@@ -123,6 +123,13 @@ pub enum OpKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpUnit { Bytes, Items }
 
+/// 目标同名冲突策略，对齐资源管理器粘贴对话框的三种选择。
+/// `Replace` 覆盖目标文件；`KeepBoth` 按「X - 副本」「X - 副本 (2)」重命名；
+/// `Skip` 跳过冲突项并计入 `Progress::skipped`。默认 `KeepBoth`（粘贴到
+/// 原目录等 Explorer 从不弹窗的场景按此语义自动改名）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConflictPolicy { Replace, #[default] KeepBoth, Skip }
+
 pub use zenfile_core::model::CopyPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +383,9 @@ pub struct Progress {
     pub total_bytes: u64,
     pub files_done: Arc<AtomicUsize>,
     pub files_total: usize,
+    /// 按冲突策略（Skip / KeepBoth 的同名自跳过）放弃的项目数，用于完成
+    /// 提示「跳过 N 项」。文件级计数，顶层与嵌套冲突共用。
+    pub skipped: Arc<AtomicUsize>,
     pub finished: Arc<AtomicBool>,
     /// 当前任务选择的策略；操作窗口切换时只改这个原子锁，worker 在下一个
     /// 文件边界读到新值。Auto 会在 `effective_policy` 里记录解析结果。
@@ -417,10 +427,16 @@ impl Progress {
     }
 
     pub fn fraction(&self) -> f32 {
-        if self.counting.load(Ordering::Relaxed) { return 0.0; }
         let t = self.effective_total();
-        if t == 0 { return if self.finished.load(Ordering::Relaxed) { 1.0 } else { 0.0 }; }
-        (self.done.load(Ordering::Relaxed) as f32 / t as f32).clamp(0.0, 1.0)
+        let f = if t == 0 {
+            if self.finished.load(Ordering::Relaxed) { 1.0 } else { 0.0 }
+        } else {
+            (self.done.load(Ordering::Relaxed) as f32 / t as f32).clamp(0.0, 1.0)
+        };
+        // 统计期间 worker 已经在复制：不能再把整个进度钉死在 0，否则用户会
+        // 看到「文件在写、百分比不动」。但目录还没走完，分母仍会增长，所以
+        // 99% 是这一阶段的上限，完成态只能由 counting=false 后的真实比值给出。
+        if self.counting.load(Ordering::Relaxed) { f.min(0.99) } else { f }
     }
 }
 
@@ -435,6 +451,8 @@ struct Pending {
     files: usize,
     detail: String,
     policy: CopyPolicy,
+    /// 复制/移动的同名冲突策略；其余任务类型不使用。
+    conflict: ConflictPolicy,
     cloud_download: Option<crate::cloud::download::DownloadSpec>,
 }
 
@@ -452,6 +470,9 @@ pub struct OpQueue {
     /// release only its own failed/cancelled reservation.
     download_dests: Arc<Mutex<HashMap<String, u64>>>,
     pub messages: VecDeque<(String, bool)>,
+    /// 本帧有新任务提交。UI 不能再只靠 is_busy 的上升沿开窗口：秒删 / 秒建
+    /// 的操作可能在两帧之间完成，上升沿会漏掉，窗口压根不出现。
+    just_submitted: AtomicBool,
 }
 
 impl OpQueue {
@@ -466,6 +487,7 @@ impl OpQueue {
             cloud_manager: None,
             download_dests: Arc::new(Mutex::new(HashMap::new())),
             messages: VecDeque::new(),
+            just_submitted: AtomicBool::new(false),
         }
     }
 
@@ -489,6 +511,10 @@ impl OpQueue {
 
     pub fn default_policy(&self) -> CopyPolicy { self.default_policy }
     pub fn thread_limit(&self) -> usize { self.thread_limit }
+    /// 读取并清掉「本帧有新提交」标记，保证只开一次窗口。
+    pub fn take_just_submitted(&self) -> bool {
+        self.just_submitted.swap(false, Ordering::Relaxed)
+    }
 
     /// Install the App's authoritative cloud manager once. Download workers
     /// receive clones; no second vault, session cache or credential singleton
@@ -519,6 +545,7 @@ impl OpQueue {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(download_dest_key(&spec.dest), 0);
+        self.just_submitted.store(true, Ordering::Relaxed);
         let detail = format!(
             "{} · {} → {}",
             spec.provider,
@@ -536,6 +563,7 @@ impl OpQueue {
             files: 1,
             detail,
             policy: self.default_policy,
+            conflict: ConflictPolicy::KeepBoth,
             cloud_download: Some(spec),
         });
     }
@@ -575,6 +603,13 @@ impl OpQueue {
 
 
     pub fn submit(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+        self.submit_with_conflict(kind, sources, dest, ConflictPolicy::KeepBoth)
+    }
+
+    /// 带冲突策略的提交。UI 线程照旧不做文件系统采样：同名检测在弹窗阶段
+    /// 由调用方完成，worker 只按 `conflict` 执行。
+    pub fn submit_with_conflict(&mut self, kind: OpKind, sources: Vec<PathBuf>,
+                                dest: Option<PathBuf>, conflict: ConflictPolicy) {
         if sources.is_empty() { return; }
         if kind == OpKind::Download {
             self.push_msg("请从云盘文件打开入口提交下载".into(), true);
@@ -584,6 +619,7 @@ impl OpQueue {
             self.push_msg("操作队列已满，请稍后再试".into(), true);
             return;
         }
+        self.just_submitted.store(true, Ordering::Relaxed);
         // `submit` runs on the UI thread, so it must not touch the filesystem.
         // Byte totals start unknown and are accumulated by the worker in
         // `Progress::total_live`; the source count is already known here.
@@ -620,6 +656,7 @@ impl OpQueue {
             kind, label, sources, dest, total, files, detail,
             unit, total_bytes: 0,
             policy: self.default_policy,
+            conflict,
             cloud_download: None,
         });
     }
@@ -647,12 +684,13 @@ impl OpQueue {
             total: n as u64, unit: OpUnit::Items, total_bytes,
             files: n, detail,
             policy: self.default_policy,
+            conflict: ConflictPolicy::KeepBoth,
             cloud_download: None,
         });
     }
 
     pub fn tick(&mut self) {
-        const GRACE: Duration = Duration::from_millis(1400);
+        const GRACE: Duration = Duration::from_millis(3000);
         let now = Instant::now();
         let finished: Vec<Arc<Progress>> = self
             .active
@@ -676,7 +714,9 @@ impl OpQueue {
                     OpKind::RecycleRestore => "还原",
                     OpKind::RecyclePurge | OpKind::RecycleEmpty => "删除",
                 };
-                self.push_msg(format!("{verb}完成（{} 个文件）", p.files_done.load(Ordering::Relaxed)), false);
+                let skipped = p.skipped.load(Ordering::Relaxed);
+                let extra = if skipped > 0 { format!("，跳过 {skipped} 项") } else { String::new() };
+                self.push_msg(format!("{verb}完成（{} 个文件{extra}）", p.files_done.load(Ordering::Relaxed)), false);
             }
         }
         // Keep a finished card visible long enough to be seen. Only finished
@@ -788,6 +828,7 @@ fn start_job(id: u64, job: &Pending, thread_limit: usize) -> Arc<Progress> {
         total_bytes: job.total_bytes,
         files_done: Arc::new(AtomicUsize::new(0)),
         files_total: job.files,
+        skipped: Arc::new(AtomicUsize::new(0)),
         finished: Arc::new(AtomicBool::new(false)),
         policy: Arc::new(Mutex::new(job.policy)),
         effective_policy: Arc::new(Mutex::new(job.policy)),
@@ -832,8 +873,10 @@ fn run_job(
     };
     let workers = batch_workers(&p, avg_source_size);
     let result = match job.kind {
-        OpKind::Copy => copy_or_move(&p, &job.sources, job.dest.as_deref(), false, avg_source_size),
-        OpKind::Move => copy_or_move(&p, &job.sources, job.dest.as_deref(), true, avg_source_size),
+        OpKind::Copy => copy_or_move(&p, &job.sources, job.dest.as_deref(), false,
+                                     job.conflict, avg_source_size),
+        OpKind::Move => copy_or_move(&p, &job.sources, job.dest.as_deref(), true,
+                                     job.conflict, avg_source_size),
         OpKind::Delete => delete_all(&p, &job.sources),
         OpKind::NewFolder => {
             let r = job.dest.as_deref().map(loader::core_create_dir).unwrap_or(Ok(()));
@@ -881,16 +924,68 @@ fn run_job(
 /// Allocate a non-conflicting destination name. `used` is producer-local:
 /// with async workers the first file may not exist on disk yet, so two
 /// top-level sources sharing a basename must not be handed the same path.
+/// 命名序列对齐资源管理器：首个副本「X - 副本」，从第二个起「X - 副本 (i)」。
 fn alloc_dest(dest: &Path, name: &str, used: &mut HashSet<PathBuf>) -> PathBuf {
     let candidate = dest.join(name);
     if used.insert(candidate.clone()) && !candidate.exists() { return candidate; }
     let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = Path::new(name).extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let first = dest.join(format!("{stem} - 副本{ext}"));
+    if used.insert(first.clone()) && !first.exists() { return first; }
     for i in 2..1000 {
         let c = dest.join(format!("{stem} - 副本 ({i}){ext}"));
         if used.insert(c.clone()) && !c.exists() { return c; }
     }
     candidate
+}
+
+/// 顶层项目按冲突策略落位。返回 `None` = 该项目被跳过（已计入 skipped）。
+/// - 移动到其原目录：no-op（Explorer 语义），计入 skipped；
+/// - Replace：目标路径原样返回，worker 覆盖写入；对「复制到原目录」
+///   （源即目标）退化为 Skip，避免把文件复制到自身；
+/// - Skip：目标已存在则放弃；
+/// - KeepBoth：目标已存在则经 `alloc_dest` 改名（「X - 副本」序列）。
+fn resolve_top(src: &Path, dest: &Path, conflict: ConflictPolicy, is_move: bool,
+               used: &mut HashSet<PathBuf>, p: &Progress) -> Option<PathBuf> {
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned())?;
+    let candidate = dest.join(&name);
+    let onto_self = src == candidate;
+    if onto_self && is_move {
+        p.skipped.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let exists = onto_self || candidate.exists();
+    match conflict {
+        ConflictPolicy::Replace => {
+            if onto_self {
+                p.skipped.fetch_add(1, Ordering::Relaxed);
+                None
+            } else {
+                Some(candidate)
+            }
+        }
+        ConflictPolicy::Skip => {
+            if exists {
+                p.skipped.fetch_add(1, Ordering::Relaxed);
+                None
+            } else {
+                Some(candidate)
+            }
+        }
+        ConflictPolicy::KeepBoth => {
+            Some(if exists { alloc_dest(dest, &name, used) } else { candidate })
+        }
+    }
+}
+
+/// 目标目录是否位于源目录内部（含相等）。资源管理器会拦截这种提交，
+/// 否则生产者在往目标写入的同时遍历源树，会递归复制直到塞满磁盘。
+fn dest_inside_source(src: &Path, dest: &Path) -> bool {
+    let (o, i) = match (src.canonicalize(), dest.canonicalize()) {
+        (Ok(o), Ok(i)) => (o, i),
+        _ => (src.to_path_buf(), dest.to_path_buf()),
+    };
+    i.starts_with(&o)
 }
 
 /// Fallback used only when the Win32 fast path is rejected by the volume
@@ -1305,6 +1400,7 @@ mod fast_copy {
                 counting: AtomicBool::new(false),
                 unit: OpUnit::Bytes, total_bytes: total,
                 files_done: Arc::new(AtomicUsize::new(0)), files_total: 1,
+                skipped: Arc::new(AtomicUsize::new(0)),
                 finished: Arc::new(AtomicBool::new(false)),
                 policy: Arc::new(Mutex::new(CopyPolicy::Single)),
                 effective_policy: Arc::new(Mutex::new(CopyPolicy::Single)),
@@ -1541,12 +1637,16 @@ fn batch_workers(p: &Progress, avg_source_size: u64) -> usize {
 
 fn ensure_dir(path: &Path, made: &mut HashSet<PathBuf>) -> Result<(), String> {
     if made.contains(path) { return Ok(()); }
+    // `made` 只收录本次任务真正新建的目录（对齐 Explorer 的合并语义判断）：
+    // 嵌套文件的冲突检测只在「目标目录已存在」时进行，新建目录里不可能
+    // 有同名项，省掉整树 exists() 扫描。
+    let existed = path.exists();
     // The DLL export is a one-line `create_dir_all` wrapper. Calling it here
     // would add an FFI hop plus a UTF-8 encode/decode for every directory,
     // which dominates a folder tree made of thousands of empty directories.
     // This is the same local, idempotent operation the core component uses.
     std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
-    made.insert(path.to_path_buf());
+    if !existed { made.insert(path.to_path_buf()); }
     Ok(())
 }
 
@@ -1568,16 +1668,27 @@ fn run_copy_task(p: &Arc<Progress>, task: &CopyTask, abort: &AtomicBool) -> Resu
 /// serialises path allocation and directory creation, so two workers can never
 /// race for the same destination name; workers only touch disjoint files.
 fn copy_or_move(p: &Arc<Progress>, sources: &[PathBuf], dest: Option<&Path>, is_move: bool,
-                avg_source_size: u64) -> Result<(), String> {
+                conflict: ConflictPolicy, avg_source_size: u64) -> Result<(), String> {
     let dest = dest.ok_or("缺少目标目录")?;
+    // Explorer 会拒绝「目标位于源内部」的提交；放行会让生产者在往目标写入
+    // 的同时遍历同一棵源树，递归复制直到塞满磁盘。
+    for src in sources {
+        if dest_inside_source(src, dest) {
+            return Err(format!(
+                "无法将「{}」复制或移动到其自身内部，请选择其他目标文件夹",
+                src.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| src.to_string_lossy().into_owned())));
+        }
+    }
     // Single file: no worker thread and no queue. For a 1 KiB file a thread
     // spawn plus a channel hop would be a large fraction of the whole copy.
     if sources.len() == 1 {
         let name = sources[0].file_name().map(|n| n.to_string_lossy().into_owned());
-        if let (Some(name), Ok(md)) = (name, std::fs::metadata(&sources[0])) {
+        if let (Some(_), Ok(md)) = (name, std::fs::metadata(&sources[0])) {
             if !md.is_dir() {
                 let mut used = HashSet::new();
-                let to = alloc_dest(dest, &name, &mut used);
+                let Some(to) = resolve_top(&sources[0], dest, conflict, is_move,
+                                           &mut used, p) else { return Ok(()); };
                 let size = md.len();
                 p.total_live.fetch_add(size, Ordering::Relaxed);
                 p.counting.store(false, Ordering::Relaxed);
@@ -1629,7 +1740,7 @@ fn copy_or_move(p: &Arc<Progress>, sources: &[PathBuf], dest: Option<&Path>, is_
                 }
             });
         }
-        let r = produce_tasks(p, &senders, sources, dest, is_move, &abort, &mut moved_trees);
+        let r = produce_tasks(p, &senders, sources, dest, is_move, conflict, &abort, &mut moved_trees);
         p.counting.store(false, Ordering::Relaxed);
         // Closing every sender drains the workers and joins them at scope end.
         senders.clear();
@@ -1660,23 +1771,23 @@ fn produce_tasks(
     sources: &[PathBuf],
     dest: &Path,
     is_move: bool,
+    conflict: ConflictPolicy,
     abort: &AtomicBool,
     moved_trees: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let mut made: HashSet<PathBuf> = HashSet::new();
     let mut used: HashSet<PathBuf> = HashSet::new();
+    // 嵌套层级各自的候选名登记表（KeepBoth 的 `X - 副本 (i)` 序列按目录隔离）。
+    let mut nested_used: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
     for src in sources {
         control(p)?;
         if abort.load(Ordering::Relaxed) { break; }
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue; };
-        // One stat per top-level item supplies both the type and the size;
-        // `is_dir()` + `metadata()` used to cost two syscalls each.
         let md = std::fs::metadata(src).ok();
         let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
 
         if is_dir {
-            let root = alloc_dest(dest, &name, &mut used);
+            let Some(root) = resolve_top(src, dest, conflict, is_move, &mut used, p) else { continue };
             // Same-volume directory move is a single metadata operation.
             // Reading even one file here would be a massive regression for a
             // folder containing thousands of items.
@@ -1708,6 +1819,28 @@ fn produce_tasks(
                         subdirs.push((path, to));
                         continue;
                     }
+                    let mut to = to;
+                    // 冲突检测只需针对「目标目录已存在」的层级：ensure_dir
+                    // 刚新建的目录（made 含 target）里不可能有同名项，直接
+                    // 跳过 exists() 探测。
+                    if !made.contains(&target) && to.exists() {
+                        match conflict {
+                            ConflictPolicy::Replace => {}
+                            ConflictPolicy::Skip => {
+                                p.skipped.fetch_add(1, Ordering::Relaxed);
+                                p.files_done.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            ConflictPolicy::KeepBoth => {
+                                let leaf = path.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let used = nested_used.entry(target.clone())
+                                    .or_insert_with(HashSet::new);
+                                to = alloc_dest(&target, &leaf, used);
+                            }
+                        }
+                    }
                     let size = de.metadata().map(|m| m.len()).unwrap_or(0);
                     p.total_live.fetch_add(size, Ordering::Relaxed);
                     let task = CopyTask { from: path, to, move_after: is_move };
@@ -1722,7 +1855,7 @@ fn produce_tasks(
                 moved_trees.push(src.clone());
             }
         } else {
-            let to = alloc_dest(dest, &name, &mut used);
+            let Some(to) = resolve_top(src, dest, conflict, is_move, &mut used, p) else { continue };
             p.total_live.fetch_add(size, Ordering::Relaxed);
             // Same-volume rename: no bytes are read at all.
             if is_move && loader::core_rename(src, &to).is_ok() {
@@ -1744,6 +1877,13 @@ fn produce_tasks(
 /// `trash::delete_all` per 64 items collapses that into ~78 Shell operations.
 /// A failed batch falls back to per-item handling so permission errors still
 /// reach the existing single UAC prompt path.
+/// 删除任务每处理完一项就同时推进字节位（条目计数）和文件计数。
+/// 快路径以前只推文件数，导致 done 在整段删除里恒为 0。
+fn credit_delete_item(p: &Progress) {
+    p.done.fetch_add(1, Ordering::Relaxed);
+    p.files_done.fetch_add(1, Ordering::Relaxed);
+}
+
 fn delete_all(p: &Arc<Progress>, sources: &[PathBuf]) -> Result<(), String> {
     const BATCH: usize = 64;
     let mut denied: Vec<PathBuf> = Vec::new();
@@ -1751,8 +1891,6 @@ fn delete_all(p: &Arc<Progress>, sources: &[PathBuf]) -> Result<(), String> {
     // one file held open by another program used to abort the whole job and
     // leave the remaining items untouched.
     let mut failed: Vec<(PathBuf, String)> = Vec::new();
-    let mut handled = 0usize;
-
     // Fast path first: on a local NTFS drive whose bin is already laid out for
     // this user, an item goes to the bin by writing its `$I` record and
     // renaming it, without the copy engine visiting (and antivirus scanning)
@@ -1762,20 +1900,15 @@ fn delete_all(p: &Arc<Progress>, sources: &[PathBuf]) -> Result<(), String> {
     let mut left: Vec<PathBuf> = Vec::new();
     for s in sources {
         control(p)?;
-        if !s.exists() { handled += 1; continue; }
+        // 删除是条目型任务：每处理完一项就推进一次 done，否则快路径下
+        // 整个删除过程 done 恒为 0，窗口只会从 0% 直接闪到 100%。
+        if !s.exists() { credit_delete_item(p); continue; }
         match fast.recycle(s) {
-            Some(_) => {
-                handled += 1;
-                p.files_done.fetch_add(1, Ordering::Relaxed);
-            }
+            Some(_) => credit_delete_item(p),
             None => left.push(s.clone()),
         }
     }
     fast.finish();
-    if !left.is_empty() {
-        let frac = handled as f64 / sources.len().max(1) as f64;
-        p.done.store((p.total as f64 * frac) as u64, Ordering::Relaxed);
-    }
 
     for batch in left.chunks(BATCH) {
         control(p)?;
@@ -1786,13 +1919,12 @@ fn delete_all(p: &Arc<Progress>, sources: &[PathBuf]) -> Result<(), String> {
         let batched = !contains_tree
             && trash::delete_all(batch.iter().map(|x| x.as_path())).is_ok();
         if batched {
-            handled += batch.len();
-            p.files_done.fetch_add(batch.len(), Ordering::Relaxed);
+            for _ in 0..batch.len() { credit_delete_item(p); }
         } else {
             for s in batch {
                 // A partially successful IFileOperation may already have
                 // removed some of the batch; do not report those as failures.
-                if !s.exists() { handled += 1; continue; }
+                if !s.exists() { credit_delete_item(p); continue; }
                 match crate::recycle::trash_path(s) {
                     Ok(()) => {}
                     // C:\ 根目录 / Program Files 等受限位置先攒起来，循环结束后
@@ -1800,14 +1932,9 @@ fn delete_all(p: &Arc<Progress>, sources: &[PathBuf]) -> Result<(), String> {
                     Err(e) if crate::recycle::is_denied(&e) => denied.push(s.clone()),
                     Err(e) => failed.push((s.clone(), e.to_string())),
                 }
-                handled += 1;
-                p.files_done.fetch_add(1, Ordering::Relaxed);
+                credit_delete_item(p);
             }
         }
-        // Delete jobs count bytes in the progress bar; advance it by the
-        // fraction of items handled so a 5 000-item job shows a moving bar.
-        let frac = handled as f64 / sources.len().max(1) as f64;
-        p.done.store((p.total as f64 * frac) as u64, Ordering::Relaxed);
     }
     if !failed.is_empty() {
         return Err(explain_delete_failures(&failed));
@@ -1864,6 +1991,7 @@ mod tests {
             counting: AtomicBool::new(false),
             unit: OpUnit::Bytes, total_bytes: total,
             files_done: Arc::new(AtomicUsize::new(0)), files_total: 1,
+            skipped: Arc::new(AtomicUsize::new(0)),
             finished: Arc::new(AtomicBool::new(false)),
             policy: Arc::new(Mutex::new(CopyPolicy::Single)),
             effective_policy: Arc::new(Mutex::new(CopyPolicy::Single)),
@@ -2130,6 +2258,27 @@ mod tests {
     }
 
     #[test]
+    fn submit_marks_the_operation_window_to_open() {
+        let mut q = OpQueue::new();
+        assert!(!q.take_just_submitted());
+        q.submit(OpKind::Delete, vec![PathBuf::from("zenfile-instant-delete")], None);
+        assert!(q.take_just_submitted(), "秒删也必须先开操作窗口");
+        assert!(!q.take_just_submitted(), "标记只能消费一次");
+    }
+
+    #[test]
+    fn delete_progress_advances_per_item() {
+        let p = progress(3, 3);
+        assert_eq!(p.done.load(Ordering::Relaxed), 0);
+        credit_delete_item(&p);
+        assert_eq!(p.done.load(Ordering::Relaxed), 1,
+                   "快路径删除必须逐项推进进度，不能等结束才补成 100%");
+        assert_eq!(p.files_done.load(Ordering::Relaxed), 1);
+        credit_delete_item(&p);
+        assert_eq!(p.fraction(), 2.0 / 3.0);
+    }
+
+    #[test]
     fn delete_and_new_folder_submit_item_totals_without_io() {
         let mut q = OpQueue::new();
         let sources = vec![
@@ -2270,12 +2419,16 @@ mod tests {
     }
 
     #[test]
-    fn counting_byte_total_never_reports_completion() {
+    fn counting_byte_total_still_moves_but_never_reports_completion() {
         let p = progress(1, 0);
         p.total_live.store(4096, Ordering::Relaxed);
-        p.done.store(4096, Ordering::Relaxed);
+        p.done.store(1024, Ordering::Relaxed);
         p.counting.store(true, Ordering::Relaxed);
-        assert_eq!(p.fraction(), 0.0, "counting must mask a transient 100%");
+        assert!((p.fraction() - 0.25).abs() < 1e-4,
+                "worker already copying while counting must show real progress");
+
+        p.done.store(4096, Ordering::Relaxed);
+        assert!(p.fraction() <= 0.99, "counting must not claim a transient 100%");
 
         p.counting.store(false, Ordering::Relaxed);
         assert_eq!(p.fraction(), 1.0, "completed count restores the real ratio");
@@ -2390,7 +2543,8 @@ mod tests {
 
         let p = progress(1, 0);
         p.counting.store(true, Ordering::Relaxed);
-        let r = copy_or_move(&p, &[src], Some(&root.join("dst")), false, 8192);
+        let r = copy_or_move(&p, &[src], Some(&root.join("dst")), false,
+                             ConflictPolicy::KeepBoth, 8192);
         assert!(r.is_ok(), "single-file copy failed: {r:?}");
         assert!(!p.counting.load(Ordering::Relaxed), "known size must leave counting state");
         assert_eq!(p.effective_total(), 8192);
@@ -2470,7 +2624,8 @@ mod tests {
 
         let p = progress(1, 1);
         p.counting.store(true, Ordering::Relaxed);
-        let r = copy_or_move(&p, std::slice::from_ref(&src), Some(&dst), false, 64 * 1024);
+        let r = copy_or_move(&p, std::slice::from_ref(&src), Some(&dst), false,
+                             ConflictPolicy::KeepBoth, 64 * 1024);
         assert!(r.is_ok(), "batch copy failed: {r:?}");
         assert!(!p.counting.load(Ordering::Relaxed), "task production must leave counting state");
         let mut expected_bytes = 0u64;
@@ -2715,6 +2870,7 @@ mod tests {
             counting: AtomicBool::new(false),
             unit: OpUnit::Bytes, total_bytes: total,
             files_done: Arc::new(AtomicUsize::new(0)), files_total: files,
+            skipped: Arc::new(AtomicUsize::new(0)),
             finished: Arc::new(AtomicBool::new(false)),
             policy: Arc::new(Mutex::new(policy)),
             effective_policy: Arc::new(Mutex::new(policy)),
@@ -2785,7 +2941,8 @@ mod tests {
                 std::fs::create_dir_all(&dst).unwrap();
                 let p = multi_progress(1, count, total, policy, safe_thread_ceiling());
                 let t = Instant::now();
-                let r = copy_or_move(&p, &src, Some(&dst), false, fsize);
+                let r = copy_or_move(&p, &src, Some(&dst), false,
+                                     ConflictPolicy::Replace, fsize);
                 let e = t.elapsed();
                 let copied = std::fs::read_dir(&dst).map(|it| it.count()).unwrap_or(0);
                 std::fs::remove_dir_all(&dst).ok();

@@ -178,11 +178,9 @@ pub fn acl(path: &Path) -> AclInfo {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut first = true;
-    // Collapse by trustee name: `icacls` frequently prints the same principal
-    // on several ACE lines (explicit + inherited, or differing granularity such
-    // as `(F)` and `(M)`), which used to show up as duplicate rows. Merge them
-    // into one entry with the most-permissive allow rights.
-    let mut merged: std::collections::HashMap<String, AclEntry> = std::collections::HashMap::new();
+    // Keep every ACE as its own row. A principal can have both allow and deny
+    // entries; collapsing them would hide an effective denial and is unsafe.
+    let mut entries = Vec::new();
     for raw in text.lines() {
         let mut line = raw.trim_end();
         if line.is_empty() || !line.contains(':') { continue; }
@@ -194,38 +192,17 @@ pub fn acl(path: &Path) -> AclInfo {
         let name = line[..c].trim();
         let perm = line[c + 1..].trim();
         if name.is_empty() || !perm.contains('(') { continue; }
-        let rights = rights_of(perm).to_string();
-        let deny = perm.contains("DENY") || perm.contains("(N)");
-        let inherited = perm.contains("(I)");
-        let entry = merged.entry(name.to_string()).or_insert_with(|| AclEntry {
+        entries.push(AclEntry {
             name: name.to_string(),
-            rights: String::new(),
-            allow: false,
-            inherited,
+            rights: rights_of(perm).to_string(),
+            allow: !(perm.contains("DENY") || perm.contains("(N)")),
+            inherited: perm.contains("(I)"),
         });
-        // Keep the most permissive allow rights; a deny ACE with no allow ACE
-        // collapses to a single denied row.
-        if deny {
-            if !entry.allow {
-                entry.rights = rights;
-                entry.allow = false;
-            }
-        } else {
-            entry.allow = true;
-            if rights_rank(&rights) > rights_rank(&entry.rights) {
-                entry.rights = rights;
-            }
-        }
-        if inherited { entry.inherited = true; }
     }
-    // Deterministic order: most privileged first, then alphabetical, so the
-    // list is stable across refreshes.
-    let mut entries: Vec<AclEntry> = merged.into_values().collect();
-    entries.sort_by(|a, b| {
-        rights_rank(&b.rights).cmp(&rights_rank(&a.rights))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    entries.truncate(24);
+    // Deny entries first so they cannot be visually buried by permissive rows.
+    entries.sort_by(|a, b| a.allow.cmp(&b.allow)
+        .then_with(|| rights_rank(&b.rights).cmp(&rights_rank(&a.rights)))
+        .then_with(|| a.name.cmp(&b.name)));
     info.entries = entries;
     if info.entries.is_empty() && info.error.is_none() {
         info.error = Some("此对象没有可显示的显式权限".into());
@@ -310,6 +287,60 @@ pub fn create_share(path: &Path, name: &str, remark: &str, all_access: bool, max
     } else {
         OpResult { ok: false, message: format!("创建共享失败（NetShareAdd 代码 {rc}）") }
     }
+}
+
+#[cfg(windows)]
+pub fn update_share(path: &Path, name: &str, remark: &str, all_access: bool, max_uses: u32) -> OpResult {
+    use windows_sys::Win32::Storage::FileSystem::{
+        NetShareSetInfo, SHARE_INFO_2, ACCESS_ALL, ACCESS_READ, STYPE_DISKTREE,
+    };
+    let Some(existing) = shares().shares.into_iter()
+        .find(|s| normalise(Path::new(&s.path)) == normalise(path)) else {
+        return OpResult { ok: false, message: "找不到当前文件夹的共享配置".into() };
+    };
+    if !existing.name.eq_ignore_ascii_case(name) {
+        return OpResult { ok: false, message: "共享名创建后不可修改".into() };
+    }
+    let w_path = wide(path.as_os_str());
+    let w_name = wide(std::ffi::OsStr::new(&existing.name));
+    let w_remark = wide(std::ffi::OsStr::new(remark));
+    let info = SHARE_INFO_2 {
+        shi2_netname: w_name.as_ptr() as *mut u16,
+        shi2_type: STYPE_DISKTREE,
+        shi2_remark: w_remark.as_ptr() as *mut u16,
+        shi2_permissions: if all_access { ACCESS_ALL } else { ACCESS_READ },
+        shi2_max_uses: max_uses,
+        shi2_current_uses: existing.current_uses,
+        shi2_path: w_path.as_ptr() as *mut u16,
+        shi2_passwd: std::ptr::null_mut(),
+    };
+    let rc = unsafe {
+        // NetShareSetInfo(servername, netname, level, buf, parm_err): the share is
+        // addressed by name, and `w_name` / `w_path` / `w_remark` stay alive here.
+        NetShareSetInfo(
+            std::ptr::null(),
+            w_name.as_ptr(),
+            2,
+            &info as *const SHARE_INFO_2 as *const u8,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == 0 {
+        OpResult { ok: true, message: format!("共享“{}”已更新", existing.name) }
+    } else {
+        OpResult { ok: false, message: format!("更新共享失败（NetShareSetInfo 代码 {rc}）") }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn update_share(_path: &Path, _name: &str, _remark: &str, _all_access: bool, _max_uses: u32) -> OpResult {
+    OpResult { ok: false, message: "仅 Windows 支持共享信息".into() }
+}
+
+/// Verify that a share name is bound to the current folder before deleting it.
+pub fn share_owned_by(path: &Path, name: &str) -> bool {
+    shares().shares.iter().any(|s| s.name.eq_ignore_ascii_case(name)
+        && normalise(Path::new(&s.path)) == normalise(path))
 }
 
 #[cfg(not(windows))]

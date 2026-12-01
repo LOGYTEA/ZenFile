@@ -28,7 +28,7 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
 
     ui.add_space(12.0);
     // 精简版没有系统集成实现，标签页整块不出现，安装向导保持单页流程。
-    #[cfg(not(feature = "mini"))]
+    #[cfg(feature = "plugins")]
     {
         tabs(app, ui, t, w);
         ui.add_space(10.0);

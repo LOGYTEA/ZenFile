@@ -1004,6 +1004,7 @@ mod tests {
             total_bytes: total,
             files_done: Arc::new(AtomicUsize::new(0)),
             files_total: 1,
+            skipped: Arc::new(AtomicUsize::new(0)),
             finished: Arc::new(AtomicBool::new(false)),
             policy: Arc::new(Mutex::new(zenfile_core::model::CopyPolicy::Single)),
             effective_policy: Arc::new(Mutex::new(zenfile_core::model::CopyPolicy::Single)),

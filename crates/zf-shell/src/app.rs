@@ -125,16 +125,16 @@ pub struct UiConfig {
     pub layout: LayoutConfig,
     /// 文件列表列顺序 / 可见性；与布局编辑器无关，独立持久化。
     pub columns: ColumnConfig,
+    /// 列布局修改范围：0 = 当前目录（默认），1 = 全局。
+    pub column_scope: u8,
     /// Manual view zoom driven by the status-bar slider (0.7 .. 2.0).
     pub zoom: f32,
     /// Whether the "This PC" node in the navigation pane shows its drives.
     pub pc_expanded: bool,
     /// 导航窗格「收藏」分区是否展开（收拢时只留标题行）。
     pub fav_expanded: bool,
-    /// Start with the window hidden (tray only).
+    /// Start with the window hidden (background-resident).
     pub silent_start: bool,
-    /// Closing the window suspends to the tray instead of exiting.
-    pub close_to_tray: bool,
     /// Registered in HKCU Run.
     pub autostart: bool,
     /// Backdrop material ids (Material::as_u8) for popup menus and the shell.
@@ -158,16 +158,14 @@ pub struct UiConfig {
     /// 删除时优先直接写入回收站（本地 NTFS 的 `$I`/`$R`），绕过逐文件扫描。
     /// 任何前提不满足都会自动回退到系统引擎，所以默认开启。
     pub fast_recycle: bool,
-    /// 托盘右键菜单懒创建：关闭时不再每帧创建一个隐藏的子 viewport（省一点
-    /// 每帧开销），只在真正打开时才建窗口；代价是首次打开可能闪一下。默认开启
-    /// （懒创建），即用户默认拿到更省的开销。
-    pub tray_menu_lazy: bool,
     /// 菜单材质实现方式：0 = 系统 DWM 背板（菜单静态磨砂 + 窗口背后由系统
     /// 实时模糊）；1 = 自研（主窗口不透明自绘 + 菜单回读本帧下层做实时模糊，
     /// 完全不用系统背板）。
     pub menu_backdrop: u8,
     /// 菜单渲染方式：0 = 整合（主窗口内）；1 = 独立窗口（可画出主窗口，不抢焦点）。
     pub menu_window: u8,
+    /// 「新建」菜单最大高度占屏幕高度的百分比（35..85）。
+    pub menu_max_height: u8,
     /// 「接管文件夹打开」用哪条路径：0 关闭 / 1 默认动词 / 2 open 动词 /
     /// 3 代理监视。它决定 mask 的 bit0 与第 8-9 位，是这组开关的唯一真相。
     pub folder_open_mode: u8,
@@ -176,6 +174,9 @@ pub struct UiConfig {
     pub visual_hidden: bool,
     pub visual_system: bool,
     pub visual_ntfs: bool,
+    /// 文件操作窗「全程曲线」的启用位与配色。模型与取值见 `opchart.rs`：
+    /// 这里只搬运配置，绘制与设置页共用同一份定义，两边不可能漂移。
+    pub op_chart: crate::opchart::OpChartCfg,
 }
 
 impl Default for UiConfig {
@@ -183,10 +184,10 @@ impl Default for UiConfig {
         Self {
             layout: LayoutConfig::default(),
             columns: ColumnConfig::default(),
+            column_scope: 0,
             zoom: 1.0, pc_expanded: true, fav_expanded: true,
-            // A tray-resident shell should stay alive when its window is
-            // closed; the tray's "退出 ZenFile" is the explicit quit path.
-            silent_start: false, close_to_tray: true, autostart: false,
+            // 进程常驻后台：关闭窗口只是隐藏，再次启动 exe 会唤醒同一份实例。
+            silent_start: false, autostart: false,
             menu_material: 0, window_material: 0, background_dim: 0.55,
             preview_key: 1, // 空格
             hover_preview: true,
@@ -195,15 +196,52 @@ impl Default for UiConfig {
             dialog_mode: 1,
             dialog_bar_confirm: false,
             fast_recycle: true,
-            tray_menu_lazy: true,
             menu_backdrop: 0,
             menu_window: 0,
+            menu_max_height: 55,
             folder_open_mode: 0,
             restore_up_scroll: true,
             restore_up_selection: true,
             visual_hidden: true,
             visual_system: true,
             visual_ntfs: true,
+            op_chart: crate::opchart::OpChartCfg::default(),
+        }
+    }
+}
+
+/// 「已删除文件恢复」插件返回的一行扫描结果。
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct RecoveryRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub deleted: i64,
+    pub recoverable: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// 插件页里那块恢复面板的可变状态；全部由 App 持有，UI 只读绘制。
+#[derive(Clone, Debug)]
+pub struct RecoveryUi {
+    pub drive: char,
+    pub scanning: bool,
+    pub rows: Vec<RecoveryRow>,
+    pub scanned: u64,
+    pub truncated: bool,
+    pub error: String,
+    pub notice: String,
+    pub dest: String,
+}
+
+impl Default for RecoveryUi {
+    fn default() -> Self {
+        Self {
+            drive: 'C', scanning: false, rows: Vec::new(), scanned: 0,
+            truncated: false, error: String::new(), notice: String::new(),
+            dest: String::new(),
         }
     }
 }
@@ -250,6 +288,11 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
+/// 冷启动预载窗要用的配色：状态文件是唯一在窗口创建前就能读到的来源。
+pub fn persisted_dark(persisted: &Persisted) -> bool {
+    persisted.dark
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(crate) struct Persisted {
     dark: bool,
@@ -265,6 +308,9 @@ pub(crate) struct Persisted {
     /// Set once the legacy 70% default has been migrated to 100%.
     #[serde(default)]
     zoom_migrated: bool,
+    /// 旧版本把「关闭即隐藏」的开关记在配置文件里，现已固定为常驻，这里记一次纠正。
+    #[serde(default)]
+    close_tray_migrated: bool,
     /// 地址栏下拉是否列出系统属性文件夹，跟随设置页开关持久化。
     #[serde(default)]
     show_system: bool,
@@ -299,14 +345,14 @@ pub(crate) struct Persisted {
     /// `None` in state files written before column headers were configurable.
     #[serde(default)]
     columns: Option<ColumnConfig>,
+    /// 列布局修改范围：0 = 当前目录，1 = 全局。
+    #[serde(default)]
+    column_scope: u8,
+    /// 按目录覆盖的列布局；未列出的目录继承全局 `columns`。
+    #[serde(default)]
+    directory_columns: BTreeMap<String, ColumnConfig>,
     #[serde(default)]
     silent_start: bool,
-    /// `None` means "not chosen by the user" and resolves to the current
-    /// default (hide to tray). Renamed from `close_to_tray` so old state files
-    /// that the app itself wrote with `false` are migrated instead of pinning
-    /// every existing install to the old "quit on close" behaviour.
-    #[serde(default)]
-    close_behavior: Option<bool>,
     #[serde(default)]
     autostart: bool,
     /// "new" | "last" | "ask"
@@ -381,15 +427,14 @@ pub(crate) struct Persisted {
     /// 快速回收站（直接写 `$I`/`$R`）；缺省开启以匹配旧安装的行为。
     #[serde(default = "default_true")]
     fast_recycle: bool,
-    /// 托盘菜单懒创建；缺省开启（省每帧隐藏子窗口开销）。
-    #[serde(default = "default_true")]
-    tray_menu_lazy: bool,
-    /// 菜单材质实现方式：0=系统 DWM，1=自研回读。缺省系统（与现状一致）。
     #[serde(default)]
     menu_backdrop: u8,
     /// 菜单渲染方式：0=整合（默认），1=独立窗口。缺省整合（与现状一致）。
     #[serde(default)]
     menu_window: u8,
+    /// 「新建」菜单最大高度百分比；0 是旧配置，归一化时补默认值。
+    #[serde(default)]
+    menu_max_height: u8,
     /// 「接管文件夹打开」的实现路径：0 关闭（默认）/ 1 默认动词 / 2 open
     /// 动词 / 3 代理监视。
     #[serde(default)]
@@ -404,6 +449,13 @@ pub(crate) struct Persisted {
     visual_system: bool,
     #[serde(default = "default_true")]
     visual_ntfs: bool,
+    /// 文件操作窗「全程曲线」的启用位（`Series::bit` 的或）与六个调色板槽位。
+    /// 旧状态文件没有这两个字段，反序列化得到 0 / 全 0，由
+    /// `initialized_persisted_snapshot` 统一归一化成默认配置。
+    #[serde(default)]
+    op_chart_active: u8,
+    #[serde(default)]
+    op_chart_colors: [u8; crate::opchart::SERIES_COUNT],
 }
 
 fn default_preview_key() -> u8 { 1 }
@@ -791,6 +843,40 @@ fn fresh_persisted() -> Persisted {
     }
 }
 
+/// 曲线配置归一化。状态文件不可信，四条规则都在修「写坏 / 旧版本」的值：
+/// 启用位为 0 或带着不存在的序列位、某个颜色槽越界、六个槽全挤在同一格、
+/// 以及「某槽越界后回落到一个已被别的序列占用的槽」造成的撞色。
+/// （旧文件缺这两个字段时反序列化就是 0 / 全 0，而界面里 `cycle_color` 会跳过
+/// 已占用的槽，正常操作根本做不出全同的配色，所以全同只可能是没配置过。）
+fn normalized_op_chart(active: u8,
+                       colors: [u8; crate::opchart::SERIES_COUNT])
+    -> crate::opchart::OpChartCfg
+{
+    let mut cfg = crate::opchart::OpChartCfg::default();
+    let mask = crate::opchart::Series::ALL.iter().fold(0u8, |m, s| m | s.bit());
+    if active != 0 && active & !mask == 0 {
+        cfg.active = active;
+    }
+    if colors.iter().any(|c| *c != colors[0]) {
+        let n = crate::opchart::PALETTE.len();
+        let mut used = [false; crate::opchart::PALETTE.len()];
+        for s in crate::opchart::Series::ALL {
+            let raw = colors[s.index()] as usize;
+            // 越界槽位回落到「序列自身下标」，指向一个真实存在且基本不撞的颜色。
+            let mut slot = if raw < n { raw } else { s.index() % n };
+            // 坏值还可能把两个序列指到同一格（越界回落的落点正好被别人占着）。
+            // 按 `Series::ALL` 顺序顺延到下一个空槽：6 条曲线、8 格调色板，
+            // 空槽一定存在，所以这个循环必然终止。
+            while used[slot] {
+                slot = (slot + 1) % n;
+            }
+            used[slot] = true;
+            cfg.colors[s.index()] = slot as u8;
+        }
+    }
+    cfg
+}
+
 /// Materialize every startup migration/default that affects the persisted
 /// document before an App exists. The live App still captures its baseline
 /// after full initialization, but keeping this normalization pure makes the
@@ -813,19 +899,14 @@ fn initialized_persisted_snapshot(mut persisted: Persisted) -> Persisted {
         if persisted.zoom < 0.95 {
             persisted.zoom = 1.0;
         }
-        // Legacy profiles also carried the old implicit "the close button parks
-        // the window in the tray". Hidden parked windows look like leaked
-        // processes and stack up, so an upgraded profile starts closing for
-        // real; re-enabling it is one setting away.
-        persisted.close_behavior = Some(false);
         persisted.zoom_migrated = true;
     }
     persisted.zoom = persisted.zoom.clamp(0.7, 2.0);
-    // The close button closes the window. Parking in the tray stays available
-    // through the explicit "最小化到托盘" action and the setting, but it is no
-    // longer the unasked-for default: an invisible parked process is
-    // indistinguishable from a leak and stacks up when the app is relaunched.
-    persisted.close_behavior = Some(persisted.close_behavior.unwrap_or(false));
+    // 关闭按钮固定为「隐藏窗口、进程常驻」，不再读配置；这里的迁移标记只保留
+    // 一次写入，避免旧状态文件在字段删除后反复触发反序列化默认值。
+    if !persisted.close_tray_migrated {
+        persisted.close_tray_migrated = true;
+    }
     persisted.rename_click_ms = if persisted.rename_click_ms == 0 {
         system_double_click_ms()
     } else {
@@ -841,6 +922,18 @@ fn initialized_persisted_snapshot(mut persisted: Persisted) -> Persisted {
     persisted.background_dim = persisted.background_dim.clamp(0.15, 0.9);
     persisted.hover_delay_ms = persisted.hover_delay_ms.clamp(200, 3000);
     persisted.folder_open_mode = persisted.folder_open_mode.min(3);
+    // 「新建」最大高度是后加的设置：旧状态文件读到 0 时补默认，不让历史
+    // 配置把菜单压成一行；范围在归一化阶段一次夹好，后面只搬运合法值。
+    persisted.menu_max_height = if persisted.menu_max_height == 0 {
+        55
+    } else {
+        persisted.menu_max_height.clamp(35, 85)
+    };
+    // 曲线配置是后加的字段：旧文件缺字段会读成 0 / 全 0。在这里归一化一次，
+    // 之后 UiConfig 与 Persisted 之间就只搬运合法值，不必各自再做防御。
+    let op_chart = normalized_op_chart(persisted.op_chart_active, persisted.op_chart_colors);
+    persisted.op_chart_active = op_chart.active;
+    persisted.op_chart_colors = op_chart.colors;
     persisted.view_mode = match persisted.view_mode.as_str() {
         "ExtraLarge" => "ExtraLarge",
         "Large" => "Large",
@@ -1176,6 +1269,11 @@ pub enum ConfirmKind {
     /// `Folder\shell\open` 的 COM 委托标记，可能影响「在新标签页中打开」
     /// 等派生动作。用户点「仍要启用」才真正落注册表。
     FolderOpenVerb,
+    /// 回收站内选中项的永久删除确认：不可撤销，Enter 即执行。
+    RecyclePurge { leaf: u64, n: usize },
+    /// 粘贴冲突：目标目录已存在同名项。四选一（替换 / 保留两者 / 跳过 /
+    /// 取消），Enter 默认「替换」。
+    PasteConflict { leaf: u64, n: usize },
 }
 
 /// A self-drawn file browser shown inside the properties viewport. It
@@ -1415,6 +1513,171 @@ fn space_views(map: &BTreeMap<PathBuf, SpaceState>,
 type DeviceJobs = HashMap<u64, (PathBuf, Arc<Mutex<Option<crate::portable::ListResult>>>)>;
 type WatchResult = (u64, u64, Option<(u64, u64)>, bool, bool);
 
+/// UI 侧等选择器的最长时间：比工作线程自己的 600 s 兜底再多一点余量，只在
+/// 工作线程**意外消失**（句柄断开已被 `PickJob::try_take` 兜住）时生效。
+const INDEX_PICK_UI_TIMEOUT: Duration = Duration::from_secs(620);
+/// UI 侧等「清空索引」的最长时间：插件侧只是拿写锁 + 删文件，正常 1 s 内
+/// 就能回来；超过这个值说明组件/文件系统出了问题，必须让界面回到可用状态，
+/// 不能又变成「点了就没反应」。
+const INDEX_CLEAR_UI_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 一次「添加索引范围」的非阻塞选择器请求。
+///
+/// 状态机：`index_command("add_root_dir"|"add_root_file")` 时创建（idle →
+/// 等待中），每帧 `poll_index_ops` 里 `try_take()`；
+///   * 拿到 `Some(paths)` → 写 `roots` + 重建 + 页内提示「已加入」；
+///   * 拿到 `None`（取消 / 超时 / 起不来）→ 页内提示「已取消」；
+///   * 句柄在这里被 `take()` 掉，所以结果**只应用一次**，不会有第二帧重复
+///     追加同一条根。
+struct IndexPick {
+    /// true = 选文件夹，false = 选单个文件（决定提示文案）。
+    folder: bool,
+    job: crate::filepicker::PickJob,
+    at: Instant,
+}
+
+/// UI 侧等「打开方式浏览 / 自定义背景」选择器的最长时间。
+///
+/// 工作线程自己还有 600 s 兜底（`filepicker::PICK_TIMEOUT`），这里只是第二道
+/// 保险：万一工作线程意外消失（`PickJob::try_take` 已把「断开」兜成取消），界面
+/// 也不能永久停在「等待选择…」。
+const UI_PICK_TIMEOUT: Duration = Duration::from_secs(620);
+
+/// 选择器页内提示的展示时长：3.2 s 开始淡出、4.0 s 消失（与索引页一致）。
+const UI_PICK_NOTICE_LIFE: f32 = 4.0;
+
+/// 剩下两处「点浏览就冻死主窗口」的旧调用点的身份。
+///
+/// 两个槽位**互相独立**：各自等自己的选择器，谁在等都不影响另一个被接受。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickSlot {
+    /// 「打开方式」对话框里的「在这台电脑上选择其它应用…」。
+    OpenWith,
+    /// 设置 > 外观 >「自定义背景」的「选择图片 / 视频…」。
+    Background,
+}
+
+/// 一次非阻塞选择器请求的通用会话。
+///
+/// 与索引页的 `IndexPick` 是**同一套机制**（`filepicker::pick_async` 起工作
+/// 线程 + `PickJob::try_take` 非阻塞取结果），差别只有两处：结果往哪儿落地、
+/// 提示画在哪个面板里。这里只存句柄和发起时刻，不含任何等待逻辑。
+struct PickWait {
+    job: crate::filepicker::PickJob,
+    at: Instant,
+}
+
+/// 轮询一次得到的结论（纯数据，方便单测）。
+#[derive(Debug, PartialEq)]
+enum PickStep {
+    /// 还在等：UI 只画「等待选择…」并请求下一帧重绘。
+    Pending,
+    /// 已出结果：`Some(paths)` 选中了，`None` = 取消 / 起不来 / 工作线程没了。
+    Got(Option<Vec<PathBuf>>),
+    /// UI 侧兜底超时：放弃等待。
+    Timeout,
+}
+
+/// 轮询判定：纯函数，`taken` 就是 `PickJob::try_take()` 的返回值。
+fn pick_step(taken: Option<Option<Vec<PathBuf>>>, elapsed: Duration) -> PickStep {
+    match taken {
+        Some(found) => PickStep::Got(found),
+        None if elapsed >= UI_PICK_TIMEOUT => PickStep::Timeout,
+        None => PickStep::Pending,
+    }
+}
+
+/// 两处非阻塞选择器的全部状态：**两个独立槽位** + 各自的页内提示。
+///
+/// 抽成独立小结构（而不是散在 `App` 上的几个字段）是为了让状态机能被单测直接
+/// 跑起来：`App` 本身造不出来，而「进行中重复点击忽略」「两路互不串」「结果只
+/// 落地一次」这三条正是这类缺陷最容易复发的地方。
+#[derive(Default)]
+struct PickShelf {
+    openwith: Option<PickWait>,
+    background: Option<PickWait>,
+    openwith_notice: Option<(String, Instant, bool)>,
+    background_notice: Option<(String, Instant, bool)>,
+}
+
+impl PickShelf {
+    fn slot(&self, s: PickSlot) -> &Option<PickWait> {
+        match s {
+            PickSlot::OpenWith => &self.openwith,
+            PickSlot::Background => &self.background,
+        }
+    }
+    fn slot_mut(&mut self, s: PickSlot) -> &mut Option<PickWait> {
+        match s {
+            PickSlot::OpenWith => &mut self.openwith,
+            PickSlot::Background => &mut self.background,
+        }
+    }
+    fn notice(&self, s: PickSlot) -> Option<&(String, Instant, bool)> {
+        match s {
+            PickSlot::OpenWith => self.openwith_notice.as_ref(),
+            PickSlot::Background => self.background_notice.as_ref(),
+        }
+    }
+    fn notice_mut(&mut self, s: PickSlot) -> &mut Option<(String, Instant, bool)> {
+        match s {
+            PickSlot::OpenWith => &mut self.openwith_notice,
+            PickSlot::Background => &mut self.background_notice,
+        }
+    }
+    /// 能否接受新请求：**同一路**在等待时返回 false（重复点击被忽略：不叠加、
+    /// 不排队），**另一路**完全不受影响。
+    fn accepting(&self, s: PickSlot) -> bool { self.slot(s).is_none() }
+    /// 装上新建的会话。占用中则丢弃新会话并返回 false（第二道保险；正常路径
+    /// 会先在 `accepting` 那里就返回）。
+    fn install(&mut self, s: PickSlot, job: crate::filepicker::PickJob) -> bool {
+        if !self.accepting(s) { return false; }
+        *self.slot_mut(s) = Some(PickWait { job, at: Instant::now() });
+        // 新请求开始：清掉上一次的提示，免得新旧两句话并排闪。
+        *self.notice_mut(s) = None;
+        true
+    }
+    /// 取出会话（拿到结果 / 放弃等待时调用）。取出即清空 → 结果**只落地一次**。
+    fn take(&mut self, s: PickSlot) -> Option<PickWait> { self.slot_mut(s).take() }
+    /// 已等待秒数（没在等 → None），只给 UI 的动效节奏用。
+    fn waiting_secs(&self, s: PickSlot) -> Option<f32> {
+        self.slot(s).as_ref().map(|w| w.at.elapsed().as_secs_f32())
+    }
+    /// 写一条页内提示（不弹阻塞框）。
+    fn note(&mut self, s: PickSlot, text: impl Into<String>, ok: bool) {
+        *self.notice_mut(s) = Some((text.into(), Instant::now(), ok));
+    }
+    /// 提示是否还在展示期（含淡出）：只有这时才值得继续请帧。
+    fn notice_live(&self, s: PickSlot) -> bool {
+        self.notice(s)
+            .is_some_and(|(_, at, _)| at.elapsed().as_secs_f32() < UI_PICK_NOTICE_LIFE)
+    }
+}
+
+/// 选择器结果 → 打开方式候选：(可执行文件, 显示名)。
+///
+/// 多选也只认第一个（选择器在这两处都是单选模式）；显示名取文件主名，
+/// `notepad.exe` → `notepad`，与原同步实现的取名规则一致。
+fn openwith_pick_choice(found: Option<Vec<PathBuf>>) -> Option<(PathBuf, String)> {
+    let path = found?.into_iter().next()?;
+    let name = path.file_stem()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    Some((path, name))
+}
+
+/// 选择器结果 → 背景设置：(落地路径, 提示文案, 是否成功)。
+///
+/// 只有**存在且是普通文件**的路径才落地 —— 和 `Action::SetBackground` 的门一致，
+/// 免得把已被移走的路径写进配置、下次启动背景直接失效。
+fn background_pick_outcome(found: Option<Vec<PathBuf>>) -> (Option<PathBuf>, &'static str, bool) {
+    match found.and_then(|v| v.into_iter().next()) {
+        None => (None, "已取消选择（背景未改动）", false),
+        Some(p) if p.is_file() => (Some(p), "背景已更新", true),
+        Some(_) => (None, "选中的文件已不存在（背景未改动）", false),
+    }
+}
+
 pub struct App {
     pub tree: Node,
     pub active_leaf: u64,
@@ -1423,7 +1686,7 @@ pub struct App {
     pub enums: Enumerator,
     pub ops: OpQueue,
     /// 主窗口内的「打开方式」对话框状态。
-    /// --pick 文件选择器模式：双击文件写结果并关闭窗口，不建托盘。
+    /// --pick 文件选择器模式：双击文件写结果并关闭窗口，不常驻后台。
     pub picker_mode: bool,
     /// 系统集成开关（HKCU Shell 接管）。
     pub shell_mask: u32,
@@ -1471,8 +1734,6 @@ pub struct App {
     pub new_menu_editor: Option<NewMenuEditor>,
     /// 扩展名 -> 用户选定的默认应用（在 ZenFile 内生效）。
     pub default_apps: HashMap<String, PathBuf>,
-    /// 每个操作任务独立进度窗口的视图：0 进度条，1 速度。
-    pub op_views: HashMap<u64, u8>,
     /// 用户手动隐藏的进度窗口。
     pub hidden_op_windows: HashSet<u64>,
     pub icons: ColorIconCache,
@@ -1489,6 +1750,9 @@ pub struct App {
     pub menu_rect: Option<Rect>,
     /// 主窗口 HWND，用于设置系统 DWM 背板。
     hwnd: isize,
+    /// 窗口级钩子（命中测试子类化、外部拖放目标）是否已挂上。句柄可能在
+    /// 第一帧之前就已取得，所以用一次性开关而不是「句柄为空」来守卫。
+    shell_hooks_ready: bool,
     /// 上一次应用的 (背板类型, 深色)，避免每帧重复调用 Win32。
     /// (背板类型, 深色主题, 系统前提条件被挡住的原因)。把前提条件纳入
     /// 签名，用户在运行期打开系统「透明效果」后下一帧就会重新尝试启用。
@@ -1539,10 +1803,88 @@ pub struct App {
     index_status: String,
     /// 上次读取状态的时间（500ms 节流）。
     index_status_at: Instant,
+    /// 索引子项统计缓存：目录 → 子项表。**每次目录枚举完成后取一次，不逐帧
+    /// 跨 FFI**；有界（最多 `INDEX_DIR_CACHE_MAX` 个目录、且总估算占用
+    /// ≤ `INDEX_DIR_CACHE_BYTES` = 6 MiB，超出按最久未用淘汰）。
+    index_dir_stats: HashMap<PathBuf, IndexDirStats>,
+    /// 上次取子项统计的时间（扫描进行中 ~700ms 节流）。
+    index_dir_stats_at: Instant,
+    /// 缓存项的最近使用序号（自增），淘汰时丢最小的。
+    index_dir_used: u64,
+    /// 标签 id → 上次取统计时的（目录, 条目数）：只有换了目录或枚举又推进了
+    /// 才重取，同一份列表不会重复跨 FFI。
+    index_dir_seen: HashMap<u64, (PathBuf, usize)>,
+    /// 目录 → 上次「补取」的时间戳（见 `INDEX_DIR_RETRY_MS`）。
+    ///
+    /// 缓存淘汰后目录会欠着表，靠这张表把补取限流成「同一目录 400 ms 一次」；
+    /// 早于 `INDEX_DIR_RETRY_MS` 的记录在补取时顺手清掉，所以它的大小也不会
+    /// 超过「最近 400 ms 补过取」的那几个目录。
+    index_dir_retry: HashMap<PathBuf, Instant>,
+    /// 标签 id → 该标签当前目录的索引快照（每帧原地重建，见
+    /// `index_pane_stats`）。`Draw` 按栏位自己的 `tab.id` 取表，分屏时两栏
+    /// 才不会互相拿到对面目录的名字表。
+    index_pane_view: HashMap<u64, IndexPaneStats>,
+    /// 状态栏的「这个目录条目太多、索引状态只覆盖前 N 项」提示文本
+    /// （空串 = 不显示）。取消截断后仍保留 `INDEX_TRUNC_LINGER_MS`，让状态栏
+    /// 有时间把它淡出（`anim::fade` 需要文本还在才画得出来）。
+    index_trunc_note: String,
+    /// 上面那句提示最近一次有效的时刻（淡出保留期用）。
+    index_trunc_at: Instant,
     /// 上次启动自动重建的时间。
     index_build_at: Instant,
+    /// 「清空索引」的后台会话。`None` = 空闲。
+    ///
+    /// 缺陷修复：旧实现直接在 `Action::ClearIndex` 里同步调
+    /// `loader::index_clear()`（插件侧要拿 `db` 写锁 + 删快照 + 拿 `prog`
+    /// 锁），UI 线程因此在 `update` 里无限等待 —— 真机上表现为主窗口
+    /// 「未响应」、快照没被删、只能强杀。现在只置一个「进行中」状态并起
+    /// 工作线程，结果经 mpsc 回投，`poll_index_ops` 每帧非阻塞取一次。
+    /// 进行中再点按钮会被忽略（不叠加）。
+    index_clear: Option<(Instant, std::sync::mpsc::Receiver<bool>)>,
+    /// 「添加文件夹 / 添加文件」的非阻塞选择器会话。`None` = 空闲。
+    ///
+    /// 缺陷修复：旧实现是 UI 线程同步 `pick_sync`（`while … sleep(40ms)`
+    /// 最长 600 s），于是主窗口不再 pump 消息、选择器窗口也拿不到输入焦点，
+    /// 两边一起僵死。现在选择器轮询跑在 `zenfile-pick-wait` 线程里。
+    index_pick: Option<IndexPick>,
+    /// 索引页的页内反馈（文案 + 时刻 + 是否成功）：不弹阻塞框，就地淡入
+    /// 淡出。清空 / 添加范围 / 取消选择都写这里。
+    index_notice: Option<(String, Instant, bool)>,
+    /// 另两处旧同步 `pick_sync` 调用点（打开方式浏览 / 自定义背景）的
+    /// 非阻塞选择器状态：两个独立槽位 + 各自的页内提示。
+    ///
+    /// 缺陷修复（与索引页同一类）：旧代码在这两个 `Action` 分支里同步等选择器
+    /// 子进程（`while … sleep(40ms)`，最长 600 s），UI 线程因此不再 pump 消息，
+    /// 主窗口「(未响应)」且选择器也拿不到前台焦点。现在只发起请求，结果由
+    /// `poll_ui_picks` 每帧 `try_take()` 取回。
+    picks: PickShelf,
+    /// 最后一次**本窗口真实键鼠输入**的时刻，只给「空闲时自动索引」门控用。
+    ///
+    /// 不能复用 `last_activity`：那个字段只在动作分发（点按钮）与窗口激活时
+    /// 更新，单纯移动指针、滚动、打字都不会碰它，拿它算空闲会永远「刚刚动过」
+    /// 或者永远「一直空闲」，两种都是错的。
+    ///
+    /// 语义是**本窗口空闲**（ZenFile 自己的窗口里有没有键鼠事件），不是系统级
+    /// 空闲：用户去别的程序里忙，这里照样会「空闲」。要看系统级空闲得调
+    /// `GetLastInputInfo`，那需要新依赖，本轮不做。
+    index_last_input: Instant,
+    /// 空闲门的第二个起点：门控参数最后一次被用户改动的时刻。
+    ///
+    /// 真正的空闲起点取 `max(index_last_input, index_gate_at)`（见
+    /// `index_idle_origin`）。没有它的话，在设置页里刚打开「启用索引」或刚把
+    /// `idle_minutes` 改小的时候，`index_last_input` 可能是一小时前（甚至是构造
+    /// 时的时间戳），空闲门在第一帧就判定为「已空闲」，表现为「开关刚打开就立刻
+    /// 全盘重建」。
+    index_gate_at: Instant,
+    /// 上一次看到的门控参数签名；与当前值不同 = 「门控参数刚被改过」，此时把
+    /// 空闲起点重设到当前时刻（见 `tick_index`）。
+    ///
+    /// `None` 表示「还没看到过 / 刚被显式重置」，下一次比较必然视为变化。
+    index_gate_sig: Option<IndexGateSig>,
     /// View mode remembered PER DIRECTORY, not one global layout.
     dir_modes: HashMap<PathBuf, ViewMode>,
+    /// Per-directory column overrides. `UiConfig::columns` remains the inherited default.
+    dir_columns: HashMap<PathBuf, ColumnConfig>,
     dir_scrolls: HashMap<(u64, PathBuf), f32>,
     /// Persistent file staging station shown at the bottom of the nav pane.
     pub staging: Vec<PathBuf>,
@@ -1560,6 +1902,10 @@ pub struct App {
     pub plugin_subpage: usize,
     /// 当前打开的插件整页设置（None = 插件列表）。不持久化，重启回到列表。
     pub plugin_detail: Option<String>,
+    /// zenfile.recovery 插件面板状态（扫描结果 / 选中项 / 恢复反馈）。
+    pub recovery: RecoveryUi,
+    /// 后台恢复任务的回传通道：(0 扫描 / 1 恢复, JSON)。
+    recovery_rx: Option<std::sync::mpsc::Receiver<(u8, String)>>,
     /// 压缩包虚拟页是否递归平铺显示包内全部条目。
     pub archive_flat: bool,
     /// 便携设备虚拟页的后台枚举任务：tab id -> (目标虚拟路径, 结果槽)。
@@ -1594,6 +1940,11 @@ pub struct App {
     recycle_gen: u64,
     /// 当前打开的确认弹窗。
     confirm: Option<ConfirmKind>,
+    /// 粘贴冲突确认期间挂起的提交参数：(目标目录, 是否剪切, 源列表)。
+    /// 用户在弹窗中选择替换策略后才真正 submit_with_conflict。
+    paste_pending: Option<(PathBuf, bool, Vec<PathBuf>)>,
+    /// 永久删除确认期间挂起的回收站项路径；确认后走 RecyclePurge。
+    purge_pending: Option<Vec<PathBuf>>,
     /// 属性窗口里的「文件安全检验」弹窗。
     verify: Option<VerifyState>,
     /// 自绘校验文件选择器（替代系统 Open 对话框）。
@@ -1616,11 +1967,9 @@ pub struct App {
     pub search_panel: bool,
     /// Last known outer window rect (points), persisted for the next launch.
     window_rect: Option<[f32; 4]>,
-    /// Set by the tray's Quit action so `close_to_tray` cannot swallow it.
+    /// Set by the explicit quit action so the close path cannot swallow it.
     force_quit: bool,
     /// Absolute screen position + open time of the themed tray popup.
-    tray_menu: Option<(f32, f32)>,
-    tray_menu_at: Instant,
     /// 0 = new tab, 1 = restore last location, 2 = ask on startup.
     startup_mode: u8,
     /// Paths offered by the "restore session?" prompt.
@@ -1686,8 +2035,6 @@ pub struct App {
     hot_handoff: Option<crate::hotwindow::HotHandoff>,
     /// Blocks Win32 show requests until the hot handoff explicitly allows them.
     prewarm_window_guard: Option<tray::HiddenWindowGuard>,
-    /// System-tray icon; detached windows must not add a second tray icon.
-    tray: Option<tray::Tray>,
     pub press: PressState,
     /// 插件扩展点注册表：清单、贡献点与可编辑设置值。
     pub plugin_registry: PluginRegistry,
@@ -1707,6 +2054,8 @@ pub struct App {
     state_writer: StateWriter,
     /// At most one unfinished ordinary save; dirty remains set while it runs.
     state_saves: StateSaveQueue,
+    /// 退出时排队的最终快照。窗口此时已经消失，等它落盘只在后台发生。
+    exit_ticket: Option<StateSaveTicket>,
     /// Serialized startup snapshot used to distinguish unchanged fields after
     /// a prewarmed hot process claims the main-instance slot.
     startup_baseline: Option<serde_json::Value>,
@@ -2247,6 +2596,49 @@ fn persistable_path(path: &Path) -> bool {
     !crate::cloud::path::malformed_cloud_namespace(path)
 }
 
+/// 「曲线」页：切换一条指标曲线的显示。返回配置是否真的变了。
+///
+/// `series` 越界（历史配置 / 手工改坏的数据）直接忽略；只剩最后一条时不允许
+/// 关闭——文件操作窗一条曲线都不画就失去了这张图的意义，UI 上另有一条状态行
+/// 把这条保底规则写出来，免得用户以为开关失灵。
+fn opchart_toggle(cfg: &mut crate::opchart::OpChartCfg, series: u8) -> bool {
+    let Some(s) = crate::opchart::Series::from_index(series as usize) else { return false };
+    // 用「启用位有没有真的变」判定结果，而不是「调用是否发生」：关最后一条时
+    // `set_on` 会静静地拒绝，这里若一律报「改过了」，就会白写一次状态文件。
+    let before = cfg.active;
+    cfg.set_on(s, !cfg.on(s));
+    if cfg.active == 0 {
+        // `set_on` 自己已经保证至少一条；这里再兜一层，改动并行代码时就算
+        // 那条规则被弄丢，也只会「关不掉」，不会让整张图空掉。
+        cfg.set_on(s, true);
+    }
+    cfg.active != before
+}
+
+/// 「曲线」页：把一条曲线的颜色循环到调色板的下一个槽位。返回配置是否变了。
+///
+/// 调色板固定 8 格，`cycle_color` 只在「没被其它曲线占用」的槽之间走，因此
+/// 换色只可能落在合法槽位上，不需要额外的越界检查。
+fn opchart_cycle_color(cfg: &mut crate::opchart::OpChartCfg, series: u8) -> bool {
+    let Some(s) = crate::opchart::Series::from_index(series as usize) else { return false };
+    // 与 `opchart_toggle` 一样按前后状态判定：颜色真的挪了才置 `dirty`，
+    // 否则就是白写一次状态文件。
+    let before = *cfg;
+    cfg.cycle_color(s);
+    *cfg != before
+}
+
+/// 「曲线」页：曲线选择与配色一起恢复出厂默认（速度 + 硬盘读取 + 硬盘写入）。
+///
+/// 与另外两个动作同样返回「配置是否变了」，这样 `apply_one` 里三个分支写法
+/// 一致，也便于单测直接覆盖 App 真正调用的这段代码；本来就是默认值时不该
+/// 白写一次状态文件。
+fn opchart_reset(cfg: &mut crate::opchart::OpChartCfg) -> bool {
+    let before = *cfg;
+    cfg.reset();
+    *cfg != before
+}
+
 fn filesystem_watch_allowed(path: &Path) -> bool {
     !crate::cloud::path::cloud_namespace_candidate(path)
 }
@@ -2379,6 +2771,345 @@ fn reset_watch_baseline(
     inflight.remove(&tab_id);
 }
 
+// ---------------------------------------------------------------------------
+// 索引子项统计：列表「大小」列的霓虹占用条 + 未索引时的扫光动画
+//
+// 数据来自插件 `zf_index_dir_stats`。**每次目录枚举完成后取一次，不逐帧
+// 跨 FFI**：枚举推进（或换目录）才重取，扫描进行中最多 ~700ms 重取一次当前
+// 目录，索引未启用 / ABI 缺符号时完全不做。
+// ---------------------------------------------------------------------------
+
+/// 缓存里保留多少个目录的子项统计（超出按最久未用淘汰）。
+const INDEX_DIR_CACHE_MAX: usize = 8;
+/// 这个缓存的**字节**预算 —— `docs/performance.md` 的红线是「每个缓存按字节
+/// LRU 淘汰」，只按目录数封顶不算数：一个 20,000 条的大目录本身就能占几 MB。
+///
+/// 记账口径（推导见下面 `INDEX_CHILD_OVERHEAD` / `INDEX_LOAD_*`）：
+/// 每条子项 ≈ `(名字 len + 64 B) × 1.5`，每条目录再加路径与固定头。
+/// 于是：普通目录（50 条、名字 ~16 B）≈ 6 KB；2,000 条 ≈ 235 KB；
+/// 插件允许的最大目录（`DIR_STATS_MAX_ITEMS` = 20,000 条）≈ 2.3 MiB。
+///
+/// 6 MiB 的取值依据：**至少装得下两个满额大目录**（分屏 / 来回切标签时两栏
+/// 同时是大目录也不能互相挤掉，否则霓虹条会凭空消失）+ 一圈普通目录；
+/// 同时把最坏情况钉死在 6 MiB（≈ 一个满额目录 2.6 倍），不随目录数 /
+/// 目录大小增长。常规目录（2,000 条 ≈ 235 KB × `INDEX_DIR_CACHE_MAX` = 8
+/// ≈ 1.9 MiB）其实先撞的是条数上限，字节预算只对大目录生效。
+const INDEX_DIR_CACHE_BYTES: usize = 6 * 1024 * 1024;
+/// 每条子项的固定开销（≈ 64 B），与 [`INDEX_LOAD_NUM`] 一起给出保守估算。
+///
+/// 推导（`HashMap<String, IndexChild>`，`IndexChild` = `u64 size` + `u8 state`）：
+/// * `String` 头 24 B（ptr/cap/len）+ 堆上名字 `len` 字节（分配器按 16 B 取整，
+///   这里不计取整的损耗，交给下面的装载因子折算吸收）；
+/// * 值 `IndexChild` 16 B（`u64` + `u8` + 7 B 对齐填充）；
+/// * 键值对在 hashbrown 的桶里还要一个 1 B 的控制字节，且桶数组按
+///   `(24 + 16 + 1)` 的整数倍分配 —— 24 + 16 = 40，实际约 41 B/桶；
+/// * 再留出「名字很短的目录」这一档的余量，取整到 64 B。
+const INDEX_CHILD_OVERHEAD: usize = 64;
+/// 装载因子折算的分子（配合 `INDEX_LOAD_DEN`）。
+///
+/// hashbrown 的桶数组按 **1 / 装载因子** 放大：即使按 7/8 的最大装载率算，
+/// 每条真实条目也要摊到 ~1.14 个桶；而 `HashMap::reserve` 之后实际占用常常
+/// 停在 1/2 ~ 7/8 之间，于是「每条条目摊到的桶数」可达 2 倍。取 1.5 倍是个
+/// 折中：比真实最好情况保守 30%+，又不会让预算虚高到装不下东西。
+const INDEX_LOAD_NUM: usize = 3;
+const INDEX_LOAD_DEN: usize = 2;
+/// 每条目录的固定开销（`PathBuf` 头 + `IndexDirStats` 字段 + 哈希桶）。
+const INDEX_DIR_ENTRY_OVERHEAD: usize = 64;
+/// 扫描进行中重取当前目录统计的最小间隔。
+const INDEX_DIR_REFRESH_MS: u64 = 700;
+/// 被淘汰（或被字节预算挤掉）的目录「补取一次」的最小间隔。
+///
+/// 缓存是有界的，一个目录随时可能被挤出去；如果只按「枚举推进」触发取数，
+/// 被挤掉的目录在用户换目录之前会一直「没有数据」（霓虹条 / 扫光消失）。
+/// 这里给补取设三重闸门：**同一目录 400 ms 内最多一次**、**每帧最多一个**、
+/// 只在当前帧没有别的取数动作时才发起，绝不可能变成逐帧跨 FFI。
+const INDEX_DIR_RETRY_MS: u64 = 400;
+/// 状态栏「目录条目被截断」提示的淡出保留期（毫秒）。
+///
+/// 提示文本本身要留到 `anim::fade` 把 alpha 降到 0 之后才能撤：截断消失的
+/// 那一帧就把文本清掉，状态栏会「啪」地少一截。`anim::SLOW`（0.15 s）走完
+/// 淡出，留 600 ms 足够，也不会让过期文案在切目录后继续挂在状态栏上。
+const INDEX_TRUNC_LINGER_MS: u64 = 600;
+
+/// 一个子项（文件或目录）的索引统计。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexChild {
+    /// 文件字节数；目录是子树内文件字节和。
+    pub size: u64,
+    /// 0 = 已完整索引，1 = 索引中（扫描在跑，还没有这一条），2 = 未收录。
+    pub state: u8,
+}
+
+/// 一个目录的子项统计快照（有界缓存里的一项）。
+#[derive(Clone, Debug, Default)]
+pub struct IndexDirStats {
+    /// 最近一次写入的自增序号：淘汰时丢最小的（LRU）。
+    used: u64,
+    /// 这一条只是「插件正忙」的占位（`state:"busy"`），不是真数据。
+    ///
+    /// 占位条目只为「这一帧也别把文件画成未收录」而存在：`missing_state` 取
+    /// 1（索引中 = 扫光），并且下一帧起由 `refresh_index_dir_stats` 的补取
+    /// 通道（同一目录 400 ms 内最多一次）替换成真数据。
+    busy: bool,
+    /// 「表里没有这个名字」该当作什么状态：仅「扫描进行中」才是 1（索引中，
+    /// 画扫光），ready / idle / error 都是 2（未收录，只留极淡的轨道）。
+    /// idle 也按 2 处理 —— 否则没建过索引的机器上整页文件会永远在扫光。
+    pub missing_state: u8,
+    /// 子项名 → 统计。用 `Arc` 是为了让每帧交给 `Draw` 的只是引用计数克隆，
+    /// 不用把一个几千条的目录表逐帧深拷贝一遍。
+    pub children: std::sync::Arc<HashMap<String, IndexChild>>,
+    /// 插件的 `items` 是否被它的上界截断（条目 20,000 条 / 字节 3 MiB 兜底）。
+    ///
+    /// 截断**只**表示「表是前缀」，不表示出错：已有的条目照画，缺的部分按
+    /// `missing_state` 处理，绝不能把整个目录降级成「未收录」。当前可见目录
+    /// 被截断时，状态栏会多一句淡入淡出的说明（见 `index_trunc_note`）。
+    pub truncated: bool,
+}
+
+/// 交给 `Draw` 的「某个标签（栏位）当前目录」的索引快照。
+///
+/// 为什么要按标签分开：分屏时两栏是**两个不同目录**，`Draw` 里只放一张表
+/// 的话，另一栏的行会拿自己目录的名字去查对面目录的表 —— 名字撞上就画错位
+/// 的霓虹条，撞不上就把有索引的文件画成「未收录」。所以 App 每帧按标签 id
+/// 铺一张小表（`App::index_pane_view`），`Draw` 只按栏位自己的 `tab.id` 取。
+///
+/// 值里全是引用计数克隆（`Arc`）+ 两个小字段，每帧重建的成本是「标签数」级。
+#[derive(Clone, Debug, Default)]
+pub struct IndexPaneStats {
+    /// 该标签当前目录的子项表（缺数据时是共享的空表）。
+    pub children: std::sync::Arc<HashMap<String, IndexChild>>,
+    /// 表里没有这个名字时的状态：1 = 索引中（扫光），2 = 未收录。
+    pub missing_state: u8,
+    /// 该目录的条目被插件截断（只影响提示，不影响画法）。
+    pub truncated: bool,
+}
+
+/// 一个标签要用的快照：`None` = 这个目录当前欠着表（被淘汰 / 还没取过）。
+///
+/// 缺数据时给共享空表 + `missing_state = 2`（未收录），画法与「没有索引数据」
+/// 完全一致，等 `refresh_index_dir_stats` 的补取成功后再变成真数据 —— 中途
+/// 不会闪成别的状态，也不会被当成错误。
+fn index_pane_entry(entry: Option<&IndexDirStats>) -> IndexPaneStats {
+    IndexPaneStats {
+        children: match entry {
+            Some(s) => std::sync::Arc::clone(&s.children),
+            None => empty_index_children(),
+        },
+        missing_state: entry.map(|s| s.missing_state).unwrap_or(2),
+        truncated: entry.map(|s| s.truncated).unwrap_or(false),
+    }
+}
+
+/// 按标签铺出「每个栏位该用哪张表」。
+///
+/// 纯函数（只读缓存 + 一组 `(标签 id, 目录)`），单测可以直接喂两个标签两个
+/// 目录，断言两栏各自拿到自己那一张 —— 这正是分屏用错表那个 bug 的回归点。
+/// `App::rebuild_index_pane_view` 走的是同一个 `index_pane_entry`，所以这条
+/// 单测覆盖的映射就是真机那条路径（只是它自己按 `tree` 遍历标签）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn index_pane_stats<'a>(
+    tabs: impl IntoIterator<Item = (u64, &'a Path)>,
+    cache: &HashMap<PathBuf, IndexDirStats>,
+) -> HashMap<u64, IndexPaneStats> {
+    let mut out = HashMap::new();
+    for (tab_id, dir) in tabs {
+        out.insert(tab_id, index_pane_entry(cache.get(dir)));
+    }
+    out
+}
+
+/// 从「欠着表的可见目录」里挑一个可以补取的（`None` = 这次不补）。
+///
+/// 两道闸门，缺一条就会变成逐帧跨 FFI：
+/// * **同一目录 `INDEX_DIR_RETRY_MS`（400 ms）内最多补一次** —— 记录在
+///   `last` 里，比这个间隔老的记录先被清掉（顺带把这张表的大小钉在「最近
+///   400 ms 补过的那几个目录」）；
+/// * **一次调用只返回一个** —— 调用方每帧只调一次，于是每帧最多一个 FFI。
+///
+/// 补取失败（ABI 异常）时目录不会进缓存，仍是候选，所以要靠 400 ms 的节流兜
+/// 住重试频率：单个目录最坏 2.5 次/秒，不会更密。
+fn pick_index_dir_retry(
+    candidates: &[PathBuf],
+    last: &mut HashMap<PathBuf, Instant>,
+    now: Instant,
+) -> Option<PathBuf> {
+    let window = Duration::from_millis(INDEX_DIR_RETRY_MS);
+    last.retain(|_, at| now.saturating_duration_since(*at) < window);
+    for dir in candidates {
+        if last.contains_key(dir) { continue; }
+        last.insert(dir.clone(), now);
+        return Some(dir.clone());
+    }
+    None
+}
+
+/// 从 `zf_index_status` 的 JSON 里取条目数。解析失败 / 缺字段一律当 0
+/// （「清空」判定用：条目数为 0 才算真的空了）。
+fn index_entries(status: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(status)
+        .ok()
+        .and_then(|v| v.get("entries").and_then(|x| x.as_u64()))
+        .unwrap_or(0)
+}
+
+/// 清空是否真的生效：状态 JSON 能解析、条目数为 0、且没有扫描在跑（否则
+/// 数字可能只是「刚清空、扫描正准备写回来」的中间态）。
+///
+/// 纯函数，单测直接喂 JSON —— 后台线程只用它的结论，UI 不会因此阻塞。
+fn index_clear_verdict(status: Option<&str>) -> bool {
+    let Some(s) = status else { return false };
+    // 插件报 busy（本帧拿不到锁）时它根本没说「有没有条目」，不能据此报成功。
+    if index_is_busy(s) { return false; }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return false };
+    // 必须**明确**给出 entries：字段缺失说明这份状态不是我们认识的格式，
+    // 不能因为「取不到就当 0」而报一个假成功。
+    if v.get("entries").and_then(|x| x.as_u64()).is_none() { return false; }
+    let running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+    index_entries(s) == 0 && !running
+}
+
+/// 把一条路径并进 `;` 分隔的 `roots` 串（大小写不敏感去重）。
+///
+/// 返回 `None` 表示这条路径已经在范围里（或为空），调用方据此避免「选同一条
+/// 根」把快照重建两遍。抽成纯函数是为了让「选择器结果只应用一次 / 不重复追加」
+/// 能被单测直接覆盖，不必构造一整个 `App`。
+fn push_root_unique(current: &str, add: &str) -> Option<String> {
+    let add = add.trim();
+    if add.is_empty() { return None; }
+    let mut parts: Vec<String> = current.split(';')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.iter().any(|p| p.eq_ignore_ascii_case(add)) { return None; }
+    parts.push(add.to_owned());
+    Some(parts.join(";"))
+}
+
+/// `state:"busy"` —— 插件侧的「本帧拿不到锁，暂时不知道」。
+///
+/// 插件为了**永不阻塞 UI 线程**，`status_json` / `dir_stats_json` 都用
+/// `try_lock` / `try_read`：拿不到就立刻回 `state:"busy"`。宿主必须把它当成
+/// 「本帧无新信息」：保持上一帧的状态、上一帧的霓虹条与扫光，
+/// **绝不能**当成 `idle` / 空索引 / 「未收录」—— 否则清空或扫描收尾的那
+/// 几百毫秒里，整页会先被抹掉再长回来（闪烁），甚至永久停在「未收录」。
+fn index_is_busy(json: &str) -> bool { index_status_state(json) == "busy" }
+
+/// 用一份新的状态 JSON 覆盖上一份；`state:"busy"` 的帧**不覆盖**。
+///
+/// 返回 true 表示这一帧真的有信息（调用方据此重取子项统计 / 重置计时）。
+/// 抽成纯函数是为了让「busy 不覆盖上一帧」这条规则可以被单测直接盯住 ——
+/// 它是「清空时霓虹条不闪烁、状态卡不跳字」的唯一保证。
+fn merge_index_status(prev: &mut String, new: &str) -> bool {
+    if index_is_busy(new) { return false; }
+    *prev = new.to_owned();
+    true
+}
+
+/// 目录统计**已有的那一条**：只有在「本来没有真数据」时才给出「忙」占位。
+///
+/// 返回 `None` = 保持缓存原样（已经有真数据，一个像素都别动）；
+/// 返回 `Some(stats)` = 写入这条占位：`missing_state = 1`（索引中 → 扫光），
+/// `busy = true`（下一帧由补取通道替换成真数据）。
+/// 注意占位**永远不会**是 `missing_state = 2`（未收录）：那会把「暂时不知道」
+/// 画成「这个文件没被索引」，正是之前那一版闪烁的来源。
+fn busy_placeholder(prev: Option<&IndexDirStats>) -> Option<IndexDirStats> {
+    if prev.map_or(false, |s| !s.busy) { return None; }
+    Some(IndexDirStats { missing_state: 1, busy: true, ..Default::default() })
+}
+
+/// 解析 `zf_index_dir_stats` 的 JSON（真实契约见 `loader::index_dir_stats`）。
+///
+/// 只用 `serde_json::Value` 按名取字段，所以**未知的顶层 / 子项字段一律忽略**
+/// 而不是报错：插件以后加字段（比如更细的耗时）不会把整个目录打成「未收录」。
+/// 任何缺字段都退化成「未收录」，绝不 panic，也绝不把未知状态当成「已完整
+/// 索引」。
+///
+/// `truncated` 显式读取（缺省 `false`）：它表示 `items` 只是前缀，画法不变，
+/// 只用来给状态栏一句非阻塞提示，**不**参与「这个目录有没有索引」的判断。
+///
+/// `state:"busy"` 是特例：插件本帧拿不到锁。它的 `missing_state` 取 1
+/// （索引中 = 扫光），不是 2（未收录）——「暂时不知道」绝不能表达成
+/// 「这个文件没被索引」。正常路径下 `fetch_index_dir_stats` 会在写缓存前
+/// 就拦下 busy，这里是二道保险。
+fn parse_index_dir_stats(js: &str) -> IndexDirStats {
+    let mut out = IndexDirStats { missing_state: 2, ..Default::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(js) else { return out };
+    let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+    let complete = v.get("complete").and_then(|x| x.as_bool()).unwrap_or(false);
+    out.missing_state = if state == "busy" || (!complete && state == "scanning") {
+        1
+    } else {
+        2
+    };
+    out.truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+    let mut map = HashMap::new();
+    if let Some(items) = v.get("items").and_then(|x| x.as_object()) {
+        map.reserve(items.len().min(4096));
+        for (name, c) in items {
+            let size = c.get("s").and_then(|x| x.as_u64()).unwrap_or(0);
+            let k = c.get("k").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+            map.insert(name.clone(), IndexChild { size, state: k.min(2) });
+        }
+    }
+    out.children = std::sync::Arc::new(map);
+    out
+}
+
+/// 从索引状态 JSON 里取 `state`（形如 `"state":"ready"`，键序固定）。
+/// 只做子串查找，避免为了每帧一次判断反序列化整份 JSON。
+fn index_status_state(json: &str) -> &str {
+    let Some(i) = json.find("\"state\":\"") else { return "" };
+    let rest = &json[i + 9..];
+    match rest.find('"') {
+        Some(j) => &rest[..j],
+        None => "",
+    }
+}
+
+/// 没有索引快照时交给 `Draw` 的空表（共享一份，避免每帧分配）。
+fn empty_index_children() -> std::sync::Arc<HashMap<String, IndexChild>> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<HashMap<String, IndexChild>>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| std::sync::Arc::new(HashMap::new())).clone()
+}
+
+/// 一条目录快照的估算内存占用。
+///
+/// 口径（保守，宁可高估）：每条子项 `(名字 len + INDEX_CHILD_OVERHEAD)` 再乘
+/// `INDEX_LOAD_NUM / INDEX_LOAD_DEN`（装载因子折算），目录本身算路径 UTF-16
+/// 长度 + 固定头。推导见 `INDEX_DIR_CACHE_BYTES` / `INDEX_CHILD_OVERHEAD`。
+fn index_dir_stats_cost(dir: &Path, stats: &IndexDirStats) -> usize {
+    let mut bytes = dir.as_os_str().len()
+        .saturating_mul(2) // Windows 路径是 UTF-16 存储
+        .saturating_add(INDEX_DIR_ENTRY_OVERHEAD);
+    for name in stats.children.keys() {
+        let per = name.len().saturating_add(INDEX_CHILD_OVERHEAD);
+        bytes = bytes.saturating_add(per.saturating_mul(INDEX_LOAD_NUM) / INDEX_LOAD_DEN);
+    }
+    bytes
+}
+
+/// 缓存当前的估算占用（字节）。
+fn index_dir_cache_bytes(cache: &HashMap<PathBuf, IndexDirStats>) -> usize {
+    cache.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(index_dir_stats_cost(k, v)))
+}
+
+/// 把缓存压回预算内：目录数 ≤ `INDEX_DIR_CACHE_MAX` **且** 字节 ≤
+/// `INDEX_DIR_CACHE_BYTES`，两个上限都按「最久未用」（`used` 最小）优先淘汰。
+///
+/// 只在 `len() > 1` 时淘汰：刚取到的那条目录统计必须留下。否则一个 20,000 条
+/// 的大目录会把自己挤掉，列表反而一条条都没有（比超预算更糟）。
+fn trim_index_dir_cache(cache: &mut HashMap<PathBuf, IndexDirStats>) {
+    while cache.len() > 1
+        && (cache.len() > INDEX_DIR_CACHE_MAX
+            || index_dir_cache_bytes(cache) > INDEX_DIR_CACHE_BYTES)
+    {
+        let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
+        else { break };
+        cache.remove(&oldest);
+    }
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, detached: Option<PathBuf>,
                select_path: Option<PathBuf>, picker_mode: bool, hot_mode: bool,
@@ -2401,12 +3132,11 @@ impl App {
         };
         let prewarm_window_guard = require_hot_window_guard(hwnd, hot_mode)?;
         hot_trace("prewarm_guard_ready", || format!("hot={hot_mode} hwnd={hwnd:#x} guard={}", prewarm_window_guard.is_some()));
-        let p = persisted;
+        let mut p = persisted;
         let default_apps: HashMap<String, PathBuf> = p.default_apps.iter()
             .map(|(k, v)| (k.clone(), PathBuf::from(v))).collect();
         let theme = Theme::load(p.dark, &crate::loader::paths().assets);
         theme::apply_visuals(&cc.egui_ctx, theme);
-        tray::set_menu_theme(theme.dark);
         // 给窗口类设深色背景刷：系统缩放时新暴露区域用它擦除，避免黑块。
         tray::set_root_background((theme.list_bg.r(), theme.list_bg.g(), theme.list_bg.b()));
         // The tray thread needs a way to wake this event loop after the shell
@@ -2433,6 +3163,10 @@ impl App {
         layout.migrate_legacy();
         let layout = layout.clamped();
         let columns = p.columns.unwrap_or_default().clamped();
+        let directory_columns = std::mem::take(&mut p.directory_columns)
+            .into_iter()
+            .map(|(path, cfg)| (PathBuf::from(path), cfg.clamped()))
+            .collect::<HashMap<_, _>>();
 
         let sort = match p.sort.as_str() {
             "Modified" => SortKey::Modified,
@@ -2534,11 +3268,11 @@ impl App {
             cfg: UiConfig {
                 layout,
                 columns,
+                column_scope: p.column_scope.min(1),
                 zoom: p.zoom.clamp(0.7, 2.0),
                 pc_expanded: p.pc_expanded,
                 fav_expanded: p.fav_expanded,
                 silent_start: p.silent_start,
-                close_to_tray: p.close_behavior.unwrap_or(false),
                 // The registry is the source of truth for autostart.
                 autostart: tray::autostart_enabled(),
                 // 用枚举归一化而不是写死上限：新增材质时无需再改 clamp，
@@ -2558,15 +3292,18 @@ impl App {
                     if p.dialog_bar.unwrap_or(true) { 1 } else { 0 }),
                 dialog_bar_confirm: p.dialog_bar_confirm,
                 fast_recycle: p.fast_recycle,
-                tray_menu_lazy: p.tray_menu_lazy,
-                menu_backdrop: if cfg!(feature = "mini") { 0 } else { p.menu_backdrop },
+                    menu_backdrop: if cfg!(feature = "mini") { 0 } else { p.menu_backdrop },
                 menu_window: p.menu_window,
+                menu_max_height: p.menu_max_height,
                 folder_open_mode: p.folder_open_mode.min(3),
                 restore_up_scroll: p.restore_up_scroll,
                 restore_up_selection: p.restore_up_selection,
                 visual_hidden: p.visual_hidden,
                 visual_system: p.visual_system,
                 visual_ntfs: p.visual_ntfs,
+                // 快照已在 `initialized_persisted_snapshot` 里归一化过；
+                // 这里再走一遍是幂等的，也让直接构造 App 的调用方同样安全。
+                op_chart: normalized_op_chart(p.op_chart_active, p.op_chart_colors),
             },
             enums: Enumerator::new(),
             ops,
@@ -2581,6 +3318,7 @@ impl App {
             menu: None,
             menu_rect: None,
             hwnd: 0,
+            shell_hooks_ready: false,
             sys_backdrop: None,
             sys_backdrop_ok: false,
             menu_exit: crate::menu_exit::MenuExit::default(),
@@ -2604,6 +3342,7 @@ impl App {
             search_rx,
             search_gen: 0,
             dir_modes: HashMap::new(),
+            dir_columns: directory_columns,
             dir_scrolls: HashMap::new(),
             staging: p.staging.iter().map(PathBuf::from).collect(),
             favorites: p.favorites.iter().map(PathBuf::from).collect(),
@@ -2613,9 +3352,12 @@ impl App {
             stage_panel_open: false,
             default_view_mode: mode,
             maximized: false,
-            settings_section: 0,
+            // 打开设置默认落在「常规」；写常量而不是 0，分区表再重排也不会偏。
+            settings_section: crate::ui::SEC_GENERAL,
             plugin_subpage: 0,
             plugin_detail: None,
+            recovery: RecoveryUi::default(),
+            recovery_rx: None,
             archive_flat: false,
             device_jobs: HashMap::new(),
             cloud,
@@ -2649,6 +3391,8 @@ impl App {
             pending_new: Vec::new(),
             recycle_gen: 0,
             confirm: None,
+            paste_pending: None,
+            purge_pending: None,
             verify: None,
             picker: None,
             backdrop: Backdrop::new(),
@@ -2661,8 +3405,6 @@ impl App {
             search_panel: false,
             window_rect: p.window,
             force_quit: false,
-            tray_menu: None,
-            tray_menu_at: Instant::now(),
             startup_mode,
             ask_restore,
             properties: BTreeMap::new(),
@@ -2694,7 +3436,6 @@ impl App {
             default_new: p.default_new,
             new_menu_editor: None,
             default_apps,
-            op_views: HashMap::new(),
             hidden_op_windows: HashSet::new(),
             seen_busy: false,
             suspended: hot_mode || (p.silent_start && detached.is_none() && !picker_mode),
@@ -2702,11 +3443,6 @@ impl App {
             hot_ready_phase: crate::hotwindow::HotReadyPhase::new(hot_mode),
             hot_handoff: None,
             prewarm_window_guard,
-            tray: if detached.is_none() && !picker_mode {
-                Some(tray::Tray::start(
-                    &crate::loader::paths().assets.join("zenfile.ico"), crate::edition::PRODUCT,
-                ))
-            } else { None },
             press: PressState::default(),
             ai: crate::ai::AiState::default(),
             plugin_registry: {
@@ -2749,6 +3485,7 @@ impl App {
             last_save: Instant::now(),
             state_writer,
             state_saves: StateSaveQueue::default(),
+            exit_ticket: None,
             startup_baseline: None,
             startup_tasks_pending: !hot_mode,
             startup_tasks_at: None,
@@ -2764,7 +3501,26 @@ impl App {
             index_mode: false,
             index_status: String::new(),
             index_status_at: Instant::now() - Duration::from_secs(10),
+            index_dir_stats: HashMap::new(),
+            index_dir_stats_at: Instant::now() - Duration::from_secs(10),
+            index_dir_used: 0,
+            index_dir_seen: HashMap::new(),
+            index_dir_retry: HashMap::new(),
+            index_pane_view: HashMap::new(),
+            index_trunc_note: String::new(),
+            index_trunc_at: Instant::now() - Duration::from_secs(10),
             index_build_at: Instant::now(),
+            // 缺陷修复引入的三个「进行中」状态：启动时全部空闲。
+            index_clear: None,
+            index_pick: None,
+            index_notice: None,
+            // 打开方式 / 自定义背景两处选择器：启动时都空闲。
+            picks: PickShelf::default(),
+            index_last_input: Instant::now(),
+            // 构造时两个起点都是「现在」：程序刚启动不可能已经空闲，空闲门要
+            // 重新走满 `idle_minutes` 才可能打开。
+            index_gate_at: Instant::now(),
+            index_gate_sig: None,
         };
         // 把持久化的自定义 7-Zip 路径下发给插件 DLL。
         if let Some(v) = app.plugin_registry.setting("zenfile.archive", "sevenzip_path") {
@@ -2772,6 +3528,7 @@ impl App {
         }
         // 删除路径的全局开关必须与设置页一致，否则「关掉」只改内存里的配置。
         crate::fast_recycle::set_enabled(app.cfg.fast_recycle);
+        app.sync_recovery_plugin();
         if let Some(error) = cloud_init_error {
             app.ops
                 .push_msg(format!("云盘不可用：{error}"), true);
@@ -2900,6 +3657,41 @@ impl App {
         self.tree.pane(self.active_leaf).map(|p| p.tab())
     }
 
+    /// Effective column layout for a directory. Directory overrides are only
+    /// persisted for real filesystem paths; virtual pages inherit the default.
+    pub fn columns_for_path(&self, path: &std::path::Path) -> ColumnConfig {
+        self.dir_columns.get(path).copied().unwrap_or(self.cfg.columns).clamped()
+    }
+
+    fn current_columns(&self) -> ColumnConfig {
+        self.active_tab()
+            .map(|tab| self.columns_for_path(&tab.path))
+            .unwrap_or(self.cfg.columns)
+            .clamped()
+    }
+
+    /// Returns the directory override target when the active page is persistable.
+    fn current_column_override(&self) -> Option<std::path::PathBuf> {
+        let path = self.active_tab()?.path.clone();
+        persistable_path(&path).then_some(path)
+    }
+
+    fn store_current_columns(&mut self, next: ColumnConfig) {
+        if self.cfg.column_scope == 1 {
+            if next != self.cfg.columns {
+                self.cfg.columns = next.clamped();
+                self.dirty = true;
+            }
+        } else if let Some(path) = self.current_column_override() {
+            if next == self.cfg.columns {
+                self.dir_columns.remove(&path);
+            } else {
+                self.dir_columns.insert(path, next.clamped());
+            }
+            self.dirty = true;
+        }
+    }
+
     fn active_tab_mut(&mut self) -> Option<&mut Tab> {
         self.tree.pane_mut(self.active_leaf).map(|p| p.tab_mut())
     }
@@ -2926,7 +3718,8 @@ impl App {
     fn cloud_action_paths(&self, action: &Action) -> Vec<PathBuf> {
         let mut paths = crate::cloud::path::direct_cloud_action_paths(action);
         match action {
-            Action::CopySel { leaf } | Action::CutSel { leaf } | Action::DeleteSel { leaf } => {
+            Action::CopySel { leaf } | Action::CutSel { leaf } | Action::DeleteSel { leaf }
+            | Action::ShowPropertiesSelected { leaf } => {
                 paths.extend(crate::cloud::path::selection_cloud_action_paths(
                     action, &self.selected_paths(*leaf)));
             }
@@ -3017,10 +3810,10 @@ impl App {
     }
 
     fn start_load(&mut self, leaf: u64, idx: usize) {
-        let (tab_id, path, hidden) = {
+        let (tab_id, path, hidden, system) = {
             let Some(p) = self.tree.pane(leaf) else { return; };
             let Some(t) = p.tabs.get(idx) else { return; };
-            (t.id, t.path.clone(), t.show_hidden)
+            (t.id, t.path.clone(), t.show_hidden, t.show_system)
         };
         if crate::cloud::path::malformed_cloud_namespace(&path) {
             self.ops.push_msg(crate::cloud::path::CLOUD_LOCAL_OPERATION_MESSAGE.into(), true);
@@ -3056,9 +3849,11 @@ impl App {
             crate::procman::refresh(true);
             crate::sysmon::refresh(true);
             crate::sysservices::refresh(true);
+            crate::sysconnections::refresh(true);
+            crate::taskhistory::sample();
             return;
         }
-        let gen = self.enums.start(tab_id, path.clone(), hidden);
+        let gen = self.enums.start(tab_id, path.clone(), hidden, system);
         if let Some(t) = self.tree.pane_mut(leaf).and_then(|p| p.tabs.get_mut(idx)) {
             t.view.begin_load(gen);
             t.view.path = path.clone();
@@ -3539,9 +4334,213 @@ impl App {
         crate::loader::index_push_settings(&pairs);
     }
 
+    /// 把「已删除文件恢复」插件设置即时下发给 DLL。
+    fn sync_recovery_plugin(&self) {
+        if !crate::loader::recovery_available() { return; }
+        let pairs: Vec<(String, String)> = self.plugin_registry.all_manifests().iter()
+            .find(|m| m.id == "zenfile.recovery")
+            .map(|m| m.settings.iter()
+                 .map(|x| (x.key.clone(), x.value.clone())).collect())
+            .unwrap_or_default();
+        crate::loader::recovery_push_settings(&pairs);
+    }
+
     fn refresh_index_status(&mut self) {
-        if let Some(v) = crate::loader::index_status() { self.index_status = v; }
+        // 状态字符串变了（尤其 scanning→ready）就必须重取子项统计，否则列表里
+        // 的扫光永远变不成实心霓虹条；顺手清掉「已取过」标记强制刷一次。
+        let was_scanning = index_status_state(&self.index_status) == "scanning";
+        let Some(v) = crate::loader::index_status() else { return };
+        // 插件本帧拿不到锁（`state:"busy"`）—— 「暂时不知道」不是「变了」：
+        //   * 不覆盖 `self.index_status`，界面保持上一帧的状态卡文案与霓虹条；
+        //   * 不动 `index_status_at`，下一帧（16 ms 后）立刻重试，而不是再等
+        //     500 ms；也不会触发下面的 `index_dir_seen.clear()` —— 那一清
+        //     会让整页霓虹条重新长一遍，也就是肉眼可见的闪烁。
+        if !merge_index_status(&mut self.index_status, &v) { return; }
         self.index_status_at = Instant::now();
+        if (index_status_state(&self.index_status) == "scanning") != was_scanning {
+            self.index_dir_seen.clear();
+            self.index_dir_stats_at = Instant::now() - Duration::from_secs(10);
+        }
+    }
+
+    /// 当前标签所在目录；虚拟页（本机 / 回收站 / 阅读器 / 压缩包 …）返回 None。
+    fn active_index_dir(&self) -> Option<PathBuf> {
+        let path = self.tree.pane(self.active_leaf).map(|p| p.tab().path.clone())?;
+        if is_virtual(&path) { None } else { Some(path) }
+    }
+
+    /// 取一个目录的子项统计。ABI 缺符号 / 调用失败返回 false（调用方据此
+    /// 保持旧画法）。写入的是有界 LRU 缓存：最多 `INDEX_DIR_CACHE_MAX` 个目录、
+    /// 总估算占用 ≤ `INDEX_DIR_CACHE_BYTES`。
+    ///
+    /// 插件报 `state:"busy"`（本帧拿不到 `db` 读锁）时同样返回 false，且
+    /// **不覆盖已有数据**：
+    ///   * 这个目录之前取到过 —— 整条缓存原封不动，霓虹条 / 扫光都不动；
+    ///   * 从没取到过 —— 塞一条「索引中」（`missing_state = 1`）占位，
+    ///     列表画扫光。关键是不能让 `missing_state` 落成 2（未收录）：
+    ///     「暂时不知道」被画成「这个文件没被索引」正是之前闪烁的根源。
+    fn fetch_index_dir_stats(&mut self, dir: &Path) -> bool {
+        if !crate::loader::index_dir_stats_available() { return false; }
+        let Some(js) = crate::loader::index_dir_stats(&dir.to_string_lossy()) else {
+            return false;
+        };
+        if index_is_busy(&js) {
+            // 有真数据就完全保持上一帧（霓虹条、体积条都不动）；没数据才占位。
+            if let Some(mut stats) = busy_placeholder(self.index_dir_stats.get(dir)) {
+                self.index_dir_used = self.index_dir_used.wrapping_add(1);
+                stats.used = self.index_dir_used;
+                stats.children = empty_index_children();
+                self.index_dir_stats.insert(dir.to_path_buf(), stats);
+                trim_index_dir_cache(&mut self.index_dir_stats);
+                // 让补取通道接手（`pick_index_dir_retry` 仍按 400 ms 节流，
+                // 所以这不会变成逐帧跨 FFI）。
+                self.index_dir_retry.remove(dir);
+            }
+            // 让「扫描进行中每 ~700 ms 重取一次」的闸门立刻到期，尽快重试。
+            self.index_dir_stats_at =
+                Instant::now() - Duration::from_millis(INDEX_DIR_REFRESH_MS + 1);
+            return false;
+        }
+        let mut stats = parse_index_dir_stats(&js);
+        self.index_dir_used = self.index_dir_used.wrapping_add(1);
+        stats.used = self.index_dir_used;
+        self.index_dir_stats.insert(dir.to_path_buf(), stats);
+        // 有界：逛过的目录再多也只留最近用过的 8 个、且总估算字节不超过
+        // `INDEX_DIR_CACHE_BYTES`，绝不随目录数 / 目录大小增长。
+        trim_index_dir_cache(&mut self.index_dir_stats);
+        self.index_dir_stats_at = Instant::now();
+        true
+    }
+
+    /// 目录列表有推进时调用（`enums.pump` / `reindex_dirty` 之后）。只有
+    /// 「某个标签的枚举刚完成」「换了目录」或「扫描进行中且距上次 ≥~700ms」
+    /// 才跨 FFI —— 逐帧调用会把绘制线程拖死。
+    fn refresh_index_dir_stats(&mut self) {
+        // 索引未启用 / ABI 缺符号：完全不做，列表保持旧的纯文件大小条。
+        if !self.index_plugin_enabled() { return; }
+        if !crate::loader::index_dir_stats_available() { return; }
+        let mut want: Vec<(u64, PathBuf, usize)> = Vec::new();
+        let mut live: HashSet<u64> = HashSet::new();
+        let mut leaves = Vec::new();
+        self.tree.leaf_ids(&mut leaves);
+        for leaf in leaves {
+            let Some(pane) = self.tree.pane(leaf) else { continue };
+            for tab in pane.tabs.iter() {
+                // 只取「枚举已经结束」的真实目录：虚拟页没有文件系统子项。
+                if !tab.view.complete || is_virtual(&tab.path) { continue; }
+                live.insert(tab.id);
+                // 常见情况（已经取过、条目数没变）不克隆路径，逐帧零分配。
+                let fresh = self.index_dir_seen.get(&tab.id)
+                    .map(|(p, n)| *n == tab.view.entries.len() && *p == tab.path)
+                    .unwrap_or(false);
+                if !fresh {
+                    want.push((tab.id, tab.path.clone(), tab.view.entries.len()));
+                }
+            }
+        }
+        // 关掉 / 换掉的标签不再需要「已取过」标记。
+        self.index_dir_seen.retain(|id, _| live.contains(id));
+        // 一帧最多取两个目录：切标签只是偶尔的事，一次打太多 FFI 会掉帧。
+        want.truncate(2);
+        let mut fetched = 0usize;
+        for (tab_id, dir, len) in want {
+            // 无论取没取到都记下「已处理」，否则 ABI 异常时会逐帧重试。
+            self.fetch_index_dir_stats(&dir);
+            self.index_dir_seen.insert(tab_id, (dir, len));
+            fetched += 1;
+        }
+        // 扫描进行中：当前可见目录最多每 ~700ms 重取一次，扫光才能及时变成
+        // 实心霓虹条；扫描一停就不再取（状态变化由 refresh_index_status 触发）。
+        if index_status_state(&self.index_status) == "scanning"
+            && self.index_dir_stats_at.elapsed() >= Duration::from_millis(INDEX_DIR_REFRESH_MS)
+        {
+            if let Some(dir) = self.active_index_dir() {
+                self.fetch_index_dir_stats(&dir);
+                fetched += 1;
+            }
+        }
+        // 缓存被**淘汰**（条数上限 / 字节预算）后，`index_dir_seen` 仍认为这个
+        // 标签「已取过」，于是列表会一直「没有数据」（霓虹条 / 扫光消失），直到
+        // 用户换目录。这里补一次：每帧最多一个 FFI、同一目录 400 ms 内最多一次，
+        // 且只在本次没有别的取数动作时才发起（见 `pick_index_dir_retry`）。
+        // 候选只取**各栏当前正在显示的目录**（`pane.tab()`）：背景标签的目录
+        // 不值得占用这个额度，切过去时主循环自然会取。
+        if fetched == 0 {
+            let mut owed: Vec<PathBuf> = Vec::new();
+            let mut leaves = Vec::new();
+            self.tree.leaf_ids(&mut leaves);
+            for leaf in leaves {
+                let Some(pane) = self.tree.pane(leaf) else { continue };
+                let tab = pane.tab();
+                if !tab.view.complete || is_virtual(&tab.path) { continue; }
+                // 「欠着数据」= 没有条目，或者只有一条 busy 占位（插件上次
+                // 拿不到锁）。真数据（`busy == false`）一律跳过。
+                if self.index_dir_stats.get(&tab.path).map_or(false, |s| !s.busy) {
+                    continue;
+                }
+                owed.push(tab.path.clone());
+            }
+            // 只留前两个候选：真正的「每帧最多一个」由 `pick_index_dir_retry`
+            // 保证，这里只是别为了一屏窗格克隆一串路径。
+            owed.truncate(2);
+            let now = Instant::now();
+            if let Some(dir) = pick_index_dir_retry(&owed, &mut self.index_dir_retry, now) {
+                self.fetch_index_dir_stats(&dir);
+            }
+        }
+    }
+
+    /// 每帧原地重建「标签 id → 该标签当前目录的索引快照」。
+    ///
+    /// `Draw` 里的列表按**栏位自己的** `tab.id` 取表，分屏两栏才不会互相拿到
+    /// 对面目录的名字表。原地 `clear` + `insert` 复用 HashMap 容量；每个值只是
+    /// `Arc` 引用计数克隆 + 两个小字段，所以重建成本是「标签数」级、零堆分配。
+    fn rebuild_index_pane_view(&mut self) {
+        let mut leaves = Vec::new();
+        self.tree.leaf_ids(&mut leaves);
+        self.index_pane_view.clear();
+        for leaf in leaves {
+            let Some(pane) = self.tree.pane(leaf) else { continue };
+            // 只铺**这一栏正在显示的那个标签**：绘制时用的就是 `pane.tab()`
+            // 的 id，背景标签这一帧根本不会被画（切过去时下一帧自然就铺上）。
+            let tab = pane.tab();
+            // 虚拟页（本机 / 回收站 / 阅读器 / 压缩包 …）没有文件系统子项。
+            if is_virtual(&tab.path) { continue; }
+            // 缺数据时按「未收录」：画法与「没有索引数据」一致，等补取
+            // 成功再变成真数据，中途不会闪成别的状态。
+            let stats = index_pane_entry(self.index_dir_stats.get(&tab.path));
+            self.index_pane_view.insert(tab.id, stats);
+        }
+    }
+
+    /// 状态栏「该目录条目过多，索引状态只覆盖前 N 项」提示。
+    ///
+    /// 返回**这一帧是否仍然截断**，`Draw` 拿它当 `anim::fade` 的目标：成立时
+    /// 淡入，取消后淡出。文本本身在取消后再留 `INDEX_TRUNC_LINGER_MS`，否则
+    /// 淡出走不完就会被清成空串。
+    fn poll_index_trunc_note(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(text) = self.index_trunc_note_now() {
+            self.index_trunc_note = text;
+            self.index_trunc_at = now;
+            return true;
+        }
+        if now.saturating_duration_since(self.index_trunc_at)
+            >= Duration::from_millis(INDEX_TRUNC_LINGER_MS)
+        {
+            self.index_trunc_note.clear();
+        }
+        false
+    }
+
+    /// 当前可见目录被插件截断时的那句提示（`None` = 不需要提示）。
+    fn index_trunc_note_now(&self) -> Option<String> {
+        if !self.index_plugin_enabled() { return None; }
+        let dir = self.active_index_dir()?;
+        let stats = self.index_dir_stats.get(&dir)?;
+        // 空表 + 截断标记没有信息量（连「前几项」都数不出来）。
+        if !stats.truncated || stats.children.is_empty() { return None; }
+        Some(format!("索引状态只覆盖该目录前 {} 项", stats.children.len()))
     }
 
     /// 启动：读回持久化的插件设置，加载快照，并按 auto_rebuild 后台重建。
@@ -3565,6 +4564,10 @@ impl App {
             .map(|d| d.as_millis() as u64).unwrap_or(0);
         let stale = interval > 0 && now.saturating_sub(built_ms) > interval * 60_000;
         let auto = self.plugin_str("zenfile.index", "auto_rebuild", "1") != "0";
+        // 启动重建只看 `auto_rebuild`，**不**套空闲/时间段两道门：冷启动时索引进
+        // 内存是「补齐缺失的快照」，不是用户正在用电脑时的后台重扫。启动之后
+        // 周期性的后台重建一律由 `tick_index` 的三道门（周期 / 空闲 / 时间段）
+        // 共同把关。
         if auto && (loaded <= 0 || stale) {
             let _ = crate::loader::index_rebuild();
             self.index_build_at = Instant::now();
@@ -3586,20 +4589,483 @@ impl App {
                 let leaf = self.active_leaf;
                 self.spawn_recursive(leaf);
             }
-        } else if !crate::loader::index_status()
-            .map(|s| s.contains("\"state\":\"ready\"")).unwrap_or(false)
-        {
-            let _ = crate::loader::index_load();
+            // 停用期间门控参数可能被改过（重置默认、重新加载设置）；把签名清空，
+            // 重新启用时必然按「参数刚变」处理，空闲起点从那一刻重新计时。
+            self.index_gate_sig = None;
+        } else {
+            // 插件重新加载（`reload_plugins` 会走到这里）可能带来一份新读出的
+            // 门控设置，也可能是「禁用 → 启用」这条边；两种情况都把空闲起点
+            // 重置到现在，否则旧时间戳会让下一帧立刻通过空闲门 → 立刻全盘重建。
+            self.reset_index_idle();
+            // `state:"busy"`（插件本帧拿不到锁）**不是**「没就绪」：这时去
+            // `index_load()` 会在 UI 线程上白读一遍 26 MB 快照，还可能把刚清空
+            // 掉的索引又装回来。拿不准就跳过，下一次 `refresh_index_status`
+            // 拿到真实状态后再说。
+            if let Some(s) = crate::loader::index_status() {
+                if !index_is_busy(&s) && !s.contains("\"state\":\"ready\"") {
+                    let _ = crate::loader::index_load();
+                }
+            }
         }
         self.refresh_index_status();
     }
 
+    /// 设置页「索引」分区里那些**只有宿主能做**的按钮。
+    ///
+    /// UI 通过 `Action::SetPluginSetting { plugin: "zenfile.index",
+    /// key: "__index/<op>" }` 发命令（见 `apply_one` 里的前缀拦截）。
+    /// * `add_root_dir` / `add_root_file`：**非阻塞**拉起 `filepicker` 选择器，
+    ///   选中后追加进 `roots`（见 `start_index_pick`）；
+    /// * `cancel`：停止后台扫描（索引表仍在，搜索照常可用）；
+    /// * `release`：停止扫描并释放常驻的索引表 / 全盘模式。
+    ///
+    /// 手动按钮不受任何自动重建门控限制——用户点了就执行。
+    fn index_command(&mut self, op: &str, _value: &str) {
+        match op {
+            "add_root_dir" => self.start_index_pick(true),
+            "add_root_file" => self.start_index_pick(false),
+            "cancel" => {
+                crate::loader::index_cancel();
+                self.refresh_index_status();
+            }
+            "release" => {
+                crate::loader::index_cancel();
+                crate::loader::index_release();
+                if self.index_mode {
+                    self.index_mode = false;
+                    let leaf = self.active_leaf;
+                    self.spawn_recursive(leaf);
+                }
+                self.refresh_index_status();
+            }
+            _ => {}
+        }
+    }
+
+    /// 把一条路径追加进 `roots`（插件按 `;` 拆分，单个文件也算一个根）。
+    /// 返回 true 表示确实新增并触发了重建；false = 已经在范围里。
+    fn index_push_root(&mut self, path: &Path) -> bool {
+        let current = self.plugin_str("zenfile.index", "roots", "");
+        let add = path.display().to_string();
+        let Some(next) = push_root_unique(&current, &add) else { return false };
+        self.index_write_roots(&next);
+        true
+    }
+
+    /// 写一条索引页的页内提示（不弹阻塞框）。
+    fn index_note(&mut self, text: impl Into<String>, ok: bool) {
+        self.index_notice = Some((text.into(), Instant::now(), ok));
+    }
+
+    // -----------------------------------------------------------------------
+    // 索引页的两个「点了就卡死」缺陷（真机验证抓到）→ 全改成后台线程 + 每帧轮询
+    // -----------------------------------------------------------------------
+
+    /// 发起一次**非阻塞**选择器请求（索引页「添加文件夹 / 添加文件」）。
+    ///
+    /// 根因回顾：旧代码在这里同步调 `pick_sync`，它是一个
+    /// `while … sleep(40ms)` 的轮询循环（最长 600 s），跑在 `App::update`
+    /// 里 → winit 消息循环停摆 → 主窗口「(未响应)」，而被这个僵死前台窗口
+    /// 拉起来的独立选择器进程也拿不到输入焦点，两个窗口一起死。
+    ///
+    /// 现在：`pick_async` 只在工作线程里等，UI 立刻返回。
+    fn start_index_pick(&mut self, folder: bool) {
+        // 已经有一个选择器在等结果：不叠加（第二次点击直接忽略）。
+        if self.index_pick.is_some() { return; }
+        let title = if folder {
+            "选择要加入索引范围的文件夹"
+        } else {
+            "选择要加入索引范围的文件"
+        };
+        match crate::filepicker::pick_async(None, &[], title, folder) {
+            Some(job) => {
+                self.index_pick = Some(IndexPick { folder, job, at: Instant::now() });
+                // 新请求开始：清掉上一次的结果提示，避免新旧提示并排闪。
+                self.index_notice = None;
+            }
+            None => self.index_note("选择器无法启动（找不到 ZenFile.exe）", false),
+        }
+    }
+
+    /// 发起一次**非阻塞**清空（索引页「清空索引」）。
+    ///
+    /// 根因回顾：旧代码在 `App::update` 里同步调 `loader::index_clear()`，
+    /// 插件侧 `clear()` 要拿 `db` 写锁（并释放整份旧索引）、删快照文件、
+    /// 再拿 `prog` 锁；任一处等待都直接停住 UI 线程，而且没有任何超时或反馈。
+    /// 现在工作线程去做，UI 只显示「正在清空…」（带动效），结果经 mpsc 回投。
+    ///
+    /// 回读判定（`index_clear_verdict`）在工作线程里做，所以插件刚清空完、
+    /// 正好有人占着锁而回报 `state:"busy"` 时，可以在这里**短暂重试**：
+    /// busy 不是结论，不能因为它就报「清空失败」吓用户。
+    fn start_index_clear(&mut self) {
+        // 已经在清空：不叠加（按钮同时会被置灰，这里是第二道保险）。
+        if self.index_clear.is_some() { return; }
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let spawned = std::thread::Builder::new()
+            .name("zenfile-index-clear".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                crate::loader::index_clear();
+                // 回读一次状态：清空后条目数必须为 0，才算真的生效。
+                // 插件报 busy（本帧拿不到锁）时重试，最多约 2 s —— 这里在
+                // 工作线程上，阻塞一会儿不影响 UI。
+                let mut ok = false;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match crate::loader::index_status() {
+                        Some(s) if index_is_busy(&s) => {
+                            if Instant::now() >= deadline { break; }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        other => {
+                            ok = index_clear_verdict(other.as_deref());
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(ok);
+            });
+        match spawned {
+            Ok(_) => {
+                self.index_clear = Some((Instant::now(), rx));
+                self.index_notice = None;
+            }
+            Err(_) => self.index_note("无法启动清空线程", false),
+        }
+    }
+
+    /// 每帧轮询两个后台会话（清空 / 选择器）并把结果**只应用一次**。
+    ///
+    /// 调用点在 `App::update` 的最前面：即使本帧因为别的原因提前 return，
+    /// 状态也不会滞留。全程 `try_recv`/`try_take`，不阻塞。
+    /// 收取 zenfile.recovery 后台插件任务结果；任何提前 return 前都要跑。
+    fn poll_recovery(&mut self, ctx: &Context) {
+        let Some(rx) = self.recovery_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok((op, json)) => {
+                self.recovery.scanning = false;
+                self.recovery_rx = None;
+                let v = serde_json::from_str::<serde_json::Value>(&json).ok();
+                if op == 0 {
+                    self.recovery.rows.clear();
+                    self.recovery.error.clear();
+                    if let Some(v) = v {
+                        self.recovery.scanned = v.get("scanned").and_then(|x| x.as_u64()).unwrap_or(0);
+                        self.recovery.truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                        self.recovery.error = v.get("error").and_then(|x| x.as_str())
+                            .unwrap_or("").to_owned();
+                        self.recovery.rows = v.get("rows").and_then(|x| x.as_array())
+                            .map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok())
+                                 .collect()).unwrap_or_default();
+                    }
+                    if self.recovery.error.is_empty() {
+                        self.recovery.notice = format!(
+                            "只读扫描完成：{} 条可恢复记录{}",
+                            self.recovery.rows.len(),
+                            if self.recovery.truncated { "（已到上限，缩小范围可看全）" } else { "" });
+                    } else {
+                        self.recovery.notice.clear();
+                    }
+                } else {
+                    let ok = v.as_ref().and_then(|x| x.get("ok")).and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    if ok {
+                        let path = v.as_ref().and_then(|x| x.get("path"))
+                            .and_then(|x| x.as_str()).unwrap_or("");
+                        let bytes = v.as_ref().and_then(|x| x.get("bytes"))
+                            .and_then(|x| x.as_u64()).unwrap_or(0);
+                        self.recovery.notice = format!(
+                            "已恢复 {bytes} 字节 → {path}（原位置与卷均未改动）");
+                    } else {
+                        let e = v.as_ref().and_then(|x| x.get("error"))
+                            .and_then(|x| x.as_str()).unwrap_or("插件没有返回结果");
+                        self.recovery.notice = format!("恢复失败：{e}");
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.recovery.scanning = false;
+                self.recovery_rx = None;
+                self.recovery.notice = "恢复插件线程已退出，请重试".into();
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn poll_index_ops(&mut self, ctx: &Context) {
+        let mut repaint = false;
+
+        // ① 清空索引 -------------------------------------------------------
+        let mut clear_done: Option<bool> = None;
+        let mut clear_late = false;
+        if let Some((at, rx)) = self.index_clear.as_ref() {
+            match rx.try_recv() {
+                Ok(ok) => clear_done = Some(ok),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if at.elapsed() >= INDEX_CLEAR_UI_TIMEOUT { clear_late = true; }
+                    else { repaint = true; }   // 让「正在清空…」的扫光动起来
+                }
+                // 工作线程没投递就没了：按失败处理，界面必须回到可用状态。
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => clear_done = Some(false),
+            }
+        }
+        if clear_late {
+            self.index_clear = None;
+            self.index_note("清空超时：索引组件没有响应（已放弃等待）", false);
+            repaint = true;
+        }
+        if let Some(ok) = clear_done {
+            self.index_clear = None;
+            self.refresh_index_status();
+            if self.index_mode {
+                let leaf = self.active_leaf;
+                self.spawn_recursive(leaf);
+            }
+            self.index_note(
+                if ok { "索引已清空（内存索引与磁盘快照都已删除）" }
+                else { "清空已完成，但索引仍报告有条目（可用「立即重建」重来）" },
+                ok);
+            repaint = true;
+        }
+
+        // ② 添加索引范围的选择器 -------------------------------------------
+        let mut pick_done: Option<(bool, Option<Vec<PathBuf>>)> = None;
+        let mut pick_late = false;
+        if let Some(pick) = self.index_pick.as_mut() {
+            match pick.job.try_take() {
+                Some(res) => pick_done = Some((pick.folder, res)),
+                None => {
+                    if pick.at.elapsed() >= INDEX_PICK_UI_TIMEOUT { pick_late = true; }
+                    else { repaint = true; }   // 「等待选择…」的三点跳动
+                }
+            }
+        }
+        if pick_late {
+            self.index_pick = None;
+            self.index_note("选择器没有返回结果（已放弃等待）", false);
+            repaint = true;
+        }
+        if let Some((folder, res)) = pick_done {
+            // 先丢弃会话句柄：同一份结果绝不会在下一帧被应用第二次。
+            self.index_pick = None;
+            match res {
+                Some(paths) if !paths.is_empty() => {
+                    let mut added = 0usize;
+                    let mut first = String::new();
+                    for path in &paths {
+                        if self.index_push_root(path) {
+                            added += 1;
+                            if first.is_empty() {
+                                first = path.display().to_string();
+                            }
+                        }
+                    }
+                    if added == 0 {
+                        self.index_note(format!(
+                            "已在索引范围内：{}", paths[0].display()), false);
+                    } else {
+                        self.index_note(format!(
+                            "已加入索引范围（{added} 项，正在重建）：{first}"), true);
+                    }
+                }
+                _ => {
+                    self.index_note(
+                        if folder { "已取消选择文件夹" } else { "已取消选择文件" },
+                        false);
+                }
+            }
+            repaint = true;
+        }
+
+        if repaint { ctx.request_repaint(); }
+    }
+
+    /// 把两个后台会话的状态打包给 UI（只读快照，UI 不持有任何锁）。
+    fn index_ops_snapshot(&self) -> crate::ui::IndexOps {
+        crate::ui::IndexOps {
+            clearing: self.index_clear.is_some(),
+            clearing_secs: self.index_clear.as_ref()
+                .map(|(at, _)| at.elapsed().as_secs_f32()).unwrap_or(0.0),
+            picking: self.index_pick.is_some(),
+            picking_secs: self.index_pick.as_ref()
+                .map(|p| p.at.elapsed().as_secs_f32()).unwrap_or(0.0),
+            picking_folder: self.index_pick.as_ref().map(|p| p.folder).unwrap_or(true),
+            notice: self.index_notice.as_ref()
+                .map(|(s, at, ok)| (s.clone(), at.elapsed().as_secs_f32(), *ok)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 另两处「点浏览就冻死主窗口」的旧调用点：打开方式浏览 / 自定义背景
+    // -----------------------------------------------------------------------
+
+    /// 发起一次**非阻塞**选择器请求（打开方式浏览 / 自定义背景）。
+    ///
+    /// 根因与索引页那两个按钮完全同源：旧代码在 `Action` 分支里同步调
+    /// `pick_sync`（`while … sleep(40ms)` 轮询结果文件，最长 600 s），于是
+    /// `App::update` 不返回、winit 消息循环停摆，主窗口「(未响应)」；而被这个
+    /// 僵死前台窗口拉起来的独立选择器进程又拿不到输入焦点，两个窗口一起死。
+    /// 现在只 `pick_async` 起工作线程，UI 立刻返回，结果由 `poll_ui_picks` 取。
+    fn start_ui_pick(&mut self, slot: PickSlot) {
+        // 同一路已经在等：直接忽略这次点击（不叠加、不排队、不重置计时）。
+        if !self.picks.accepting(slot) { return; }
+        let (exts, title): (&[&str], &str) = match slot {
+            PickSlot::OpenWith => (
+                &["exe", "com", "bat", "cmd", "lnk"], "选择打开方式"),
+            PickSlot::Background => (
+                &["png", "jpg", "jpeg", "bmp", "webp", "gif",
+                  "mp4", "mkv", "avi", "mov", "wmv", "webm"],
+                "选择背景图片或视频"),
+        };
+        match crate::filepicker::pick_async(None, exts, title, false) {
+            Some(job) => {
+                self.picks.install(slot, job);
+                self.dirty = true;
+            }
+            None => self.picks.note(slot, "选择器无法启动（找不到 ZenFile.exe）", false),
+        }
+    }
+
+    /// 每帧轮询两处非阻塞选择器，并把结果**只落地一次**。
+    ///
+    /// 与 `poll_index_ops` 同构：`try_take()` 绝不阻塞；拿到结果的当帧就把槽位
+    /// `take()` 掉（清空），所以同一份结果不可能被应用两次。重绘也只在动效
+    /// 期间请求：呼吸点（等待中）与提示的淡入淡出。
+    fn poll_ui_picks(&mut self, ctx: &Context) {
+        let mut repaint = false;
+        let mut animating = false;
+        for slot in [PickSlot::OpenWith, PickSlot::Background] {
+            let step = match self.picks.slot_mut(slot).as_mut() {
+                Some(w) => pick_step(w.job.try_take(), w.at.elapsed()),
+                None => continue,
+            };
+            match step {
+                // 还在等：只让「等待选择…」的呼吸点继续动，不阻塞任何东西。
+                PickStep::Pending => animating = true,
+                PickStep::Timeout => {
+                    self.picks.take(slot);
+                    self.picks.note(slot, "选择器没有响应（已放弃等待，可重试）", false);
+                    repaint = true;
+                }
+                PickStep::Got(found) => {
+                    // 先把槽位清空，再落地结果：即使落地逻辑出错也不会重复应用。
+                    self.picks.take(slot);
+                    match slot {
+                        PickSlot::OpenWith => self.finish_openwith_pick(found),
+                        PickSlot::Background => self.finish_background_pick(found),
+                    }
+                    repaint = true;
+                }
+            }
+        }
+        // 提示还在展示期（含 3.2→4.0 s 的淡出）也要继续请帧，静默后彻底安静。
+        if self.picks.notice_live(PickSlot::OpenWith) || self.picks.notice_live(PickSlot::Background) {
+            animating = true;
+        }
+        if animating { ctx.request_repaint_after(Duration::from_millis(33)); }
+        if repaint { ctx.request_repaint(); }
+    }
+
+    /// 「打开方式 → 在这台电脑上选择其它应用…」的结果落地。
+    ///
+    /// 与原同步逻辑一致：把选中的应用插到候选最前并选中（`add_choice` 自己处理
+    /// 同名去重）。对话框如果在等待期间被关掉了，就没有可加的候选，安静丢弃
+    /// —— 这是用户自己关的窗，不需要再提示。
+    fn finish_openwith_pick(&mut self, found: Option<Vec<PathBuf>>) {
+        let Some((exe, name)) = openwith_pick_choice(found) else {
+            self.picks.note(PickSlot::OpenWith, "已取消选择", false);
+            return;
+        };
+        let choice = crate::openwith::AppChoice {
+            name: name.clone(),
+            exe,
+            icon: crate::coloricons::ColorIcon::App,
+            recommended: false,
+        };
+        if let Some(d) = self.open_with.as_mut() {
+            d.add_choice(choice);
+            self.picks.note(PickSlot::OpenWith, format!("已加入候选应用：{name}"), true);
+            self.dirty = true;
+        }
+    }
+
+    /// 「自定义背景 → 选择图片 / 视频…」的结果落地（只接受存在且是文件的路径）。
+    fn finish_background_pick(&mut self, found: Option<Vec<PathBuf>>) {
+        let (path, text, ok) = background_pick_outcome(found);
+        if let Some(p) = path {
+            self.background = Some(p);
+            self.dirty = true;
+        }
+        self.picks.note(PickSlot::Background, text, ok);
+    }
+
+    /// 两处选择器的只读快照（UI 不持有句柄，也不加锁）。
+    fn ui_picks_snapshot(&self) -> crate::ui::PickUi {
+        fn notice(n: Option<&(String, Instant, bool)>) -> Option<(String, f32, bool)> {
+            n.map(|(s, at, ok)| (s.clone(), at.elapsed().as_secs_f32(), *ok))
+        }
+        crate::ui::PickUi {
+            openwith_picking: !self.picks.accepting(PickSlot::OpenWith),
+            openwith_secs: self.picks.waiting_secs(PickSlot::OpenWith).unwrap_or(0.0),
+            openwith_notice: notice(self.picks.notice(PickSlot::OpenWith)),
+            background_picking: !self.picks.accepting(PickSlot::Background),
+            background_secs: self.picks.waiting_secs(PickSlot::Background).unwrap_or(0.0),
+            background_notice: notice(self.picks.notice(PickSlot::Background)),
+        }
+    }
+
+    /// 写入 `roots` 并立刻重建：范围变了还等周期门到点才扫，用户会以为设置没生效。
+    fn index_write_roots(&mut self, roots: &str) {
+        if self.plugin_str("zenfile.index", "roots", "") == roots { return; }
+        crate::loader::index_set("roots", roots);
+        PluginHost::set_setting(
+            &mut self.plugin_registry, "zenfile.index", "roots", roots);
+        let _ = crate::loader::index_rebuild();
+        self.index_build_at = Instant::now();
+        self.refresh_index_status();
+    }
+
     /// 每帧节流状态刷新 + 按间隔自动重建。
+    ///
+    /// 自动重建要同时过**三道门**（见 `index_auto_due`）：周期门（`auto_rebuild`
+    /// + `rebuild_interval_min`）、空闲门（`auto_idle` + `idle_minutes`）、时间段
+    /// 门（`auto_schedule` + `schedule_start..schedule_end`）。三者的关系是
+    /// **与**：全部满足才触发，任一条不满足就整轮跳过（不累计「欠下的重建」，
+    /// 否则从休眠/全屏会议回来会立刻连扫好几次）。此外还要求：插件与 DLL 都在、
+    /// DLL 报的 `enabled` 与 `auto_rebuild` 都开着、当前没有扫描在跑。
+    ///
+    /// 空闲门的起点是 `max(index_last_input, index_gate_at)`：**本窗口**最后一次
+    /// 键鼠输入，或门控参数最后一次被改动，取较晚的一个（见 `index_idle_origin`）。
+    /// 门控参数一改就把起点抬到当前时刻，所以「刚打开开关就立刻全盘重建」不可能
+    /// 发生；一直有输入时也不会误判为空闲。
+    ///
+    /// 设置页的「立即重建」按钮走 `Action::RebuildIndex`，**不经过这里**，因此
+    /// 手动重建永远不受任何门控限制。
     fn tick_index(&mut self, ctx: &Context) {
         // 插件在设置页关掉之后必须彻底停摆：不再轮询状态、不再按间隔重建
         // 索引，否则「关闭索引」对内存/CPU 没有任何效果。
         if !self.index_plugin_enabled() { return; }
         if !crate::loader::index_available() { return; }
+        // 空闲门的数据源：只有真正发生了本窗口键鼠事件才推进计时。
+        if frame_has_user_input(ctx.input(|i| InputProbe {
+            events: i.events.len(),
+            pointer_delta: i.pointer.delta(),
+            pointer_down: i.pointer.any_down(),
+        })) {
+            self.index_last_input = Instant::now();
+        }
+        // 门控参数刚被改过（含本轮第一次看到这个签名）：空闲起点直接抬到此刻。
+        // 参数一变，空闲计时从 0 重新开始，所以「刚打开开关 / 刚把 idle_minutes
+        // 改小」之后的第一次 tick 一定不会通过空闲门。
+        let sig = self.index_gate_signature();
+        if sig.changed_from(self.index_gate_sig) {
+            self.index_gate_sig = Some(sig);
+            self.index_gate_at = Instant::now();
+        }
         if self.index_status_at.elapsed() >= Duration::from_millis(500) {
             self.refresh_index_status();
         }
@@ -3611,14 +5077,47 @@ impl App {
                     v["enabled"].as_bool().unwrap_or(false),
                     v["auto_rebuild"].as_bool().unwrap_or(false),
                 )).unwrap_or((false, 0, false, false));
-        if enabled && auto && !running && interval > 0
-            && self.index_build_at.elapsed() >= Duration::from_secs(interval * 60)
-        {
+        // 三道门各自求值再汇总：分开写是为了让「为什么这轮没扫」一眼可读。
+        let interval_due = interval_gate_open(interval, self.index_build_at.elapsed());
+        // 空闲起点 = max(最后一次本窗口键鼠输入, 门控参数最后一次被改动)。
+        let idle_ok = idle_gate_open(
+            sig.auto_idle,
+            index_idle_origin(self.index_last_input, self.index_gate_at).elapsed(),
+            sig.idle_minutes,
+            self.ops.is_busy(),
+        );
+        let window_ok =
+            schedule_window_open(sig.auto_schedule, sig.start, sig.end, local_minute_of_day());
+        if index_auto_due(enabled && auto, running, interval_due, idle_ok, window_ok) {
             let _ = crate::loader::index_rebuild();
             self.index_build_at = Instant::now();
             self.refresh_index_status();
         }
         if running { ctx.request_repaint_after(Duration::from_millis(120)); }
+    }
+
+    /// 当前门控参数签名（空闲门 + 时间段门的全部输入，一次读全）。
+    fn index_gate_signature(&self) -> IndexGateSig {
+        IndexGateSig {
+            auto_idle: self.plugin_str("zenfile.index", "auto_idle", "1") != "0",
+            idle_minutes: self.plugin_str("zenfile.index", "idle_minutes", "5")
+                .parse().unwrap_or(5),
+            auto_schedule: self.plugin_str("zenfile.index", "auto_schedule", "0") != "0",
+            start: parse_hhmm(&self.plugin_str("zenfile.index", "schedule_start", "02:00")),
+            end: parse_hhmm(&self.plugin_str("zenfile.index", "schedule_end", "06:00")),
+        }
+    }
+
+    /// 把空闲门的起点重置到当前时刻。
+    ///
+    /// 调用点：索引从「禁用」变「启用」（`sync_index_plugin` / 设置写入分支）、
+    /// 门控参数被改动、插件重新加载之后。少了这一步，一个很旧的时间戳（甚至
+    /// 构造时的时间戳）会让空闲门在下一帧就通过 → 立刻自动全盘重建。
+    fn reset_index_idle(&mut self) {
+        self.index_gate_at = Instant::now();
+        // `None` 让下一帧的比较必然视为「参数变了」：先关再开这类参数值恰好
+        // 没变的操作也要重新计时。
+        self.index_gate_sig = None;
     }
 
     /// 把索引命中转成 Entry，复用已有的 recursive-results 通道与列表渲染。
@@ -3740,6 +5239,7 @@ impl App {
         for id in &self.plugin_disabled { reg.set_enabled(id, false); }
         self.plugin_registry = reg;
         self.sync_index_plugin();
+        self.sync_recovery_plugin();
     }
 
     /// 阅读器插件当前是否可用（已安装、已启用、DLL 能力存在）。
@@ -3909,12 +5409,11 @@ impl App {
         }
     }
 
-    /// Drop transient caches and return the working set when the shell goes
-    /// into the tray. All of these are rebuilt lazily on the next paint.
+    /// Drop transient caches and return the working set when the shell is hidden.
     /// Hide the shell and drop its transient child viewports. An immediate
     /// viewport is a separate top-level window, so hiding only the root would
     /// leave an orphan Properties / transfer window on the desktop.
-    fn hide_to_tray(&mut self, _ctx: &Context) {
+    fn hide_window(&mut self, _ctx: &Context) {
         self.properties.clear();
         self.properties_active = PathBuf::new();
         self.compact_path = PathBuf::new();
@@ -3925,20 +5424,14 @@ impl App {
         // staging flyout must be collapsed again when the tray restores it.
         self.stage_panel_open = false;
         self.press.stage_edit = false;
-        // Entering the tray always closes the popup. The row click emits
-        // CloseTrayMenu in the same batch, but the viewport patch can lag a
-        // frame and leave the menu parked open on the desktop.
-        self.tray_menu = None;
-        // Hiding the root with `Visible(false)` stops winit's RedrawRequested,
-        // which halts App::update and makes the themed egui tray popup
-        // impossible to paint. Park instead: keep the window visible for the
-        // render loop but fully transparent and out of the taskbar.
-        tray::park_shell();
+        // 关闭＝隐藏窗口、进程留在后台：不建托盘图标，窗口用 SW_HIDE
+        // 真正藏起来，不再保留任何可见或半透明窗口资源，也不占任务栏。
+        tray::hide_shell_hwnd(self.hwnd);
         self.suspended = true;
         self.suspend_cleanup();
     }
 
-    /// Real exit: X with close-to-tray off, Alt+F4, tray Quit, ForceQuit.
+    /// Real exit: 只有显式「退出」动作（菜单 / ForceQuit / --bench）才走到这里。
     ///
     /// The visible windows go away inside this frame — the close button must
     /// not sit on a fully painted window while the final save runs — and the
@@ -3950,6 +5443,8 @@ impl App {
         self.force_quit = true;
         tray::hide_shell_popups(self.hwnd);
         tray::hide_shell_hwnd(self.hwnd);
+        // 界面先走：窗口消失的同一帧把热窗子进程清掉，剩下的只有状态落盘。
+        crate::hotwindow::stop_hot();
         self.queue_final_save();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();
@@ -3971,11 +5466,12 @@ impl App {
         };
         self.state_generation = self.state_generation.wrapping_add(1);
         let generation = self.state_generation;
-        if let Err(error) = self
+        match self
             .state_writer
             .enqueue_with_options(snapshot, generation, merge_baseline, true)
         {
-            eprintln!("[ZenFile] failed to queue the exit state save: {error}");
+            Ok(ticket) => self.exit_ticket = Some(ticket),
+            Err(error) => eprintln!("[ZenFile] failed to queue the exit state save: {error}"),
         }
     }
 
@@ -4020,8 +5516,6 @@ impl App {
         if !in_settings { self.press.layout_selected = None; }
         if self.press.clear_primary {
             self.press.primary_origin = None;
-            self.press.primary_phys_origin = None;
-            self.press.resize_owns_press = false;
             self.press.clear_primary = false;
         }
         if self.press.clear_secondary {
@@ -4032,8 +5526,6 @@ impl App {
             // 快速点击可能在同一帧同时按下并松开；此时 egui 已清掉
             // press_origin，但 latest_pos 仍是这次点击的位置。
             self.press.primary_origin = origin.or(pos);
-            self.press.primary_phys_origin = Some(crate::native_drag::screen_cursor());
-            self.press.resize_owns_press = false;
             self.press.press_at = pos.map(|p| (p, time));
             // A NEW gesture always starts clean. Without this, a latch left
             // by a cancelled OLE drag could survive into the next drag and
@@ -4053,10 +5545,24 @@ impl App {
             // 保证与 egui 的 rect 同坐标系（外框换算会偏一圈，窗口移动更偏）。
             self.press.split_phys_origin = Some(crate::native_drag::screen_cursor());
         }
+        if pp {
+            self.press.primary_mods = ctx.input(|i| i.events.iter().find_map(|event| match *event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, modifiers, .. } => Some(modifiers),
+                _ => None,
+            }));
+        }
         if pr {
             self.press.clear_primary = true;
             self.press.prev_primary = self.press.last_primary;
             self.press.last_primary = pos.map(|p| (p, time));
+            self.press.prev_primary_mods = self.press.primary_mods;
+            // 连点手势：同一点上连续的松开只允许改变一次布局，后续松开退回
+            // 单击（见 ui::PressState::note_chain_release）。三击的第三下因此
+            // 不会再被当成新控件上的双击。
+            self.press.note_chain_release(pos, time);
+        } else {
+            self.press.chain_hot = false;
+            self.press.drop_expired_chain(time);
         }
         if sr { self.press.clear_secondary = true; }
         // 右键拖拽分屏的兜底：物理右键早就松了、却连松开事件都没收到
@@ -4143,10 +5649,13 @@ impl App {
             // is unique, so at most one command fires per released key.
             if !renaming {
                 for cmd in Cmd::ALL {
-                    if let Some(b) = self.shortcuts.get(*cmd) {
-                        if in_text && b.text_edit_conflict() { continue; }
-                        if b.released_in(&i.events) { v.push(cmd_action(*cmd, leaf, index)); }
+                    let mut matched = false;
+                    for binding in [self.shortcuts.get(*cmd), Shortcuts::additional(*cmd)]
+                        .into_iter().flatten() {
+                        if in_text && binding.text_edit_conflict() { continue; }
+                        if binding.released_in(&i.events) { matched = true; break; }
                     }
+                    if matched { v.push(cmd_action(*cmd, leaf, index)); }
                 }
             }
             if i.modifiers.ctrl && i.smooth_scroll_delta.y.abs() > 0.5 {
@@ -4313,13 +5822,15 @@ impl App {
             crate::procman::refresh(true);
             crate::sysmon::refresh(true);
             crate::sysservices::refresh(true);
+            crate::sysconnections::refresh(true);
+            crate::taskhistory::sample();
             self.finish_load(ctx, &path);
             ctx.request_repaint_after(Duration::from_millis(120));
             return;
         }
-        let Some((tab_id, hidden)) = self.tree.pane(leaf)
-            .map(|p| (p.tab().id, p.tab().show_hidden)) else { return; };
-        let gen = self.enums.start(tab_id, path.clone(), hidden);
+        let Some((tab_id, hidden, system)) = self.tree.pane(leaf)
+            .map(|p| { let t = p.tab(); (t.id, t.show_hidden, t.show_system) }) else { return; };
+        let gen = self.enums.start(tab_id, path.clone(), hidden, system);
         let cur_mode = self.tree.pane(leaf).map(|p| p.tab().view_mode);
         let remembered = self.dir_modes.get(&path).copied()
             .or(cur_mode).unwrap_or(self.default_view_mode);
@@ -5140,20 +6651,35 @@ impl App {
                 self.dirty = true;
             }
             Action::ReorderColumn { from, to } => {
-                let next = self.cfg.columns.clamped().move_column(from, to);
-                if next != self.cfg.columns { self.cfg.columns = next; self.dirty = true; }
+                let next = self.current_columns().move_column(from, to);
+                self.store_current_columns(next);
             }
             Action::ResizeColumn { id, width } => {
-                let next = self.cfg.columns.clamped().set_width(id, width);
-                if next != self.cfg.columns { self.cfg.columns = next; self.dirty = true; }
+                let next = self.current_columns().set_width(id, width);
+                self.store_current_columns(next);
             }
             Action::ToggleColumn(id) => {
-                let next = self.cfg.columns.clamped().toggle_column(id);
-                if next != self.cfg.columns { self.cfg.columns = next; self.dirty = true; }
+                let next = self.current_columns().toggle_column(id);
+                self.store_current_columns(next);
             }
             Action::ResetColumns => {
-                let default = ColumnConfig::default();
-                if default != self.cfg.columns { self.cfg.columns = default; self.dirty = true; }
+                if self.cfg.column_scope == 1 {
+                    if ColumnConfig::default() != self.cfg.columns {
+                        self.cfg.columns = ColumnConfig::default();
+                        self.dirty = true;
+                    }
+                } else if let Some(path) = self.current_column_override() {
+                    if self.dir_columns.remove(&path).is_some() {
+                        self.dirty = true;
+                    }
+                }
+            }
+            Action::SetColumnScope(scope) => {
+                let next = scope.min(1);
+                if self.cfg.column_scope != next {
+                    self.cfg.column_scope = next;
+                    self.dirty = true;
+                }
             }
             Action::SetViewMode(mode) => {
                 // Only this directory is affected, and it is remembered for
@@ -5184,6 +6710,11 @@ impl App {
                     crate::native_drag::write_file_clipboard(&self.clipboard.paths, cut);
                 }
             }
+            Action::ShowPropertiesSelected { leaf } => {
+                let selected = self.selected_paths(leaf);
+                let Some(path) = selected.into_iter().next() else { return; };
+                self.apply_one(ctx, Action::ShowProperties { path });
+            }
             Action::Paste { leaf } => {
                 if let Some((paths, cut)) = crate::native_drag::read_file_clipboard() {
                     self.clipboard.paths = paths;
@@ -5191,11 +6722,36 @@ impl App {
                 }
                 if self.clipboard.paths.is_empty() { return; }
                 let dest = self.tree.pane(leaf).map(|p| p.tab().path.clone()).unwrap_or_default();
-                if is_virtual(&dest) { return; }
+                if is_virtual(&dest) {
+                    // 之前是静默 return；回收站/云盘等虚拟页里按 Ctrl+V 会
+                    // 像按键失灵，明确告知更符合 Explorer 行为。
+                    self.ops.push_msg("此位置不支持粘贴".into(), true);
+                    return;
+                }
                 let src = self.clipboard.paths.clone();
-                let kind = if self.clipboard.cut { OpKind::Move } else { OpKind::Copy };
-                self.ops.submit(kind, src, Some(dest));
-                if self.clipboard.cut { self.clipboard.paths.clear(); }
+                let cut = self.clipboard.cut;
+                let mut conflicts = 0usize;
+                for s in &src {
+                    if let Some(name) = s.file_name() {
+                        let candidate = dest.join(name);
+                        // 剪切到源目录自身是无害 no-op，不算冲突。
+                        if cut && candidate == *s { continue; }
+                        if candidate.exists() { conflicts += 1; }
+                    }
+                }
+                if conflicts > 0 {
+                    // 目标已有同名项：挂起提交参数，等用户在模态弹窗里选择
+                    // 替换 / 保留两者 / 跳过（对齐 Explorer「替换或跳过文件」）。
+                    self.paste_pending = Some((dest, cut, src));
+                    self.confirm = Some(ConfirmKind::PasteConflict { leaf, n: conflicts });
+                    self.dirty = true;
+                    ctx.request_repaint();
+                    return;
+                }
+                let kind = if cut { OpKind::Move } else { OpKind::Copy };
+                self.ops.submit_with_conflict(kind, src, Some(dest),
+                    crate::ops::ConflictPolicy::KeepBoth);
+                if cut { self.clipboard.paths.clear(); }
             }
             Action::DeleteSel { leaf } => {
                 // 回收站页里的「删除」语义是永久删除，不是把伪路径再丢进回收站。
@@ -5286,8 +6842,50 @@ impl App {
                     crate::recycle::ActionKind::Restore, paths);
             }
             Action::RecyclePurge { leaf, paths } => {
-                self.start_recycle_job(ctx, leaf,
-                    crate::recycle::ActionKind::Purge, paths);
+                // 永久删除不可撤销：与「清空回收站」一致，先过模态确认。
+                self.purge_pending = Some(paths);
+                let n = self.purge_pending.as_ref().map(|v| v.len()).unwrap_or(0);
+                self.confirm = Some(ConfirmKind::RecyclePurge { leaf, n });
+                self.dirty = true;
+                ctx.request_repaint();
+            }
+            Action::RecyclePurgeConfirm { leaf } => {
+                self.confirm = None;
+                let paths = self.purge_pending.take().unwrap_or_default();
+                if !paths.is_empty() {
+                    self.start_recycle_job(ctx, leaf,
+                        crate::recycle::ActionKind::Purge, paths);
+                }
+            }
+            Action::PasteReplace { leaf } => {
+                self.confirm = None;
+                if let Some((dest, cut, src)) = self.paste_pending.take() {
+                    let kind = if cut { OpKind::Move } else { OpKind::Copy };
+                    self.ops.submit_with_conflict(kind, src, Some(dest),
+                        crate::ops::ConflictPolicy::Replace);
+                    if cut { self.clipboard.paths.clear(); }
+                }
+                let _ = leaf;
+            }
+            Action::PasteKeepBoth { leaf } => {
+                self.confirm = None;
+                if let Some((dest, cut, src)) = self.paste_pending.take() {
+                    let kind = if cut { OpKind::Move } else { OpKind::Copy };
+                    self.ops.submit_with_conflict(kind, src, Some(dest),
+                        crate::ops::ConflictPolicy::KeepBoth);
+                    if cut { self.clipboard.paths.clear(); }
+                }
+                let _ = leaf;
+            }
+            Action::PasteSkip { leaf } => {
+                self.confirm = None;
+                if let Some((dest, cut, src)) = self.paste_pending.take() {
+                    let kind = if cut { OpKind::Move } else { OpKind::Copy };
+                    self.ops.submit_with_conflict(kind, src, Some(dest),
+                        crate::ops::ConflictPolicy::Skip);
+                    if cut { self.clipboard.paths.clear(); }
+                }
+                let _ = leaf;
             }
             Action::RecycleEmpty { leaf } => {
                 // 改成明确的模态确认弹窗，不再用「6 秒内再点一次」。
@@ -5302,6 +6900,9 @@ impl App {
             }
             Action::CloseConfirm => {
                 self.confirm = None;
+                // 取消时一并释放挂起的提交参数，避免下次弹窗拿到旧数据。
+                self.paste_pending = None;
+                self.purge_pending = None;
                 self.dirty = true;
                 ctx.request_repaint();
             }
@@ -5420,8 +7021,7 @@ impl App {
                 // Start a cross-fade from the currently displayed palette to
                 // the new one; update() drives the interpolation each frame.
                 let next = Theme::load(!self.theme_target.dark, &crate::loader::paths().assets);
-                tray::set_menu_theme(next.dark);
-                self.theme_from = Some(self.theme);
+                        self.theme_from = Some(self.theme);
                 self.theme_target = next;
                 self.theme_start = Instant::now();
                 self.dirty = true;
@@ -5482,6 +7082,12 @@ impl App {
             Action::SetSettingsSection(idx) => {
                 self.settings_section = idx.min(crate::ui::SETTINGS_SECTION_COUNT - 1);
                 self.press.settings_page_scroll = 0.0;
+                // 从搜索结果点某一行跳过来时，搜索串必须一起清掉：留着它的话
+                // 页面下一帧又会被渲染成「搜索结果」，看起来像跳到了一个空页。
+                // 清空后 `searching` 变 false，分区内容正常铺开。
+                crate::ui::clear_settings_search(ctx);
+                self.dirty = true;
+                ctx.request_repaint();
             }
             Action::OpenWithCurrent { leaf } => {
                 let path = self.press.context_path.clone().or_else(|| {
@@ -5508,19 +7114,12 @@ impl App {
             Action::OpenWithBrowse => {
                 // No OS common dialog: use the ZenFile picker for every
                 // "browse for an application" request.
-                let picked = crate::filepicker::pick_sync(
-                    None, &["exe", "com", "bat", "cmd", "lnk"], "选择打开方式", false);
-                if let Some(path) = picked.and_then(|v| v.into_iter().next()) {
-                    let name = path.file_stem()
-                        .map(|x| x.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    let c = crate::openwith::AppChoice {
-                        name, exe: path,
-                        icon: crate::coloricons::ColorIcon::App,
-                        recommended: false,
-                    };
-                    if let Some(d) = self.open_with.as_mut() { d.add_choice(c); }
-                }
+                //
+                // 旧实现在这里同步 `pick_sync`（`while … sleep(40ms)`，最长
+                // 600 s）→ UI 线程不返回、主窗口「(未响应)」、选择器也拿不到
+                // 前台焦点。现在只发起请求，结果由 `poll_ui_picks` 取回并落进
+                // `open_with` 的候选列表。
+                self.start_ui_pick(PickSlot::OpenWith);
             }
             Action::OpenWithConfirm => {
                 if let Some(d) = self.open_with.take() {
@@ -5538,10 +7137,6 @@ impl App {
                             .spawn(move || { let _ = crate::openwith::launch(&exe, &path); });
                     }
                 }
-            }
-            Action::ToggleOperationView { id } => {
-                let v = self.op_views.entry(id).or_insert(0);
-                *v = (*v + 1) % 2;
             }
             Action::HideOperationWindow { id } => {
                 self.hidden_op_windows.insert(id);
@@ -5970,12 +7565,10 @@ impl App {
                 ctx.request_repaint();
             }
             Action::ClearIndex => {
-                crate::loader::index_clear();
-                self.refresh_index_status();
-                if self.index_mode {
-                    let leaf = self.active_leaf;
-                    self.spawn_recursive(leaf);
-                }
+                // 不在 UI 线程里清空（旧实现会在这里无限等插件锁 → 主窗口
+                // 永久「未响应」）。只置「进行中」并起工作线程，界面立刻显示
+                // 「正在清空…」，结果由 `poll_index_ops` 每帧非阻塞取回。
+                self.start_index_clear();
                 ctx.request_repaint();
             }
             Action::ClearCaches => {
@@ -5990,6 +7583,35 @@ impl App {
             }
             Action::UnloadIdlePlugins => {
                 self.plugin_registry.unload_idle();
+                self.dirty = true;
+            }
+            Action::ShellTakeover(on) => {
+                // 注册表写入是同步的 Win32 调用，但只在用户点按钮时发生一次，
+                // 不值得为它开线程。结果通过 Toast 反馈，失败原因写进
+                // shell.log（GUI 子系统没有控制台）。
+                #[cfg(all(windows, feature = "shell"))]
+                {
+                    let result = if on {
+                        std::env::current_exe()
+                            .map_err(|e| format!("{e}"))
+                            .and_then(|exe| crate::shellmode::registry::apply(&exe))
+                            .map(|()| "已接管登录外壳，下次登录生效".to_string())
+                    } else {
+                        crate::shellmode::registry::restore()
+                            .map(|()| "已还原登录外壳".to_string())
+                    };
+                    match result {
+                        Ok(msg) => crate::notify::push(msg, false),
+                        Err(e) => {
+                            crate::shellmode::guard::log(&format!("registry takeover failed: {e}"));
+                            crate::notify::push(format!("登录外壳操作失败：{e}"), true);
+                        }
+                    }
+                }
+                #[cfg(not(all(windows, feature = "shell")))]
+                {
+                    let _ = on;
+                }
                 self.dirty = true;
             }
             Action::OpenPreview(path) => {
@@ -6068,9 +7690,88 @@ impl App {
                 crate::fast_recycle::set_enabled(self.cfg.fast_recycle);
                 self.dirty = true;
             }
-            Action::ToggleTrayMenuLazy => {
-                self.cfg.tray_menu_lazy = !self.cfg.tray_menu_lazy;
-                self.dirty = true;
+            Action::OpenRecovery => {
+                #[cfg(feature = "plugins")]
+                {
+                    self.settings_section = crate::ui::SEC_PLUGINS;
+                    self.plugin_subpage = 0;
+                    self.plugin_detail = Some("zenfile.recovery".into());
+                    self.apply_one(ctx, Action::OpenSettings);
+                    ctx.request_repaint();
+                }
+                #[cfg(not(feature = "plugins"))]
+                {
+                    self.ops.push_msg("精简版不含「已删除文件恢复」插件".into(), true);
+                }
+            }
+            Action::RecoveryScan { drive } => {
+                if !crate::loader::recovery_available() {
+                    self.recovery.notice = "恢复插件未安装或 DLL 版本过旧".into();
+                    ctx.request_repaint();
+                    return;
+                }
+                if self.recovery.scanning { return; }
+                self.recovery.scanning = true;
+                self.recovery.rows.clear();
+                self.recovery.error.clear();
+                self.recovery.notice = format!("正在只读扫描 {drive}: 的空闲 MFT 记录…");
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.recovery_rx = Some(rx);
+                let spawned = std::thread::Builder::new()
+                    .name("zf-recovery-scan".into()).stack_size(256 * 1024)
+                    .spawn(move || {
+                        let json = crate::loader::recovery_scan(drive).unwrap_or_else(|| {
+                            r#"{"rows":[],"scanned":0,"truncated":false,"error":"恢复插件没有返回数据"}"#.into()
+                        });
+                        let _ = tx.send((0u8, json));
+                    });
+                if spawned.is_err() {
+                    self.recovery.scanning = false;
+                    self.recovery_rx = None;
+                    self.recovery.notice = "无法启动扫描线程".into();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Action::RecoveryRestore { id, dest } => {
+                if !crate::loader::recovery_available() {
+                    self.recovery.notice = "恢复插件未安装或 DLL 版本过旧".into();
+                    ctx.request_repaint();
+                    return;
+                }
+                if self.recovery.scanning { return; }
+                self.recovery.scanning = true;
+                self.recovery.notice = "正在按数据运行表恢复文件…".into();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.recovery_rx = Some(rx);
+                let spawned = std::thread::Builder::new()
+                    .name("zf-recovery-restore".into()).stack_size(256 * 1024)
+                    .spawn(move || {
+                        let json = crate::loader::recovery_restore(&id, &dest).unwrap_or_else(|| {
+                            r#"{"ok":false,"path":"","bytes":0,"error":"恢复插件没有返回数据"}"#.into()
+                        });
+                        let _ = tx.send((1u8, json));
+                    });
+                if spawned.is_err() {
+                    self.recovery.scanning = false;
+                    self.recovery_rx = None;
+                    self.recovery.notice = "无法启动恢复线程".into();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            // 设置 ·「曲线」页的三个动作：只改 `cfg.op_chart`，随后走和其它
+            // 设置开关完全相同的 `dirty` 持久化路径（不再造第二套保存时机）。
+            Action::ToggleOpChartSeries { series } => {
+                self.dirty |= opchart_toggle(&mut self.cfg.op_chart, series);
+                ctx.request_repaint();
+            }
+            Action::CycleOpChartColor { series } => {
+                self.dirty |= opchart_cycle_color(&mut self.cfg.op_chart, series);
+                // 换色是 0.18s 渐变，需要连续重绘把过渡画完。
+                ctx.request_repaint();
+            }
+            Action::ResetOpChart => {
+                self.dirty |= opchart_reset(&mut self.cfg.op_chart);
+                ctx.request_repaint();
             }
             Action::ToggleRestoreUpScroll => {
                 self.cfg.restore_up_scroll = !self.cfg.restore_up_scroll;
@@ -6094,6 +7795,10 @@ impl App {
             }
             Action::SetMenuWindow(m) => {
                 self.cfg.menu_window = m.min(1);
+                self.dirty = true;
+            }
+            Action::SetMenuMaxHeight(pct) => {
+                self.cfg.menu_max_height = pct.clamp(35, 85);
                 self.dirty = true;
             }
             Action::ToggleMenuItem(menu, key) => {
@@ -6172,6 +7877,23 @@ impl App {
                     .spawn(move || { open_in_explorer(&p); });
             }
             Action::SetPluginSetting { plugin, key, value } => {
+                if plugin == "zenfile.recovery" {
+                    crate::loader::recovery_set(&key, &value);
+                }
+                if plugin == "zenfile.index" {
+                }
+                // 设置页「索引」分区的按钮需要弹系统选择器、或直接驱动 DLL 的
+                // 扫描控制，这类活只能在宿主侧做。它们复用同一个动作通道，用
+                // `__index/` 前缀与真正的设置项区分：带前缀的**不**写进插件
+                // 设置、**不**下发给 DLL，也不参与持久化。
+                if plugin == "zenfile.index" {
+                    if let Some(op) = key.strip_prefix("__index/") {
+                        self.index_command(op, &value);
+                        self.flush_state();
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
                 // 索引设置必须即时下发给 DLL；结构性变更自动重建索引。
                 if plugin == "zenfile.index" {
                     crate::loader::index_set(&key, &value);
@@ -6181,11 +7903,24 @@ impl App {
                         // 设备类型开关会改变自动发现的盘符集合，必须重建；
                         // 否则 UI 显示已改但索引范围仍旧，属于「设置不生效」。
                         | "include_removable" | "include_optical" | "include_network");
-                    let on = self.plugin_str("zenfile.index", "enabled", "1") != "0";
+                    // `enabled` 要看**新**值：`set_setting` 还没执行，`plugin_str`
+                    // 拿到的是旧值，用它判断「刚被关掉」会反过来重建一次。
+                    let on = if key == "enabled" {
+                        value != "0"
+                    } else {
+                        self.plugin_str("zenfile.index", "enabled", "1") != "0"
+                    };
+                    if key == "enabled" {
+                        // 启用/停用都算「门控刚被用户动过」：空闲起点从现在算，
+                        // 重新启用后的第一次 tick 不会因为旧时间戳立刻全盘重建。
+                        self.reset_index_idle();
+                    }
                     if key == "enabled" && !on {
                         crate::loader::index_cancel();
                         self.index_mode = false;
                     } else if (structural || key == "enabled") && on {
+                        // 用户亲手打开的开关 / 改的范围：这是**显式**操作，和
+                        // 「立即重建」按钮同一类，不走三道门。
                         let _ = crate::loader::index_rebuild();
                         self.index_build_at = Instant::now();
                     }
@@ -6206,7 +7941,7 @@ impl App {
             }
             Action::OpenExtensions => {
                 // mini 版没有插件分区，这个动作没有落点。
-                #[cfg(not(feature = "mini"))]
+                #[cfg(feature = "plugins")]
                 {
                     self.settings_section = crate::ui::SEC_PLUGINS;
                     self.apply_one(ctx, Action::OpenSettings);
@@ -6261,14 +7996,9 @@ impl App {
                 self.dirty = true;
             }
             Action::PickBackground => {
-                let picked = crate::filepicker::pick_sync(
-                    None, &["png", "jpg", "jpeg", "bmp", "webp", "gif",
-                            "mp4", "mkv", "avi", "mov", "wmv", "webm"],
-                    "选择背景图片或视频", false);
-                if let Some(p) = picked.and_then(|v| v.into_iter().next()) {
-                    self.background = Some(p);
-                    self.dirty = true;
-                }
+                // 旧实现在这里同步 `pick_sync`（最长 600 s），会把主窗口和选择器
+                // 一起冻死。现在只发起请求，结果由 `poll_ui_picks` 取回并设成背景。
+                self.start_ui_pick(PickSlot::Background);
             }
             Action::SetBackgroundDim(v) => {
                 self.cfg.background_dim = v.clamp(0.15, 0.9);
@@ -6381,6 +8111,15 @@ impl App {
                 ctx.request_repaint();
             }
             Action::OpenSettings => {
+                // 「打开设置」可能从隐藏态发起：先把窗口取回来，否则页面
+                // 切好了用户也看不到任何东西。
+                if self.suspended {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    let _ = tray::activate_hwnd(self.hwnd);
+                    self.suspended = false;
+                    self.last_activity = Instant::now();
+                }
                 let leaf = self.active_leaf;
                 let settings = settings_path();
                 let existing = self.tree.pane(leaf)
@@ -6411,6 +8150,7 @@ impl App {
                 self.dirty = true;
             }
             Action::ToggleHidden => { if let Some(t) = self.active_tab_mut() { t.show_hidden = !t.show_hidden; } self.refresh_all(); }
+            Action::ToggleProtected => { if let Some(t) = self.active_tab_mut() { t.show_system = !t.show_system; } self.refresh_all(); }
             Action::SetAccentWidths { nav, preview } => {
                 if let Some(n) = nav { self.cfg.layout.nav_width = n; }
                 if let Some(p) = preview { self.cfg.layout.preview_width = p; }
@@ -6461,28 +8201,18 @@ impl App {
                 self.cfg.silent_start = !self.cfg.silent_start;
                 self.dirty = true;
             }
-            Action::ToggleCloseToTray => {
-                self.cfg.close_to_tray = !self.cfg.close_to_tray;
-                self.dirty = true;
-            }
             Action::RequestClose => {
-                // Only the instance that owns a tray icon can be restored;
-                // detached windows must really close or they become orphans.
-                if self.cfg.close_to_tray && self.tray.is_some() {
-                    self.hide_to_tray(ctx);
-                } else {
-                    self.begin_exit(ctx);
-                }
+                // 标准后台常驻：关闭只是把窗口藏起来，进程与状态都留着，
+                // 再次启动 exe 由新进程通过单实例把这一份唤起。
+                self.hide_window(ctx);
             }
             Action::ShowWindow => {
-                tray::unpark_shell();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 self.suspended = false;
                 self.last_activity = Instant::now();
             }
-            Action::HideWindow => { self.hide_to_tray(ctx); }
-            Action::CloseTrayMenu => { self.tray_menu = None; }
+            Action::HideWindow => { self.hide_window(ctx); }
             Action::ForceQuit => {
                 self.begin_exit(ctx);
             }
@@ -6859,6 +8589,8 @@ impl App {
                 crate::procman::refresh(true);
                 crate::sysmon::refresh(true);
                 crate::sysservices::refresh(true);
+                crate::sysconnections::refresh(true);
+                crate::taskhistory::sample();
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
             Action::ControlService { name, start } => {
@@ -6868,6 +8600,8 @@ impl App {
                     Err(msg) => self.ops.push_msg(msg, true),
                 }
                 crate::sysservices::refresh(true);
+                crate::sysconnections::refresh(true);
+                crate::taskhistory::sample();
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
             Action::SetStartup { key, scope, enabled } => {
@@ -6883,7 +8617,61 @@ impl App {
                     Err(msg) => self.ops.push_msg(msg, true),
                 }
                 crate::sysservices::refresh(true);
+                crate::sysconnections::refresh(true);
+                crate::taskhistory::sample();
                 ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            Action::RestartService { name } => {
+                let res = crate::sysservices::restart_service(&name);
+                match res {
+                    Ok(msg) => self.ops.push_msg(msg, false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::sysservices::refresh(true);
+            }
+            Action::SetServiceStartType { name, start_type } => {
+                let res = crate::sysservices::set_service_start_type(&name, &start_type);
+                match res {
+                    Ok(msg) => self.ops.push_msg(msg, false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::sysservices::refresh(true);
+            }
+            Action::SetProcessPriority { pid, priority } => {
+                let res = crate::procman::set_priority(pid, &priority);
+                match res {
+                    Ok(msg) => self.ops.push_msg(msg, false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::procman::refresh(true);
+            }
+            Action::SetProcessEfficiency { pid, enabled } => {
+                let res = crate::procman::set_efficiency(pid, enabled);
+                match res {
+                    Ok(msg) => self.ops.push_msg(msg, false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::procman::refresh(true);
+            }
+            Action::SetProcessSuspended { pid, suspended } => {
+                let res = crate::procman::set_suspended(pid, suspended);
+                match res {
+                    Ok(msg) => self.ops.push_msg(msg, false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::procman::refresh(true);
+            }
+            Action::CloseConnection {
+                protocol, local_addr, local_port, remote_addr, remote_port, state, pid,
+            } => {
+                let res = crate::sysconnections::close_tcp(&crate::sysconnections::ConnectionInfo {
+                    protocol, local_addr, local_port, remote_addr, remote_port, state, pid,
+                });
+                match res {
+                    Ok(()) => self.ops.push_msg("连接已断开".into(), false),
+                    Err(msg) => self.ops.push_msg(msg, true),
+                }
+                crate::sysconnections::refresh(true);
             }
             Action::SetPropertyDraft { readonly, hidden } => {
                 if let Some(st) = self.properties.get_mut(&self.properties_active) { st.draft = (readonly, hidden); }
@@ -6907,6 +8695,33 @@ impl App {
                         self.refresh_all();
                     }
                     Err(e) => self.ops.push_msg(e, true),
+                }
+            }
+            Action::CommitProperties { path, readonly, hidden, write_attributes, icon, close } => {
+                let mut errors = Vec::new();
+                let changed_icon = icon.is_some();
+                if write_attributes {
+                    if let Err(e) = write_file_attributes(&path, readonly, hidden) {
+                        errors.push(e);
+                    }
+                }
+                if let Some((file, index)) = icon {
+                    if let Err(e) = crate::foldericon::apply(&path, &file, index) {
+                        errors.push(e);
+                    }
+                }
+                if errors.is_empty() {
+                    self.dirty = true;
+                    self.refresh_all();
+                    if changed_icon { self.clear_icon_caches(&path); }
+                    if close {
+                        self.properties.remove(&self.properties_active);
+                        self.properties_active = PathBuf::new();
+                    } else {
+                        self.apply_one(ctx, Action::RefreshProperties);
+                    }
+                } else {
+                    set_prop_status(self, Err(errors.join("；")));
                 }
             }
             Action::ApplyFolderIcon { path, file, index } => {
@@ -7126,13 +8941,30 @@ impl App {
                                 if r.ok { Ok(r.message) } else { Err(r.message) });
             }
             Action::CreateShare { path, name, remark, all_access, max_uses } => {
-                let r = crate::sysinfo::create_share(&path, &name, &remark, all_access, max_uses);
+                // The stat now lives behind the shared `result` slot (filled by the
+                // background thread); a poisoned or not-yet-ready slot keeps the old
+                // "no share yet" behaviour instead of creating a duplicate share.
+                let existing = self.properties.get(&self.properties_active)
+                    .and_then(|st| st.result.lock().ok().and_then(|g| g.clone()))
+                    .and_then(|s| s.own_share.clone());
+                let r = if existing.is_some() {
+                    crate::sysinfo::update_share(&path, &name, &remark, all_access, max_uses)
+                } else {
+                    crate::sysinfo::create_share(&path, &name, &remark, all_access, max_uses)
+                };
                 set_prop_status(self,
                                 if r.ok { Ok(r.message) } else { Err(r.message) });
                 self.apply_one(ctx, Action::RefreshProperties);
             }
-            Action::DeleteShare { name } => {
-                let r = crate::sysinfo::delete_share(&name);
+            Action::DeleteShare { path, name } => {
+                let r = if crate::sysinfo::share_owned_by(&path, &name) {
+                    crate::sysinfo::delete_share(&name)
+                } else {
+                    crate::sysinfo::OpResult {
+                        ok: false,
+                        message: "该共享不属于当前文件夹，已阻止删除".into(),
+                    }
+                };
                 set_prop_status(self,
                                 if r.ok { Ok(r.message) } else { Err(r.message) });
                 self.apply_one(ctx, Action::RefreshProperties);
@@ -7244,6 +9076,7 @@ impl App {
             desc,
             zoom: self.cfg.zoom,
             zoom_migrated: true,
+            close_tray_migrated: true,
             show_system: self.show_system,
             shell_mask: self.shell_mask,
             shell_assoc: self.shell_assoc,
@@ -7257,8 +9090,11 @@ impl App {
             default_new: self.default_new.clone(),
             layout: Some(self.cfg.layout.clamped()),
             columns: Some(self.cfg.columns.clamped()),
+            column_scope: self.cfg.column_scope,
+            directory_columns: self.dir_columns.iter()
+                .map(|(path, cfg)| (path.to_string_lossy().into_owned(), cfg.clamped()))
+                .collect(),
             silent_start: self.cfg.silent_start,
-            close_behavior: Some(self.cfg.close_to_tray),
             autostart: self.cfg.autostart,
             startup_mode: match self.startup_mode { 1 => "last", 2 => "ask", _ => "new" }.to_string(),
             staging: self.staging.iter().map(|x| x.to_string_lossy().into_owned()).collect(),
@@ -7290,15 +9126,18 @@ impl App {
                 .map(|p| p.to_string_lossy().into_owned()).collect(),
             dialog_bar_confirm: self.cfg.dialog_bar_confirm,
             fast_recycle: self.cfg.fast_recycle,
-            tray_menu_lazy: self.cfg.tray_menu_lazy,
             menu_backdrop: self.cfg.menu_backdrop,
             menu_window: self.cfg.menu_window,
+            menu_max_height: self.cfg.menu_max_height,
             folder_open_mode: self.cfg.folder_open_mode,
             restore_up_scroll: self.cfg.restore_up_scroll,
             restore_up_selection: self.cfg.restore_up_selection,
             visual_hidden: self.cfg.visual_hidden,
             visual_system: self.cfg.visual_system,
             visual_ntfs: self.cfg.visual_ntfs,
+            // 只落两个原始值，归一化留到读取时做一次，避免写出「半个配置」。
+            op_chart_active: self.cfg.op_chart.active,
+            op_chart_colors: self.cfg.op_chart.colors,
         })
     }
 
@@ -7379,9 +9218,9 @@ const STATE_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 const STATE_WRITE_MUTEX_TIMEOUT_MS: u32 = 120;
 /// mini 版不含菜单模糊：旧配置文件里的材质一律归零，避免出现「设置里没有
 /// 入口、但菜单仍然模糊」的错位状态。
-#[cfg(feature = "mini")]
+#[cfg(not(feature = "plugins"))]
 fn menu_material_setting(_persisted: u8) -> u8 { Material::None.as_u8() }
-#[cfg(not(feature = "mini"))]
+#[cfg(feature = "plugins")]
 fn menu_material_setting(persisted: u8) -> u8 { Material::from_u8(persisted).as_u8() }
 
 const EXIT_SAVE_WAIT: Duration = Duration::from_millis(120);
@@ -7405,9 +9244,6 @@ fn arm_exit_watchdog() {
             .name("zenfile-exit-watchdog".to_string())
             .spawn(|| {
                 std::thread::sleep(EXIT_WATCHDOG_GRACE);
-                // The tray message loop may be stuck too, so the notification
-                // icon is removed from here instead of waiting for its teardown.
-                tray::remove_icon_now();
                 std::process::exit(0);
             });
         if let Err(error) = spawned {
@@ -7923,6 +9759,136 @@ fn trim_due(suspended: bool, busy: bool, idle: Duration, since_trim: Duration) -
         && (suspended || idle >= Duration::from_secs(12))
 }
 
+// ---------------------------------------------------------------------------
+// 全盘索引：自动重建的门控判定（纯函数；单测见文件末尾 `index_gate_tests`）
+// ---------------------------------------------------------------------------
+//
+// 宿主只在「周期到点 && 输入空闲 && 处于允许的时间段」三条同时成立时才自己
+// 发起重建。三个条件都是**与**关系，任何一条不满足就整轮跳过——不排队、不
+// 补扫，避免用户从会议/休眠回来后被连扫好几次。
+
+/// 一帧的输入探针。单独成结构体是为了让 `frame_has_user_input` 可单测。
+struct InputProbe {
+    events: usize,
+    pointer_delta: egui::Vec2,
+    pointer_down: bool,
+}
+
+/// 本帧是否发生了键鼠输入（= 空闲计时该被重置）。
+///
+/// egui 的 `InputState::events` 只由窗口后端推入（指针移动、按键、滚轮、文本、
+/// 拖放、焦点变化），宿主侧没有任何 `events.push`，所以「有事件」等价于「用户
+/// 碰了键盘或鼠标」；纯重绘帧的 `events` 恒为空，不会被误判成活跃。
+fn frame_has_user_input(p: InputProbe) -> bool {
+    p.events > 0 || p.pointer_down || p.pointer_delta != egui::Vec2::ZERO
+}
+
+/// 严格的 `HH:MM` 解析，返回「当天第几分钟」。
+///
+/// 与插件 DLL 的 `index::parse_hhmm` 同一条规则（恰好 5 个 ASCII 字节、第 3 位
+/// 是 `:`、小时 00–23、分钟 00–59）：`2:00` / `24:00` / `02:60` / 全角冒号一律
+/// 非法。设置页用同一个函数做输入校验，免得「界面收下了、DLL 却不认」。
+pub(crate) fn parse_hhmm(s: &str) -> Option<u32> {
+    let b = s.trim().as_bytes();
+    if b.len() != 5 || b[2] != b':' { return None; }
+    if !b[0].is_ascii_digit() || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit() || !b[4].is_ascii_digit() { return None; }
+    let h = (b[0] - b'0') as u32 * 10 + (b[1] - b'0') as u32;
+    let m = (b[3] - b'0') as u32 * 10 + (b[4] - b'0') as u32;
+    if h > 23 || m > 59 { return None; }
+    Some(h * 60 + m)
+}
+
+/// 时间段门控：`now` 为本地时间「当天第几分钟」。
+///
+/// * 未开启 `auto_schedule` → 放行；
+/// * 起止相等（如 02:00–02:00）→ 视为全天；
+/// * `start < end` → 同一天窗口 `[start, end)`；
+/// * `start > end` → **跨午夜**窗口，22:00–03:00 即 `now >= 22:00 || now < 03:00`。
+///
+/// 起点含、终点不含：22:00–03:00 在 02:59 允许、03:00 停止。配置非法（解析
+/// 失败）时按「不限制」处理——宁可按周期扫，也不要因为输错一个字符让自动索引
+/// 永久失效（用户根本不会去查这个）。
+pub(crate) fn schedule_window_open(
+    auto_schedule: bool, start: Option<u32>, end: Option<u32>, now: u32,
+) -> bool {
+    if !auto_schedule { return true; }
+    let (Some(s), Some(e)) = (start, end) else { return true };
+    if s == e { return true; }
+    if s < e { now >= s && now < e } else { now >= s || now < e }
+}
+
+/// 空闲门控：`auto_idle` 关闭时放行；开启时要求「距最后一次键鼠输入 ≥
+/// `idle_minutes` 分钟」**且**当前没有进行中的文件操作。
+///
+/// 这里的"空闲"是**本窗口空闲**：只统计 ZenFile 窗口内的键鼠事件（见
+/// `frame_has_user_input`），用户切到别的程序里忙碌时本窗口照样算空闲。想知道
+/// 系统级空闲得调 `GetLastInputInfo`，需要新依赖，本轮不做。
+///
+/// 复制 / 移动 / 删除 / 解压和全盘扫描抢同一批磁盘，前台操作还在跑就开扫只会
+/// 让两边都变慢，所以 `ops` 一忙就一律不扫。
+pub(crate) fn idle_gate_open(
+    auto_idle: bool, since_input: Duration, idle_minutes: u64, ops_busy: bool,
+) -> bool {
+    if !auto_idle { return true; }
+    if ops_busy { return false; }
+    since_input >= Duration::from_secs(idle_minutes.saturating_mul(60))
+}
+
+/// 空闲门的真正起点：**最后一次本窗口键鼠输入**与**门控参数最后一次被改动**
+/// 里更晚的那个。
+///
+/// 只用前者会在「刚打开开关 / 刚改 `idle_minutes`」时拿一个很旧的戳去比，
+/// 空闲门第一帧就通过 → 立刻自动全盘重建；只用后者则用户一直在用电脑也照样
+/// 开扫。取二者较晚的那个，两种情况都不会误判。
+pub(crate) fn index_idle_origin(last_input: Instant, gate_at: Instant) -> Instant {
+    if last_input > gate_at { last_input } else { gate_at }
+}
+
+/// 门控参数的签名：`tick_index` 每帧算一次，和上一帧的比较。
+///
+/// 用来判断「用户刚动过门控设置」。签名里只放**门控本身**的参数（空闲门、
+/// 时间段门）：周期门有自己的时钟（`index_build_at`，每次重建都会归零），不需要
+/// 参与比较；「启用 / 停用」这条边由 `sync_index_plugin` 与设置写入分支显式调用
+/// `reset_index_idle` 处理。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct IndexGateSig {
+    auto_idle: bool,
+    idle_minutes: u64,
+    auto_schedule: bool,
+    start: Option<u32>,
+    end: Option<u32>,
+}
+
+impl IndexGateSig {
+    /// 门控参数是否与上次不同（`None` = 还没看到过，视为变化）。
+    pub(crate) fn changed_from(self, prev: Option<Self>) -> bool {
+        prev != Some(self)
+    }
+}
+
+/// 周期门：距上次重建是否已超过 `interval_min` 分钟（0 = 只手动重建）。
+pub(crate) fn interval_gate_open(interval_min: u64, since_build: Duration) -> bool {
+    interval_min > 0 && since_build >= Duration::from_secs(interval_min.saturating_mul(60))
+}
+
+/// 三道门的汇总：**与**关系，全部满足才允许宿主自己发起重建。
+///
+/// `plugin_on` 合并了「插件启用」与 `auto_rebuild` 两个开关，`running` 保证
+/// 扫描进行中不再叠一次。
+pub(crate) fn index_auto_due(
+    plugin_on: bool, running: bool, interval_due: bool, idle_ok: bool, window_ok: bool,
+) -> bool {
+    plugin_on && !running && interval_due && idle_ok && window_ok
+}
+
+/// 本地时间「当天第几分钟」。时间段门控只需要分钟精度。
+fn local_minute_of_day() -> u32 {
+    use chrono::Timelike;
+    let t = chrono::Local::now().time();
+    t.hour() * 60 + t.minute()
+}
+
 /// Translate a remappable command into the same Action the menus emit, so
 /// shortcuts and mouse interactions can never drift apart.
 fn cmd_action(cmd: Cmd, leaf: u64, index: usize) -> Action {
@@ -7947,6 +9913,7 @@ fn cmd_action(cmd: Cmd, leaf: u64, index: usize) -> Action {
         Cmd::CopySel => Action::CopySel { leaf },
         Cmd::CutSel => Action::CutSel { leaf },
         Cmd::Paste => Action::Paste { leaf },
+        Cmd::ShowProperties => Action::ShowPropertiesSelected { leaf },
         Cmd::DeleteSel => Action::DeleteSel { leaf },
         Cmd::RenameStart => Action::RenameStart { leaf, path: None },
         Cmd::Refresh => Action::Refresh { leaf },
@@ -7954,6 +9921,7 @@ fn cmd_action(cmd: Cmd, leaf: u64, index: usize) -> Action {
         Cmd::CopyPath => Action::CopyPath { leaf },
         Cmd::OpenWith => Action::OpenWithCurrent { leaf },
         Cmd::ToggleHidden => Action::ToggleHidden,
+        Cmd::ToggleProtected => Action::ToggleProtected,
         Cmd::OpenSettings => Action::OpenSettings,
         Cmd::ViewDetails => Action::SetViewMode(ViewMode::Details),
         Cmd::ViewList => Action::SetViewMode(ViewMode::List),
@@ -8073,6 +10041,12 @@ fn rescan_inject(app: &mut App) {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 独立菜单窗/子菜单窗的圆角走「借背景」：窗口隐藏帧把
+        // 背后的真实桌面抓成贴图，显示时铺满整窗，卡片自绘细弧叠上去 ——
+        // 所以清屏色在那些窗口里只会出现在「贴图与卡片都没盖到」的角落，
+        // 这里统一给不透明底色兜底。清屏色留全透明没用：`clear_color` 拿不到
+        // 当前 viewport（eframe 在 `update` 之前调用它），而且 Win10 的 glow
+        // 交换链本就按不透明窗合成（实测 `with_transparent` + alpha=0 仍黑）。
         // 默认**永远不透明**：Win10 的 glow 交换链没有逐像素 alpha，
         // `with_transparent` 会被 DWM 合成成纯黑（用户实测主界面全黑）。
         // 窗口/菜单模糊都走「自研」：窗口底是真实壁纸的模糊切片，菜单底
@@ -8088,48 +10062,6 @@ impl eframe::App for App {
         c.to_normalized_gamma_f32()
     }
 
-    /// 窗口手势（拖动 / 八向缩放）的尺寸必须在 egui 排版**之前**落地。
-    ///
-    /// 旧实现在 `update` 末尾才 `SetWindowPos`：此时 egui 已按上一帧的
-    /// `screen_rect` 排好版。窗口变大，多出来的区域没有任何形状覆盖 →
-    /// 透出未初始化背景（"变黑"）；窗口变小，内容仍按旧宽度绘制 →
-    /// 观感滞后。这里先改窗口，再把 `screen_rect` / 视口内框一起改成本帧的
-    /// 真实尺寸，两者同帧对齐，黑边与滞后同时消失。
-    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
-        // 缩放期间：把本帧目标外框同步给 egui，早于排版。
-        //
-        // 顶部 / 左上 / 右上缩放会同时改变窗口原点。只等 winit 的 `Resized`
-        // 事件到达时，这一帧内容仍按旧宽高排版在新窗口里，顶部与斜角就
-        // 表现为「抽搐」。这里直接读后台缩放线程维护的目标矩形，同帧对齐。
-        if let Some(rect) = crate::winresize::current_rect() {
-            if rect[2] > 0 && rect[3] > 0 {
-                let ppp = ctx.pixels_per_point().max(0.01);
-                let size = egui::vec2(rect[2] as f32 / ppp, rect[3] as f32 / ppp);
-                let pos = egui::pos2(rect[0] as f32 / ppp, rect[1] as f32 / ppp);
-                raw_input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
-                if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
-                    let r = egui::Rect::from_min_size(pos, size);
-                    vp.inner_rect = Some(r);
-                    vp.outer_rect = Some(r);
-                }
-                return;
-            }
-        }
-        if self.press.frame_gesture.is_none() { return; }
-        let Some(rect) = ui::drive_frame_gesture(&mut self.press, ctx.pixels_per_point())
-            else { return };
-        // 无边框窗口：客户区 == 外框。用物理像素换算成 egui 点。
-        let ppp = ctx.pixels_per_point().max(0.01);
-        let size = egui::vec2(rect[2] as f32 / ppp, rect[3] as f32 / ppp);
-        let sr = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-        raw_input.screen_rect = Some(sr);
-        if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
-            let pos = egui::pos2(rect[0] as f32 / ppp, rect[1] as f32 / ppp);
-            let r = egui::Rect::from_min_size(pos, size);
-            vp.inner_rect = Some(r);
-            vp.outer_rect = Some(r);
-        }
-    }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         // env-gated 帧诊断：ZF_FRAME_DIAG=1 时收集各阶段耗时，每 240 帧
@@ -8139,6 +10071,14 @@ impl eframe::App for App {
         // Reap background persistence results before any early return. A failed
         // latest snapshot restores `dirty` and schedules bounded backoff.
         self.poll_state_saves();
+        // 索引页两个后台会话（清空 / 选择器）的结果也必须早点收：任何一帧
+        // 提前 return 都不能让「正在清空…」「等待选择…」卡在界面上。
+        self.poll_index_ops(ctx);
+        // 「打开方式浏览 / 自定义背景」两处非阻塞选择器同样要早点收：与索引页
+        // 那套完全独立（各自的槽位与提示），任何一帧提前 return 都不能让
+        // 「等待选择…」卡在界面上。
+        self.poll_ui_picks(ctx);
+        self.poll_recovery(ctx);
 
         // A handoff frame has presented by the time the next update starts.
         // Only now may this process release its single-instance slot and create
@@ -8245,17 +10185,7 @@ impl eframe::App for App {
                 self.startup_tasks_at = None;
                 if ownership.owns_tray() {
                     self.merge_with_disk = true;
-                    if self.tray.is_none() {
-                        hot_trace("tray_start_enter", || "starting tray".into());
-                        self.tray = Some(tray::Tray::start(
-                            &crate::loader::paths().assets.join("zenfile.ico"),
-                            crate::edition::PRODUCT,
-                        ));
-                        hot_trace("tray_start_exit", || "tray started".into());
-                    }
                     self.dirty = true;
-                } else {
-                    self.tray = None;
                 }
                 self.hot_mode = false;
                 self.suspended = false;
@@ -8368,7 +10298,7 @@ impl eframe::App for App {
         // 另一个窗口把标签拖进本窗口：读取一次性投送文件并新建标签。
         // Task Manager: sample processes once a second only while at least one
         // leaf shows the page. Sampling itself runs on a background worker.
-        if self.last_proc_poll.elapsed() >= Duration::from_secs(1) {
+        if self.last_proc_poll.elapsed() >= crate::taskprefs::refresh_interval() {
             self.last_proc_poll = Instant::now();
             let mut ids = Vec::new();
             self.tree.leaf_ids(&mut ids);
@@ -8381,6 +10311,8 @@ impl eframe::App for App {
                 crate::procman::refresh(false);
                 crate::sysmon::refresh(false);
                 crate::sysservices::refresh(false);
+                crate::sysconnections::refresh(false);
+                crate::taskhistory::sample();
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
@@ -8432,27 +10364,16 @@ impl eframe::App for App {
             self.thumbs.tick(ctx);
             self.prop_thumbs.tick(ctx);
         } else {
-            // Both hot prewarm and close-to-tray stay visible but completely
-            // transparent. A hidden winit root stops producing RedrawRequested,
-            // which would strand tray events and hot command files forever.
-            if self.hwnd != 0 {
-                let kept_transparent = if self.prewarm_window_guard.is_some() {
-                    tray::enforce_transparent_hwnd(self.hwnd)
-                } else {
-                    tray::park_shell_hwnd(self.hwnd)
-                };
-                if !kept_transparent {
+            // 预热窗靠「可见但全透明」维持渲染循环；
+            // 这里只负责把不透明度压回 0，防止外部改动（缩放、主题、DPI）把
+            // 一个本该看不见的窗口重新点亮。
+            if self.hwnd != 0 && self.prewarm_window_guard.is_some() {
+                if !tray::enforce_transparent_hwnd(self.hwnd) {
                     eprintln!("ZenFile: failed to keep suspended shell transparent");
                 }
-            } else if self.prewarm_window_guard.is_none() {
-                tray::park_shell();
             }
-            // A parked shell shows nothing, so it only needs a heartbeat — the
-            // 16ms cadence made every parked or prewarmed instance burn a full
-            // frame at 60 fps forever. Only the not-yet-ready prewarm (which is
-            // still working towards its first submitted frame) needs the fast
-            // cadence. Tray events still land immediately: `wake_ui()` repaints
-            // the UI context, and the hot command watcher does the same.
+            // 隐藏的窗口不产生任何可见输出，只需要低频心跳；系统消息（再次启动
+            // 的唤起广播）由 `wake_ui()` 立刻唤醒，不依赖这个节拍。
             let idle_ms = if self.prewarm_window_guard.is_none() {
                 200
             } else if self.hot_ready_phase.is_ready() {
@@ -8463,46 +10384,14 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(idle_ms));
         }
 
-        // The tray runs on its own Win32 message loop; drain its commands here.
-        let tray_events: Vec<tray::TrayEvent> = {
-            let mut v = Vec::new();
-            if let Some(t) = &self.tray {
-                while let Some(ev) = t.poll() { v.push(ev); }
-            }
-            v
-        };
-        for ev in tray_events {
-            match ev {
-                tray::TrayEvent::Show | tray::TrayEvent::LeftClick => {
-                    // Restore every ZenFile window, then make sure THIS one is
-                    // un-minimised as well: `ShowWindow(SW_RESTORE)` alone does
-                    // not update winit's internal `minimized` flag.
-                    let _ = tray::show_all_windows();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    self.suspended = false;
-                    self.last_activity = Instant::now();
-                }
-                tray::TrayEvent::Hide => { self.hide_to_tray(ctx); }
-                tray::TrayEvent::Settings => {
-                    tray::unpark_shell();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    self.suspended = false;
-                    self.apply_one(ctx, Action::OpenSettings);
-                }
-                tray::TrayEvent::Quit => {
-                    self.begin_exit(ctx);
-                }
-                tray::TrayEvent::ContextMenu { x, y } => {
-                    // Repaint immediately: the popup is an immediate viewport
-                    // and must be created even while this window is hidden.
-                    self.tray_menu = Some((x as f32, y as f32));
-                    self.tray_menu_at = Instant::now();
-                    tray::reset_click_state();
-                    ctx.request_repaint();
-                }
-            }
+        // 再次启动 exe 时，新进程通过注册消息把「我要显示」转给这一份：
+        // 窗口从 SW_HIDE 状态回到前台，停泊标记一起清掉。
+        if self.hwnd != 0 && tray::take_show_all_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            let _ = tray::activate_hwnd(self.hwnd);
+            self.suspended = false;
+            self.last_activity = Instant::now();
         }
 
         // 最大化状态参与会话恢复。最大化时 winit 的 outer_rect 是整块屏幕，
@@ -8526,19 +10415,12 @@ impl eframe::App for App {
             }
         }
 
-        // "Exit to tray": cancel the native close request (Alt+F4, taskbar
-        // close) and hide instead. A detached window has no tray to restore
-        // it, so it is allowed to close normally.
-        if self.cfg.close_to_tray && self.tray.is_some() && !self.force_quit
-            && ctx.input(|i| i.viewport().close_requested())
-        {
+        // 标准后台常驻：Alt+F4 / 任务栏关闭 / 标题栏关闭按钮一律只是隐藏窗口，
+        // 进程留着等下一次启动唤起；显式退出（菜单里的退出、--bench）走
+        // `force_quit`，不受这里拦。
+        if !self.force_quit && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
-        } else if ctx.input(|i| i.viewport().close_requested()) {
-            // Real exit (Alt+F4 / taskbar close with close-to-tray off, or a
-            // detached window): drop the visible windows in this frame and let
-            // the watchdog finish the process off.
-            self.begin_exit(ctx);
+            self.hide_window(ctx);
         }
 
         // Palette cross-fade: every colour in the UI moves together, so a
@@ -8582,6 +10464,8 @@ impl eframe::App for App {
         }
         self.reindex_dirty();
         fdiag.mark("reindex");
+        // 枚举推进 / 结束之后才取列表的索引子项统计（不逐帧跨 FFI）。
+        self.refresh_index_dir_stats();
         // A newly created item is selected and put straight into rename mode
         // with its whole name highlighted, once enumeration has finished.
         if let Some((wleaf, want)) = self.pending_rename.clone() {
@@ -8702,14 +10586,20 @@ impl eframe::App for App {
             if self.hwnd == 0 {
                 self.hwnd = crate::sysbackdrop::find_main_hwnd();
             }
-            if self.hwnd != 0 {
-                if let Err(error) = crate::native_drag::install_drop_target(self.hwnd) {
-                    eprintln!("ZenFile: external drop target unavailable: {error}");
-                    crate::notify::push(format!("外部文件拖放不可用：{error}"), true);
-                }
-                if self.hot_mode && !tray::hide_shell_hwnd(self.hwnd) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
+        }
+        // 命中测试必须尽早挂上：拖动 / 边缘缩放 / 双击最大化全部走
+        // `DefWindowProc` 的模态循环，晚一帧挂载就会漏掉这一帧。窗口句柄
+        // 可能在上面的分支之前就已经拿到，所以这里用独立的一次性开关，
+        // 不能挂在「句柄为空」的分支里。
+        if self.hwnd != 0 && !self.shell_hooks_ready {
+            self.shell_hooks_ready = true;
+            crate::hit::install(self.hwnd);
+            if let Err(error) = crate::native_drag::install_drop_target(self.hwnd) {
+                eprintln!("ZenFile: external drop target unavailable: {error}");
+                crate::notify::push(format!("外部文件拖放不可用：{error}"), true);
+            }
+            if self.hot_mode && !tray::hide_shell_hwnd(self.hwnd) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
         let dark = self.theme.dark;
@@ -8791,6 +10681,27 @@ impl eframe::App for App {
         let index_status_snapshot = self.index_status.clone();
         let index_mode_snapshot = self.index_mode;
         let index_available_snapshot = crate::loader::index_available();
+        // 列表「大小」列的占用条：**每个标签各自当前目录**的子项统计。分屏时
+        // 两栏是不同的目录，`Draw` 只拿到一张表的话另一栏会查到对面目录的名字
+        // —— 名字撞上就画错位的霓虹条，撞不上就把有索引的文件画成「未收录」。
+        // 所以这里按标签 id 铺一张小表（值里全是 `Arc` 克隆，原地重建零分配）。
+        self.rebuild_index_pane_view();
+        // 状态栏的「该目录条目过多、索引状态只覆盖前 N 项」提示（非阻塞）。
+        // 返回值是「这一帧是否仍然截断」，`Draw` 拿它当淡入淡出的目标。
+        let index_trunc_fresh = self.poll_index_trunc_note();
+        // 往下到 `Draw` 之间还有一堆 `&mut self` 的轮询，长期借着
+        // `&self.index_pane_view` / `&self.index_trunc_note` 会打架，所以
+        // `mem::take` 把这两样搬到栈上再借；块尾原样放回（只搬指针，不分配）。
+        let index_pane_owned: HashMap<u64, IndexPaneStats> =
+            std::mem::take(&mut self.index_pane_view);
+        let index_pane_snapshot: &HashMap<u64, IndexPaneStats> = &index_pane_owned;
+        let index_trunc_note_owned = std::mem::take(&mut self.index_trunc_note);
+        // 索引页两个后台会话的只读快照（清空进行中 / 等待选择器 / 页内提示）。
+        // 在这里取好，避免构造 Draw 时和 `self` 的可变借用打架。
+        let index_ops_snapshot = self.index_ops_snapshot();
+        // 打开方式 / 自定义背景两处选择器的只读快照（等待中 + 页内提示），
+        // 同样在这里取好，避免构造 Draw 时和 `self` 的可变借用打架。
+        let pick_ui_snapshot = self.ui_picks_snapshot();
         // 回收站快照：只在 generation 变化时重建 DirView。此前每 400 ms
         // 无条件克隆 359 条 Entry + reindex，是常驻内存持续上涨的主因。
         let rgen = crate::recycle::generation();
@@ -8887,7 +10798,19 @@ impl eframe::App for App {
                 index_status: index_status_snapshot,
                 index_available: index_available_snapshot,
                 index_enabled: index_enabled_snapshot,
+                // 标签 id → 该标签当前目录的子项索引统计（大小列的霓虹占用条 /
+                // 扫光动画用）。**必须按栏位取**：分屏时两栏是不同目录。
+                // 缺数据的标签给空表 + missing=2，列表退回旧的纯文件大小条画法。
+                index_by_tab: index_pane_snapshot,
+                // 状态栏的「目录条目被插件截断」提示（截断后仍保留一会儿，
+                // 让状态栏能把这句话淡出）。
+                index_trunc_note: index_trunc_note_owned.as_str(),
+                index_trunc_fresh,
+                index_ops: index_ops_snapshot,
+                pick_ui: pick_ui_snapshot,
                 cfg: self.cfg,
+                dir_columns: &self.dir_columns,
+                active_columns: self.cfg.columns,
                 active_leaf: self.active_leaf,
                 clipboard: &self.clipboard,
                 ops: &self.ops,
@@ -8903,6 +10826,7 @@ impl eframe::App for App {
                 settings_section: self.settings_section,
                 plugin_subpage: self.plugin_subpage,
                 plugin_detail: self.plugin_detail.clone(),
+                recovery: &self.recovery,
                 archive_flat: self.archive_flat,
                 show_system: self.show_system,
                 max_concurrency: self.max_concurrency,
@@ -8915,9 +10839,7 @@ impl eframe::App for App {
                 shortcut_error: self.shortcut_error.as_str(),
                 search_panel: self.search_panel,
                 startup_mode: self.startup_mode,
-                tray_menu: self.tray_menu,
-                tray_menu_at: self.tray_menu_at,
-                properties: {
+                        properties: {
                     let cv = self.compact_scan.lock().ok().and_then(|g| g.clone());
                     let cp = self.compact_progress.lock().ok()
                         .map(|g| g.clone()).unwrap_or_default();
@@ -8988,7 +10910,6 @@ impl eframe::App for App {
                 reader_export_status: self.reader_export_status.clone(),
                 reader_images: &mut self.reader_images,
                 plugin_uninstalled: self.plugin_uninstalled.iter().cloned().collect(),
-                op_views: self.op_views.clone(),
                 hidden_op_windows: self.hidden_op_windows.clone(),
                 ask_restore: self.ask_restore.as_ref()
                     .map(|v| v.iter().map(|p| p.to_string_lossy().into_owned()).collect())
@@ -9070,6 +10991,10 @@ impl eframe::App for App {
             self.focus_address = false;
             let actions = std::mem::take(&mut d.actions);
             drop(d);
+            // 把整份「标签 → 索引快照」放回字段：`mem::take` 只是搬指针，
+            // 下一帧 `rebuild_index_pane_view` 继续复用这份容量（逐帧零分配）。
+            self.index_pane_view = index_pane_owned;
+            self.index_trunc_note = index_trunc_note_owned;
             (actions, exit_request)
         };
             // 编辑态只活在「新建」菜单打开期间：菜单一关（点外部 / 点了某一项 /
@@ -9123,7 +11048,9 @@ impl eframe::App for App {
         // the tick above. Detect the idle -> busy rising edge AFTER the reducer
         // so the self-drawn transfer window takes over on that exact frame.
         let busy_now = self.ops.is_busy();
-        if busy_now && !self.seen_busy {
+        // 新提交必须开窗口：秒删的 worker 可能在下一帧之前就结束，
+        // 只靠 is_busy 的上升沿会整个漏掉这次操作。
+        if self.ops.take_just_submitted() || (busy_now && !self.seen_busy) {
             self.operations_open = true;
             self.operations_pos = child_viewport_pos(ctx, theme::OP_W, theme::OP_H_BAR, 56.0, 44.0);
         }
@@ -9144,7 +11071,8 @@ impl eframe::App for App {
         if !self.suspended {
             crate::loader::media_tick();
         }
-        let busy = self.ops.is_busy() || self.enums.has_active();
+        let ops_live = self.ops.is_busy();
+        let busy = ops_live || self.enums.has_active();
         if trim_due(
             self.suspended,
             busy,
@@ -9164,11 +11092,7 @@ impl eframe::App for App {
         let gesture = self.press.marquee.map(|m| m.active).unwrap_or(false)
             || drag_live
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down());
-        // 窗口缩放期间必须按帧重绘：新露出的边只能由本进程画（窗口类没有
-        // WM_ERASEBKGND，不画就是 DWM 未初始化表面）。旧实现改用 GDI 从屏幕
-        // 抓 1px 拉伸补边，视觉上是底边整行每毫秒抖一次 —— 用户报的
-        // 「调高度严重抽搐」。改为按帧重绘后不再需要在窗口外画任何补丁。
-        if gesture || crate::winresize::resizing() {
+        if gesture {
             ctx.request_repaint();
         } else {
             // Input must feel immediate. A 300 ms idle heartbeat made Esc and
@@ -9180,12 +11104,6 @@ impl eframe::App for App {
                 && crate::ai::animating(&self.ai, crate::ai::progress(&self.ai));
             let popup = self.menu.is_some() || self.submenu.is_some()
                 || self.theme_from.is_some() || ai_anim;
-            // The themed tray menu is an immediate child viewport that must
-            // be painted for a few consecutive frames before it becomes
-            // visible. While hidden to tray the heartbeat is 500 ms, which
-            // made the menu look like a blank/native popup. Keep the render
-            // loop at frame rate until the themed menu is up.
-            let tray_menu = self.tray_menu.is_some();
             // While hidden to tray there is no OS-driven redraw, so a 500 ms
             // heartbeat made a tray right-click take half a second (or more,
             // once the popup's warm-up frames were counted) to appear. Keep a
@@ -9212,14 +11130,17 @@ impl eframe::App for App {
             // SetWindowPos 快点生效，这里把重绘压到 20fps，跟手数字好看了但
             // 画面明显发卡。现在改尺寸走 SWP_ASYNCWINDOWPOS（只投队列立即
             // 返回），消息泵不再被阻塞，两者可以同时成立。
-            // 热备用与托盘停泊的窗口屏幕上什么都没有：静置时只需要低频心跳。
+            // 热备用与隐藏待机的窗口屏幕上什么都没有：静置时只需要低频心跳。
             // 过去 `hot_mode => 16ms` 让一个隐藏进程长期烧掉整整一个核（实测
             // 静置 5 秒耗 4.77 秒 CPU），而切换命令本来就由 command watcher 命中
             // 时主动 request_repaint，不靠满帧空转来收事件。
             let hot_idle = if self.hot_ready_phase.is_ready() { 300 } else { 16 };
-            let idle = if tray_menu { 16 }
-                       else if self.hot_mode { hot_idle }
+            // 文件操作期间按显示刷新节奏连续重绘：进度百分比、曲线末端和
+            // 时间窗压缩都必须逐帧推进，不能 90ms 一跳。代价是传输期间整壳
+            // 满帧绘制，这是用户为「持续更新」明确接受的取舍。
+            let idle = if self.hot_mode { hot_idle }
                        else if self.suspended { 200 }
+                       else if ops_live { 16 }
                        else if busy { if unfocused { 120 } else { 90 } }
                        else if popup { 90 }
                        else if hovered { 16 }
@@ -9227,7 +11148,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(idle));
         }
         fdiag.end("tail");
-        crate::winresize::on_frame_end();
         if self.hot_mode {
             let ready_before = self.hot_ready_phase;
             self.hot_ready_phase.on_frame_submitted();
@@ -9255,10 +11175,11 @@ impl eframe::App for App {
                         std::process::exit(0);
                     });
                 } else if !self.hot_mode {
+                    // 首帧已经提交：此刻才让窗口出现在屏幕上（启动时窗口不可见，
+                    // 由系统在收到这一帧之后再合成，不存在纯色占位阶段）。
                     if !self.suspended {
                         tray::activate_hwnd(self.hwnd);
                     }
-                    crate::hotwindow::ensure_hot();
                 }
             });
         }
@@ -9283,47 +11204,20 @@ impl eframe::App for App {
         }
     }
 
-    /// Generate and queue the exit snapshot under one total 120ms budget.
-    /// Pending ordinary work is cancelled first so the final snapshot has priority.
+    /// 退出时窗口已经消失，这里只负责把已经排队的最终快照等完（有上限）。
+    /// 不再重新生成快照：`begin_exit` 已经在同一帧排好队，重复排队会取消
+    /// 正在写的那一次，反而丢掉状态。
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let deadline = Instant::now() + EXIT_SAVE_WAIT;
         if self.hot_mode {
             crate::hotwindow::clear_ready(std::process::id());
             return;
         }
-        if !should_persist_state(self.persist_paths, self.hot_mode) {
-            return;
-        }
-        self.state_saves.cancel_pending();
-        let Some(snapshot) = complete_before_deadline(deadline, || self.persisted_snapshot()) else {
-            return;
-        };
-        let merge_baseline = if self.merge_with_disk {
-            self.startup_baseline.clone()
-        } else {
-            None
-        };
-        if Instant::now() >= deadline {
-            return;
-        }
-        self.state_generation = self.state_generation.wrapping_add(1);
-        let generation = self.state_generation;
-        let mut final_save = match self.state_writer.enqueue_with_options(
-            snapshot,
-            generation,
-            merge_baseline,
-            true,
-        ) {
-            Ok(ticket) => ticket,
-            Err(error) => {
-                eprintln!("[ZenFile] failed to enqueue final state save: {error}");
-                return;
-            }
-        };
-        match wait_for_state_save(&mut final_save.receiver, deadline) {
+        let Some(mut ticket) = self.exit_ticket.take() else { return };
+        let deadline = Instant::now() + EXIT_SAVE_WAIT;
+        match wait_for_state_save(&mut ticket.receiver, deadline) {
             Some(Ok(())) => {}
             Some(Err(error)) => eprintln!("[ZenFile] failed to save final state: {error}"),
-            None => final_save.cancel(),
+            None => ticket.cancel(),
         }
     }
 }
@@ -10383,14 +12277,8 @@ mod state_persistence_tests {
     fn legacy_seventy_percent_zoom_migrates_to_one_once() {
         let mut legacy = Persisted::default();
         legacy.zoom = 0.7;
-        legacy.close_behavior = Some(true);
         let migrated = initialized_persisted_snapshot(legacy);
         assert_eq!(migrated.zoom, 1.0, "an untouched 70% profile must start at 100%");
-        assert_eq!(
-            migrated.close_behavior,
-            Some(false),
-            "a legacy profile must stop parking the window on close",
-        );
         assert!(migrated.zoom_migrated);
 
         let mut chosen = Persisted::default();
@@ -11031,5 +12919,901 @@ mod state_persistence_tests {
         keepalive_tx.send(()).unwrap();
         thread_a.join().unwrap();
         unsafe { CloseHandle(keeper) };
+    }
+}
+
+
+
+
+
+
+
+/// 曲线配置是后加的持久化字段：这里锁的是「旧状态文件缺字段时仍然得到默认
+/// 三条曲线」，以及越界值不会把界面带进一条曲线都没有的状态。
+#[cfg(test)]
+mod opchart_persist_tests {
+    use super::*;
+    use crate::opchart::{OpChartCfg, Series, PALETTE};
+
+    const LEGACY_STATE: &str =
+        r#"{"dark":true,"show_nav":true,"show_preview":true,"view_mode":"Details","sort":"Name","desc":false}"#;
+
+    fn assert_copy<T: Copy>() {}
+
+    #[test]
+    fn legacy_state_defaults_op_chart_to_speed_read_and_write() {
+        let persisted: Persisted = serde_json::from_str(LEGACY_STATE).unwrap();
+        let snapshot = initialized_persisted_snapshot(persisted);
+        let default = OpChartCfg::default();
+        assert_eq!(snapshot.op_chart_active, default.active);
+        assert_eq!(snapshot.op_chart_colors, default.colors);
+        let cfg = normalized_op_chart(snapshot.op_chart_active, snapshot.op_chart_colors);
+        assert_eq!(cfg, default);
+        assert_eq!(cfg.active_count(), 3);
+        assert!(cfg.on(Series::Speed) && cfg.on(Series::DiskRead) && cfg.on(Series::DiskWrite));
+    }
+
+    #[test]
+    fn op_chart_settings_round_trip_through_state_json() {
+        let mut p = Persisted::default();
+        p.op_chart_active = Series::Speed.bit() | Series::Cpu.bit();
+        p.op_chart_colors = [5, 4, 3, 2, 1, 0];
+        let json = serde_json::to_string(&p).unwrap();
+        // 字段名保持现有风格（snake_case），与前面的开关一致。
+        assert!(json.contains("\"op_chart_active\"") && json.contains("\"op_chart_colors\""));
+        let back: Persisted = serde_json::from_str(&json).unwrap();
+        let back = initialized_persisted_snapshot(back);
+        assert_eq!(back.op_chart_active, p.op_chart_active);
+        assert_eq!(back.op_chart_colors, p.op_chart_colors);
+    }
+
+    #[test]
+    fn broken_op_chart_values_fall_back_instead_of_blanking_the_chart() {
+        // 位越界：没有任何一条已知曲线，必须回落到默认三条。
+        let cfg = normalized_op_chart(0b1000_0000, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(cfg.active, OpChartCfg::default().active);
+        // 全 0 的启用位：旧文件缺字段的形态。
+        let cfg = normalized_op_chart(0, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(cfg.active_count(), 3);
+        // 颜色槽越界：逐个回落到序列自身下标，永远指向真实颜色。
+        let cfg = normalized_op_chart(Series::Speed.bit(), [200, 9, 3, 4, 5, 6]);
+        for s in Series::ALL {
+            assert!((cfg.slot(s) as usize) < PALETTE.len());
+        }
+        assert_eq!(cfg.slot(Series::Speed), Series::Speed.index() as u8);
+    }
+
+    #[test]
+    fn ui_config_carries_the_chart_settings_and_stays_copy() {
+        assert_copy::<UiConfig>();
+        assert_eq!(UiConfig::default().op_chart, OpChartCfg::default());
+        let persisted = fresh_persisted();
+        let snapshot = initialized_persisted_snapshot(persisted);
+        let cfg = normalized_op_chart(snapshot.op_chart_active, snapshot.op_chart_colors);
+        assert_eq!(cfg, UiConfig::default().op_chart);
+    }
+
+    // ---- 「曲线」页的三个 Action（App::apply_one 就调这三个函数）----------
+
+    #[test]
+    fn toggle_action_never_turns_the_last_curve_off() {
+        // 只剩一条时必须点不动：全关之后图上只剩坐标轴，而且图例随曲线一起
+        // 消失，用户再没有入口把它打开。设置页另有一条状态行说明这条规则。
+        let mut cfg = OpChartCfg::default();
+        // 默认三条：关掉两条都正常生效。
+        assert!(opchart_toggle(&mut cfg, Series::Speed.index() as u8));
+        assert!(opchart_toggle(&mut cfg, Series::DiskRead.index() as u8));
+        assert_eq!(cfg.active_count(), 1);
+        assert!(!opchart_toggle(&mut cfg, Series::DiskWrite.index() as u8), "最后一条不该被关掉");
+        assert_eq!(cfg.active_count(), 1);
+        assert!(cfg.on(Series::DiskWrite));
+        // 再打开一条就恢复正常：开、关都生效。
+        assert!(opchart_toggle(&mut cfg, Series::Cpu.index() as u8));
+        assert_eq!(cfg.active_count(), 2);
+        assert!(opchart_toggle(&mut cfg, Series::Cpu.index() as u8));
+        assert_eq!(cfg.active_count(), 1);
+        // 越界下标（历史 / 手改坏的状态文件）忽略，并且报告「没改」。
+        assert!(!opchart_toggle(&mut cfg, 200));
+        assert_eq!(cfg.active_count(), 1);
+    }
+
+    #[test]
+    fn cycle_action_never_paints_two_curves_the_same_colour() {
+        let mut cfg = OpChartCfg::default();
+        let start = cfg.slot(Series::Speed);
+        let mut back = false;
+        for _ in 0..PALETTE.len() {
+            assert!(opchart_cycle_color(&mut cfg, Series::Speed.index() as u8));
+            let slot = cfg.slot(Series::Speed);
+            assert!((slot as usize) < PALETTE.len(), "槽位必须落在调色板内");
+            for other in Series::ALL {
+                if other != Series::Speed {
+                    assert_ne!(slot, cfg.slot(other),
+                               "速度曲线撞上了「{}」的颜色", other.label());
+                }
+            }
+            if slot == start { back = true; break; }
+        }
+        assert!(back, "只在空闲槽之间循环，一圈之内必须回到初始槽位");
+        assert!(!opchart_cycle_color(&mut cfg, 99), "越界下标不该改配置");
+    }
+
+    #[test]
+    fn reset_action_restores_the_factory_three_curves_and_palette() {
+        let mut cfg = OpChartCfg { active: Series::Cpu.bit(), colors: [7, 7, 7, 7, 7, 7] };
+        assert!(opchart_reset(&mut cfg));
+        assert_eq!(cfg, OpChartCfg::default());
+        // 默认就是用户要求的「速度 + 硬盘读取 + 硬盘写入」三条。
+        assert_eq!(cfg.active_count(), 3);
+        assert!(cfg.on(Series::Speed) && cfg.on(Series::DiskRead) && cfg.on(Series::DiskWrite));
+        assert!(!cfg.on(Series::Cpu) && !cfg.on(Series::Ops) && !cfg.on(Series::DiskIo));
+        // 本来就是默认值：不该再报「改过了」，否则每点一次就白写一次状态文件。
+        assert!(!opchart_reset(&mut cfg), "无变化时不应标脏");
+    }
+
+    /// 坏状态文件可能把两个序列指到同一格：越界槽回落到「序列自身下标」，
+    /// 而那一格正好被别的序列占着。归一化必须顺延到空槽，不能放过撞色。
+    #[test]
+    fn normalizing_op_chart_breaks_colliding_colour_slots() {
+        let cfg = normalized_op_chart(Series::Speed.bit(), [3, 200, 0, 1, 2, 4]);
+        let slots: Vec<u8> = Series::ALL.iter().map(|s| cfg.slot(*s)).collect();
+        let mut uniq = slots.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), slots.len(), "归一化后仍有两条曲线同色: {slots:?}");
+        for slot in &slots {
+            assert!((*slot as usize) < PALETTE.len(), "槽位越界: {slots:?}");
+        }
+        // 第一个序列的合法且空闲的槽位必须原样保留：用户挑的颜色不能被顺手换掉。
+        assert_eq!(cfg.slot(Series::Speed), 3);
+    }
+}
+
+/// 「索引」页自动重建门控的纯函数契约。
+///
+/// 这一组测试**不碰 DLL、不碰 App、不碰时间**：门控判定全部由入参决定，所以
+/// 跨午夜、边界包含、非法时间这些最容易写错的点可以逐条固定下来。
+#[cfg(test)]
+mod index_gate_tests {
+    use super::*;
+
+    /// 用例里的 `"HH:MM"` → 分钟数；写错时间格式会在这里直接炸，而不是悄悄通过。
+    fn hm(s: &str) -> u32 {
+        parse_hhmm(s).unwrap_or_else(|| panic!("用例里的 {s} 必须是合法 HH:MM"))
+    }
+
+    fn mins(n: u64) -> Duration { Duration::from_secs(n * 60) }
+
+    #[test]
+    fn parse_hhmm_only_accepts_strict_five_byte_times() {
+        assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm("02:00"), Some(120));
+        assert_eq!(parse_hhmm("23:59"), Some(23 * 60 + 59));
+        // 首尾空白允许：用户从记事本粘过来常带空格。
+        assert_eq!(parse_hhmm(" 07:30 "), Some(7 * 60 + 30));
+        // 与 DLL 的 parse_hhmm 同一套严格规则：不补零、越界、全角冒号一律非法。
+        for bad in ["", "7:30", "2:00", "07:3", "07:300", "24:00", "02:60",
+                    "02：00", "aa:bb", "-1:00", "07-30"] {
+            assert_eq!(parse_hhmm(bad), None, "「{bad}」不该被当成合法时间");
+        }
+    }
+
+    #[test]
+    fn schedule_window_same_day_is_start_inclusive_end_exclusive() {
+        let (s, e) = (Some(hm("02:00")), Some(hm("06:00")));
+        assert!(!schedule_window_open(true, s, e, 0), "00:00 在窗口之前");
+        assert!(!schedule_window_open(true, s, e, hm("01:59")), "01:59 还没到");
+        assert!(schedule_window_open(true, s, e, hm("02:00")), "起点包含");
+        assert!(schedule_window_open(true, s, e, hm("03:30")), "窗口内部");
+        assert!(schedule_window_open(true, s, e, hm("05:59")), "最后一分钟仍在内");
+        assert!(!schedule_window_open(true, s, e, hm("06:00")), "终点不含");
+        assert!(!schedule_window_open(true, s, e, hm("23:00")), "同天窗口不跨到夜里");
+    }
+
+    #[test]
+    fn schedule_window_spans_midnight() {
+        // 22:00–03:00：跨午夜是最容易写错的一档（写成 start<now<end 就永远不成立）。
+        let (s, e) = (Some(hm("22:00")), Some(hm("03:00")));
+        assert!(!schedule_window_open(true, s, e, hm("12:00")), "中午不在窗口内");
+        assert!(!schedule_window_open(true, s, e, hm("21:59")), "21:59 还没开始");
+        assert!(schedule_window_open(true, s, e, hm("22:00")), "起点包含");
+        assert!(schedule_window_open(true, s, e, hm("23:59")), "午夜之前");
+        assert!(schedule_window_open(true, s, e, hm("00:00")), "跨过午夜仍在窗口内");
+        assert!(schedule_window_open(true, s, e, hm("02:59")), "凌晨仍未结束");
+        assert!(!schedule_window_open(true, s, e, hm("03:00")), "终点不含");
+    }
+
+    #[test]
+    fn equal_start_and_end_means_all_day() {
+        let t = Some(hm("00:00"));
+        for now in [0, 1, 12 * 60, 23 * 60 + 59] {
+            assert!(schedule_window_open(true, t, t, now), "起止相等应视为全天");
+        }
+        let nine = Some(hm("09:00"));
+        assert!(schedule_window_open(true, nine, nine, hm("08:59")));
+    }
+
+    #[test]
+    fn schedule_gate_off_or_invalid_never_blocks() {
+        let (s, e) = (Some(hm("02:00")), Some(hm("06:00")));
+        assert!(!schedule_window_open(true, s, e, hm("12:00")));
+        assert!(schedule_window_open(false, s, e, hm("12:00")), "关掉门控就该放行");
+        // 解析失败按「不限制」处理：打错一个字不该让自动索引永久失效。
+        assert!(schedule_window_open(true, None, e, hm("12:00")));
+        assert!(schedule_window_open(true, s, None, hm("12:00")));
+    }
+
+    #[test]
+    fn idle_gate_needs_enough_idle_time() {
+        assert!(idle_gate_open(true, mins(5), 5, false), "正好到点即放行");
+        assert!(idle_gate_open(true, mins(9), 5, false));
+        assert!(!idle_gate_open(true, mins(4), 5, false), "差一秒都不行");
+        assert!(!idle_gate_open(true, Duration::ZERO, 5, false));
+    }
+
+    #[test]
+    fn idle_gate_is_closed_while_file_ops_run() {
+        // 复制 / 移动 / 删除正在跑：即使已经空闲 30 分钟也不扫。
+        assert!(!idle_gate_open(true, mins(30), 5, true));
+        // 门控关掉时文件操作也不再是理由（用户明确要「按周期扫」）。
+        assert!(idle_gate_open(false, Duration::ZERO, 5, true));
+        assert!(idle_gate_open(false, Duration::ZERO, 5, false));
+    }
+
+    #[test]
+    fn interval_gate_zero_means_manual_only() {
+        assert!(!interval_gate_open(0, mins(10_000)), "0 = 只手动重建");
+        assert!(!interval_gate_open(15, mins(14)), "还没到 15 分钟");
+        assert!(interval_gate_open(15, mins(15)), "到点");
+        assert!(interval_gate_open(60, mins(90)));
+    }
+
+    #[test]
+    fn auto_due_requires_every_gate() {
+        // 全开 → 到点。
+        assert!(index_auto_due(true, false, true, true, true));
+        // 任一条不满足都不许扫（与关系，逐个翻转验证）。
+        assert!(!index_auto_due(false, false, true, true, true), "插件/自动关闭");
+        assert!(!index_auto_due(true, true, true, true, true), "正在扫描");
+        assert!(!index_auto_due(true, false, false, true, true), "周期未到");
+        assert!(!index_auto_due(true, false, true, false, true), "输入不空闲");
+        assert!(!index_auto_due(true, false, true, true, false), "不在时间段内");
+    }
+
+    #[test]
+    fn frame_has_user_input_ignores_repaint_only_frames() {
+        // 纯重绘帧：没有事件、指针没动、按钮没按下 —— 空闲计时必须继续走。
+        assert!(!frame_has_user_input(InputProbe {
+            events: 0,
+            pointer_delta: egui::Vec2::ZERO,
+            pointer_down: false,
+        }));
+        assert!(frame_has_user_input(InputProbe {
+            events: 1,
+            pointer_delta: egui::Vec2::ZERO,
+            pointer_down: false,
+        }));
+        assert!(frame_has_user_input(InputProbe {
+            events: 0,
+            pointer_delta: egui::Vec2::new(0.0, 3.0),
+            pointer_down: false,
+        }));
+        assert!(frame_has_user_input(InputProbe {
+            events: 0,
+            pointer_delta: egui::Vec2::ZERO,
+            pointer_down: true,
+        }));
+    }
+
+    #[test]
+    fn cross_midnight_window_covers_a_full_night_of_idle_rebuilds() {
+        // 组合用例：22:30–05:00 的窗口里，凌晨 01:00 必须允许自动扫描，
+        // 而白天 10:00 必须不允许 —— 这是「夜里自动索引」的原始需求。
+        let (s, e) = (Some(hm("22:30")), Some(hm("05:00")));
+        assert!(schedule_window_open(true, s, e, hm("01:00")));
+        assert!(!schedule_window_open(true, s, e, hm("10:00")));
+        assert!(index_auto_due(
+            true, false, interval_gate_open(60, mins(60)), 
+            idle_gate_open(true, mins(6), 5, false),
+            schedule_window_open(true, s, e, hm("01:00")),
+        ));
+        assert!(!index_auto_due(
+            true, false, interval_gate_open(60, mins(60)),
+            idle_gate_open(true, mins(6), 5, true),
+            schedule_window_open(true, s, e, hm("01:00")),
+        ), "夜里但文件操作还在跑，仍然不扫");
+    }
+
+    #[test]
+    fn idle_origin_takes_the_later_of_input_and_gate_change() {
+        let now = Instant::now();
+        let long_ago = now - Duration::from_secs(3600);
+        // 门控参数比输入晚 → 起点是门控时刻。
+        assert_eq!(index_idle_origin(now - Duration::from_secs(600), now), now);
+        // 输入比门控晚 → 起点是输入时刻。
+        assert_eq!(index_idle_origin(now, long_ago), now);
+        // 两者相同也无所谓，返回同一个即可。
+        assert_eq!(index_idle_origin(now, now), now);
+    }
+
+    #[test]
+    fn gate_param_change_blocks_the_first_tick_after_change() {
+        // 场景：一小时没动过（`index_last_input` 很旧），用户在设置页刚把
+        // idle_minutes / 启用开关改掉。旧实现拿那个旧戳去比空闲门，第一次 tick
+        // 就直接通过 → 立刻全盘重建。
+        let now = Instant::now();
+        let stale = now - Duration::from_secs(3600);
+        let before = IndexGateSig {
+            auto_idle: true, idle_minutes: 5, auto_schedule: false,
+            start: Some(hm("02:00")), end: Some(hm("06:00")),
+        };
+        let after = IndexGateSig { idle_minutes: 1, ..before };
+        assert!(after.changed_from(Some(before)), "改 idle_minutes 必须算「参数变了」");
+        assert!(!after.changed_from(Some(after)), "参数没变就不该反复重置");
+        assert!(after.changed_from(None), "第一帧（还没记过签名）视为变化");
+
+        // 参数刚变的那一帧：起点被抬到现在 → 空闲门关闭 → 不重建。
+        let gate_at = now;
+        let idle_ok = idle_gate_open(
+            after.auto_idle, index_idle_origin(stale, gate_at).elapsed(),
+            after.idle_minutes, false);
+        assert!(!idle_ok, "参数刚变就立刻算空闲是 bug");
+        assert!(!index_auto_due(true, false, true, idle_ok, true),
+                "门控参数变化后的第一次 tick 不许自动重建");
+
+        // 对照：参数没变、一小时没输入 → 该重建。
+        let idle_ok = idle_gate_open(
+            before.auto_idle, index_idle_origin(stale, stale).elapsed(),
+            before.idle_minutes, false);
+        assert!(idle_ok);
+        assert!(index_auto_due(true, false, true, idle_ok, true));
+    }
+
+    #[test]
+    fn gate_signature_tracks_every_gating_setting() {
+        // 签名必须覆盖空闲门与时间段门的全部输入：漏一个就会回到「刚改完设置
+        // 就立刻全盘重建」。
+        let base = IndexGateSig {
+            auto_idle: true, idle_minutes: 5, auto_schedule: true,
+            start: Some(hm("02:00")), end: Some(hm("06:00")),
+        };
+        for changed in [
+            IndexGateSig { auto_idle: false, ..base },
+            IndexGateSig { idle_minutes: 30, ..base },
+            IndexGateSig { auto_schedule: false, ..base },
+            IndexGateSig { start: Some(hm("03:00")), ..base },
+            IndexGateSig { end: Some(hm("07:00")), ..base },
+        ] {
+            assert!(changed.changed_from(Some(base)), "{changed:?} 没被签名捕捉到");
+        }
+        assert!(!base.changed_from(Some(base)));
+    }
+}
+#[cfg(test)]
+mod index_dir_stats_tests {
+    use super::*;
+
+    /// ready 快照：`s` 对目录是子树和，`k` 0/1/2 原样映射到 `IndexChild.state`。
+    #[test]
+    fn parses_ready_snapshot_with_subtree_sizes() {
+        let js = r#"{"state":"ready","complete":true,"items":{
+            "a.txt":{"s":10,"k":0,"d":0},"sub":{"s":900,"k":0,"d":1}}}"#;
+        let s = parse_index_dir_stats(js);
+        assert_eq!(s.missing_state, 2);
+        assert_eq!(s.children.len(), 2);
+        assert_eq!(s.children.get("a.txt").copied(), Some(IndexChild { size: 10, state: 0 }));
+        assert_eq!(s.children.get("sub").copied(), Some(IndexChild { size: 900, state: 0 }));
+    }
+
+    /// 「表里没有这个名字」的状态必须由插件 state 推导：
+    /// 扫描中 = 1（画扫光），其余 = 2（只剩轨道）。idle 尤其不能当成扫描中，
+    /// 否则没建过索引的机器上整页文件会永远在扫光。
+    #[test]
+    fn unknown_names_are_busy_only_while_scanning() {
+        let scanning = parse_index_dir_stats(
+            r#"{"state":"scanning","complete":false,"items":{"a.txt":{"s":3,"k":1,"d":0}}}"#);
+        assert_eq!(scanning.missing_state, 1);
+        assert_eq!(scanning.children.get("a.txt").map(|c| c.state), Some(1));
+
+        let ready = parse_index_dir_stats(r#"{"state":"ready","complete":true,"items":{}}"#);
+        assert_eq!(ready.missing_state, 2);
+
+        let idle = parse_index_dir_stats(r#"{"state":"idle","complete":false,"items":{}}"#);
+        assert_eq!(idle.missing_state, 2);
+
+        let error = parse_index_dir_stats(r#"{"state":"error","complete":false,"items":{}}"#);
+        assert_eq!(error.missing_state, 2);
+    }
+
+    /// 坏 JSON / 缺字段一律退化成「空表 + 未收录」，绝不 panic，也绝不把
+    /// 未知字段当成「已完整索引」（那会画出假的实心霓虹条）。
+    #[test]
+    fn malformed_json_degrades_to_an_empty_absent_snapshot() {
+        for bad in ["", "not json", "{}", r#"{"items":[]}"#, r#"{"state":"ready"}"#] {
+            let s = parse_index_dir_stats(bad);
+            assert!(s.children.is_empty(), "bad input must not invent children: {bad}");
+            assert_eq!(s.missing_state, 2);
+        }
+    }
+
+    /// `k` 超出 0..2 时夹到 2（未收录），不会被当成已索引。
+    #[test]
+    fn out_of_range_state_clamps_to_absent() {
+        let s = parse_index_dir_stats(r#"{"state":"ready","complete":true,
+            "items":{"a":{"s":1,"k":9,"d":0}}}"#);
+        assert_eq!(s.children.get("a").map(|c| c.state), Some(2));
+    }
+
+    /// 状态串只做子串查找，不反序列化整份 JSON。
+    #[test]
+    fn index_state_is_read_without_a_full_parse() {
+        assert_eq!(index_status_state(r#"{"state":"scanning","entries":1}"#), "scanning");
+        assert_eq!(index_status_state(r#"{"state":"ready","entries":1}"#), "ready");
+        assert_eq!(index_status_state(r#"{"entries":1}"#), "");
+        assert_eq!(index_status_state(""), "");
+    }
+
+    /// 新 ABI 的顶层 `truncated`：`items` 被截断只是「少画几行」，**不是错误**。
+    /// 解析器必须忽略未知 / 新增的顶层字段，照常交出状态和已有的子项，
+    /// 这条目录的缓存也照常用；`truncated` 本身要**显式**读出来（缺省 false），
+    /// 供状态栏的「只覆盖前 N 项」提示使用。
+    #[test]
+    fn truncated_flag_is_read_without_degrading_the_snapshot() {
+        let full = parse_index_dir_stats(
+            r#"{"state":"ready","complete":true,"items":{"a.txt":{"s":10,"k":0,"d":0}}}"#);
+        let cut = parse_index_dir_stats(
+            r#"{"state":"ready","complete":true,"truncated":true,
+                "items":{"a.txt":{"s":10,"k":0,"d":0}}}"#);
+        assert_eq!(cut.missing_state, full.missing_state);
+        assert_eq!(cut.children.len(), 1);
+        assert_eq!(cut.children.get("a.txt").copied(),
+                   Some(IndexChild { size: 10, state: 0 }));
+        // 截断标记被显式读到；缺字段 / 类型不对一律当 false（不能猜）。
+        assert!(!full.truncated, "没有 truncated 字段时必须当 false");
+        assert!(cut.truncated, "truncated:true 必须被读到");
+        assert!(!parse_index_dir_stats(
+            r#"{"state":"ready","complete":true,"truncated":"yes","items":{}}"#).truncated,
+            "非布尔的 truncated 不能当真");
+        // 截断不能把「扫描中」变成「已完整」，也不能反过来。
+        let cut_scanning = parse_index_dir_stats(
+            r#"{"state":"scanning","complete":false,"truncated":true,"items":{}}"#);
+        assert_eq!(cut_scanning.missing_state, 1);
+        assert!(cut_scanning.truncated);
+        // 全是未知字段的响应也一样（未来插件加字段不该让整列退化）。
+        let unknown = parse_index_dir_stats(
+            r#"{"state":"ready","complete":true,"v":2,"note":"x","items":{}}"#);
+        assert_eq!(unknown.missing_state, 2);
+        assert!(unknown.children.is_empty());
+        assert!(!unknown.truncated);
+    }
+
+    /// 缓存预算：只按目录数封顶不够（一个 20,000 条的大目录能吃掉几 MB），
+    /// 必须再按估算字节淘汰。
+    #[test]
+    fn cache_is_bounded_by_bytes_not_only_by_directory_count() {
+        fn snapshot(items: usize, used: u64) -> IndexDirStats {
+            let mut m: HashMap<String, IndexChild> = HashMap::new();
+            for i in 0..items {
+                m.insert(format!("item-file-{i:06}.txt"), IndexChild { size: 1, state: 0 });
+            }
+            IndexDirStats {
+                used,
+                missing_state: 2,
+                children: std::sync::Arc::new(m),
+                ..Default::default()
+            }
+        }
+        // 一个 20,000 条的目录：单条 ≈ (20+64)×1.5 = 126 B → ≈ 2.5 MB。
+        let big = snapshot(20_000, 1);
+        assert!(index_dir_stats_cost(Path::new("C:/big"), &big) > 2 * 1024 * 1024,
+                "20,000 条的目录必须记成 MB 级，否则预算形同虚设");
+        let mut cache: HashMap<PathBuf, IndexDirStats> = HashMap::new();
+        for i in 0..8u64 {
+            cache.insert(PathBuf::from(format!("C:/big{i}")), snapshot(20_000, i + 1));
+            trim_index_dir_cache(&mut cache);
+            assert!(index_dir_cache_bytes(&cache) <= INDEX_DIR_CACHE_BYTES,
+                    "第 {i} 次写入后仍超预算：{}", index_dir_cache_bytes(&cache));
+        }
+        // 最久未用的先走，最近写入的必须还在。
+        assert!(cache.contains_key(Path::new("C:/big7")));
+        assert!(!cache.contains_key(Path::new("C:/big0")));
+        assert!(cache.len() < 8);
+
+        // 预算装得下**两个**满额大目录：分屏两栏都逛大目录时不能互相挤掉。
+        let mut two: HashMap<PathBuf, IndexDirStats> = HashMap::new();
+        two.insert(PathBuf::from("C:/b0"), snapshot(20_000, 1));
+        two.insert(PathBuf::from("C:/b1"), snapshot(20_000, 2));
+        trim_index_dir_cache(&mut two);
+        assert_eq!(two.len(), 2, "两个满额目录必须同时留下（分屏场景）");
+
+        // 目录数上限仍然生效。
+        let mut many: HashMap<PathBuf, IndexDirStats> = HashMap::new();
+        for i in 0..20u64 {
+            many.insert(PathBuf::from(format!("C:/small{i}")), snapshot(2, i + 1));
+            trim_index_dir_cache(&mut many);
+        }
+        assert_eq!(many.len(), INDEX_DIR_CACHE_MAX);
+        assert!(many.contains_key(Path::new("C:/small19")));
+
+        // 单个超预算的目录不能把自己挤掉（否则列表一条都没有）。
+        let mut one: HashMap<PathBuf, IndexDirStats> = HashMap::new();
+        one.insert(PathBuf::from("C:/huge"), snapshot(400_000, 1));
+        assert!(index_dir_stats_cost(Path::new("C:/huge"), one.get(Path::new("C:/huge")).unwrap())
+                > INDEX_DIR_CACHE_BYTES);
+        trim_index_dir_cache(&mut one);
+        assert_eq!(one.len(), 1, "最后一项必须留下");
+    }
+
+    /// 记账口径必须覆盖 `HashMap<String, IndexChild>` 的真实开销，不能只算
+    /// 「名字长度 + 一点固定开销」：`String` 头 24 B、值 16 B、桶控制字节与
+    /// 装载因子折算都要算进去，否则大目录会被严重低估（预算形同虚设）。
+    #[test]
+    fn child_cost_accounts_for_string_header_and_load_factor() {
+        let name = "a.txt";
+        let per_name = name.len().saturating_add(INDEX_CHILD_OVERHEAD);
+        let mut m: HashMap<String, IndexChild> = HashMap::new();
+        m.insert(name.to_string(), IndexChild { size: 1, state: 0 });
+        let stats = IndexDirStats {
+            missing_state: 2,
+            children: std::sync::Arc::new(m),
+            ..Default::default()
+        };
+        let cost = index_dir_stats_cost(Path::new("C:/x"), &stats);
+        let expected_min = per_name * INDEX_LOAD_NUM / INDEX_LOAD_DEN;
+        assert!(cost >= expected_min,
+                "单条子项的记账 {cost} 必须 ≥ 装载因子折算后的 {expected_min}");
+        // 名字每多 10 B，记账至少多 10 B（不能因为除整而吞掉增长）。
+        let mut m2: HashMap<String, IndexChild> = HashMap::new();
+        m2.insert(format!("{name}0123456789"), IndexChild { size: 1, state: 0 });
+        let stats2 = IndexDirStats {
+            missing_state: 2,
+            children: std::sync::Arc::new(m2),
+            ..Default::default()
+        };
+        assert!(index_dir_stats_cost(Path::new("C:/x"), &stats2) >= cost + 10);
+    }
+
+    /// 分屏用错表（major）：两个标签、两个目录，各栏必须拿到自己那张表。
+    ///
+    /// 旧实现在 `Draw` 里只放一张「当前活动标签」的表，于是另一栏的行会拿自己
+    /// 目录的名字去查对面目录的表 —— 名字撞上就画错位的霓虹条，撞不上就把有
+    /// 索引的文件画成「未收录」。
+    #[test]
+    fn split_view_tabs_get_their_own_directory_tables() {
+        fn snap(name: &str, size: u64) -> IndexDirStats {
+            let mut m: HashMap<String, IndexChild> = HashMap::new();
+            m.insert(name.to_string(), IndexChild { size, state: 0 });
+            IndexDirStats {
+                missing_state: 2,
+                children: std::sync::Arc::new(m),
+                ..Default::default()
+            }
+        }
+        let left = Path::new("C:/left");
+        let right = Path::new("C:/right");
+        let mut cache: HashMap<PathBuf, IndexDirStats> = HashMap::new();
+        cache.insert(left.to_path_buf(), snap("报告.docx", 250));
+        cache.insert(right.to_path_buf(), snap("音乐.mp3", 900));
+        let by_tab = index_pane_stats([(7u64, left), (9u64, right)], &cache);
+        assert_eq!(by_tab.len(), 2);
+        // 左栏只认自己的表：有「报告.docx」、没有「音乐.mp3」。
+        assert_eq!(by_tab[&7].children.get("报告.docx").map(|c| c.size), Some(250));
+        assert!(by_tab[&7].children.get("音乐.mp3").is_none(),
+                "左栏拿到了右栏目录的表 = 分屏用错表");
+        // 右栏反过来。
+        assert_eq!(by_tab[&9].children.get("音乐.mp3").map(|c| c.size), Some(900));
+        assert!(by_tab[&9].children.get("报告.docx").is_none());
+
+        // 目录欠着表（被淘汰 / 还没取过）：空表 + 未收录，且**共用**同一份空表。
+        let by_tab = index_pane_stats(
+            [(7u64, left), (9u64, right), (11u64, Path::new("C:/gone"))], &cache);
+        assert!(by_tab[&11].children.is_empty());
+        assert_eq!(by_tab[&11].missing_state, 2);
+        assert!(std::sync::Arc::ptr_eq(&by_tab[&11].children, &empty_index_children()),
+                "缺数据的栏位必须共用同一份空表（逐帧零分配）");
+        assert_eq!(by_tab[&7].children.len(), 1, "左栏不受第三个标签影响");
+    }
+
+    /// 缓存淘汰后必须能补取回来，而且**补取频率有上界**：
+    /// 同一目录 400 ms 内最多一次，一次调用只放一个目录出闸。
+    #[test]
+    fn evicted_directories_are_refetched_at_most_once_per_400ms() {
+        let a = PathBuf::from("C:/a");
+        let b = PathBuf::from("C:/b");
+        let t0 = Instant::now();
+        let mut last: HashMap<PathBuf, Instant> = HashMap::new();
+
+        // 第一次：立刻允许（a 被选中），b 被「每帧最多一个」挡住。
+        assert_eq!(pick_index_dir_retry(&[a.clone(), b.clone()], &mut last, t0), Some(a.clone()));
+        assert_eq!(last.len(), 1, "一次调用只能放一个目录出闸");
+
+        // 同一帧再问一次：a 被 400 ms 窗口挡住，于是轮到 b —— 但一帧只调一次。
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(pick_index_dir_retry(&[a.clone(), b.clone()], &mut last, t1), Some(b.clone()));
+
+        // 400 ms 内再来：两个都在窗口里，不发起任何 FFI。
+        let t2 = t0 + Duration::from_millis(399);
+        assert_eq!(pick_index_dir_retry(&[a.clone(), b.clone()], &mut last, t2), None);
+        assert_eq!(last.len(), 2);
+
+        // 过了窗口：老记录被清掉，允许补取。
+        let t3 = t0 + Duration::from_millis(400);
+        assert_eq!(pick_index_dir_retry(&[a.clone()], &mut last, t3), Some(a.clone()));
+        // b 的时间戳（t0+16）到 t3 只过了 384 ms，还在窗口里。
+        assert_eq!(pick_index_dir_retry(&[b.clone()], &mut last, t3), None);
+        let t4 = t0 + Duration::from_millis(416);
+        assert_eq!(pick_index_dir_retry(&[b.clone()], &mut last, t4), Some(b.clone()));
+        let t5 = t4 + Duration::from_millis(100);
+        assert_eq!(pick_index_dir_retry(&[b.clone()], &mut last, t5), None);
+
+        // 空候选：什么都不做，也不会 panic。
+        assert_eq!(pick_index_dir_retry(&[], &mut last, t5), None);
+    }
+}
+
+/// 索引页两个「一次性操作」的状态机：清空判定 + 范围追加去重。
+///
+/// 真机缺陷（点「清空索引」/「添加文件夹」各自把主窗口冻死）的修法都是
+/// 「UI 只发起、工作线程完成、每帧非阻塞轮询」，因此这里覆盖的是轮询侧
+/// 真正做判断的两个纯函数。
+#[cfg(test)]
+mod index_ops_tests {
+    use super::*;
+
+    /// 清空判定只看「能解析 + entries==0 + 没有扫描在跑」。
+    #[test]
+    fn clear_verdict_requires_an_empty_and_idle_index() {
+        assert!(index_clear_verdict(Some(
+            r#"{"state":"idle","entries":0,"running":false,"dirty":true}"#)));
+        // 还留着条目：没清干净。
+        assert!(!index_clear_verdict(Some(
+            r#"{"state":"ready","entries":120000,"running":false}"#)));
+        // 扫描又开始跑了：现在的 0 条只是中间态。
+        assert!(!index_clear_verdict(Some(
+            r#"{"state":"scanning","entries":0,"running":true}"#)));
+        // 组件缺失 / JSON 坏了：一律按「没生效」处理，不要给假成功提示。
+        assert!(!index_clear_verdict(None));
+        assert!(!index_clear_verdict(Some("")));
+        assert!(!index_clear_verdict(Some("not json")));
+        assert!(!index_clear_verdict(Some(r#"{"state":"idle"}"#)),
+                "缺 entries 不能当成空索引");
+        // 插件报 busy（本帧拿不到锁）：它根本没回答「有没有条目」，
+        // 不能因为 entries 恰好是 0 就报成功。
+        assert!(!index_clear_verdict(Some(
+            r#"{"state":"busy","entries":0,"running":false}"#)),
+            "busy 不是「已清空」");
+    }
+
+    /// `state:"busy"` 的帧不覆盖上一帧状态（清空 / 收尾期间不闪烁）。
+    #[test]
+    fn busy_status_frame_keeps_the_previous_one() {
+        let mut status = r#"{"state":"scanning","entries":1200,"running":true}"#.to_owned();
+        // busy：一个字都不改，返回值 false（调用方据此不重置计时、不清缓存）。
+        assert!(!merge_index_status(&mut status, r#"{"state":"busy","entries":0}"#));
+        assert!(status.contains("\"state\":\"scanning\""), "busy 把扫描态抹掉了: {status}");
+        assert!(status.contains("\"entries\":1200"), "busy 把条目数抹成 0 了: {status}");
+        assert!(index_is_busy(r#"{"state":"busy"}"#));
+        assert!(!index_is_busy(r#"{"state":"ready"}"#));
+        assert!(!index_is_busy(""), "空串不是 busy");
+        // 真有信息才覆盖。
+        assert!(merge_index_status(&mut status, r#"{"state":"ready","entries":0}"#));
+        assert!(status.contains("\"state\":\"ready\""));
+    }
+
+    /// 目录统计 busy：有真数据就完全不动；没数据才给「索引中」占位，
+    /// **绝不能**给出「未收录」。
+    #[test]
+    fn busy_dir_stats_never_turns_a_row_into_unindexed() {
+        // 从没取到过：给占位，missing_state = 1（扫光），不是 2（未收录）。
+        let ph = busy_placeholder(None).expect("没数据必须给占位");
+        assert_eq!(ph.missing_state, 1, "busy 不能画成「未收录」");
+        assert!(ph.busy && ph.children.is_empty());
+
+        // 已有真数据：保持原样（返回 None 表示「什么都别写」）。
+        let real = IndexDirStats {
+            missing_state: 2,
+            children: std::sync::Arc::new(HashMap::from([(
+                "a.txt".to_owned(), IndexChild { size: 7, state: 0 })] )),
+            ..Default::default()
+        };
+        assert!(busy_placeholder(Some(&real)).is_none(),
+                "busy 覆盖了已经取到的真数据 → 霓虹条会闪一下再长回来");
+
+        // 上一次就是占位（连续几帧都忙）：仍然给占位，保持「索引中」。
+        let prev = IndexDirStats { missing_state: 1, busy: true, ..Default::default() };
+        assert!(busy_placeholder(Some(&prev)).is_some());
+
+        // 解析层再兜一道：busy 的 JSON 解析出来也是「索引中」+ 未 truncated。
+        let s = parse_index_dir_stats(
+            r#"{"state":"busy","complete":false,"truncated":false,"items":{}}"#);
+        assert_eq!(s.missing_state, 1, "busy JSON 被解析成未收录了");
+        assert!(!s.truncated);
+        assert!(s.children.is_empty());
+        // 正常 ready / scanning 的推导不受影响。
+        assert_eq!(parse_index_dir_stats(
+            r#"{"state":"scanning","complete":false,"items":{}}"#).missing_state, 1);
+        assert_eq!(parse_index_dir_stats(
+            r#"{"state":"ready","complete":true,"items":{}}"#).missing_state, 2);
+        assert_eq!(parse_index_dir_stats(
+            r#"{"state":"idle","complete":false,"items":{}}"#).missing_state, 2);
+    }
+
+    /// `entries` 解析：坏输入按 0，但不 panic。
+    #[test]
+    fn entries_parse_is_total() {
+        assert_eq!(index_entries(r#"{"entries":42}"#), 42);
+        assert_eq!(index_entries(r#"{"entries":0}"#), 0);
+        assert_eq!(index_entries("{}"), 0);
+        assert_eq!(index_entries(""), 0);
+        assert_eq!(index_entries("[1,2,3]"), 0);
+        assert_eq!(index_entries(r#"{"entries":"7"}"#), 0, "类型不对不猜");
+    }
+
+    /// 选择器结果只应用一次：追加成功后同一条路径再来一次就是 None。
+    #[test]
+    fn pushing_the_same_root_twice_is_a_no_op() {
+        let first = push_root_unique("", r"D:\资料").expect("第一次必须加入");
+        assert_eq!(first, r"D:\资料");
+        assert_eq!(push_root_unique(&first, r"D:\资料"), None, "重复不再追加");
+        // 大小写不同的同一条路径也算重复（Windows 路径不区分大小写）。
+        assert_eq!(push_root_unique(&first, r"d:\资料"), None);
+        // 空白 / 空串一律忽略。
+        assert_eq!(push_root_unique(&first, "   "), None);
+        assert_eq!(push_root_unique("", ""), None);
+        // 另一条真的新路径才追加，并保留原有顺序。
+        let second = push_root_unique(&first, r"E:\素材").expect("新路径应加入");
+        assert_eq!(second, r"D:\资料;E:\素材");
+    }
+
+    /// 已有 `roots` 里的空项（连续 `;;`）在追加时被规范化掉，不会污染设置。
+    #[test]
+    fn root_join_normalizes_empty_entries() {
+        let next = push_root_unique(r";D:\a;;", r"D:\b").expect("应追加");
+        assert_eq!(next, r"D:\a;D:\b");
+    }
+}
+
+/// 「打开方式浏览 / 自定义背景」两处非阻塞选择器的状态机。
+///
+/// 这两处以前都是 UI 线程同步 `pick_sync`（`while … sleep(40ms)`，最长 600 s），
+/// 真机表现为：主窗口「(未响应)」、被它拉起来的选择器也拿不到焦点、两个窗口
+/// 一起僵死、只能强杀。修法是把索引页那套 `pick_async` / `PickJob` 复用过来，
+/// 所以这里盯的是最容易复发的几条：
+///   1. 进行中重复点击被忽略（不叠加、不重建请求）；
+///   2. 两个请求各自独立、互不串；
+///   3. 结果只落地一次；
+///   4. 取消 / 超时 / 选到不可用的文件都有对应结论与文案；
+///   5. 源码层面的护栏：这两个分支里不能再出现同步 `pick_sync`。
+#[cfg(test)]
+mod ui_pick_tests {
+    use super::*;
+
+    /// ① 进行中重复点击被忽略。
+    #[test]
+    fn second_click_while_waiting_is_ignored() {
+        let mut shelf = PickShelf::default();
+        assert!(shelf.accepting(PickSlot::OpenWith));
+        assert!(shelf.install(PickSlot::OpenWith,
+                              crate::filepicker::PickJob::test_pending()));
+        assert!(!shelf.accepting(PickSlot::OpenWith), "等待中必须拒绝第二次点击");
+        // 第二份会话不能被装上：否则两路结果互相顶掉，前一个句柄被静默丢弃。
+        assert!(!shelf.install(PickSlot::OpenWith,
+                               crate::filepicker::PickJob::test_ready(Some(vec![]))),
+                "占用中不允许覆盖已有会话");
+        assert!(shelf.slot(PickSlot::OpenWith).is_some(), "原会话必须还在");
+        // 结束后（`take`）立刻恢复可接受。
+        assert!(shelf.take(PickSlot::OpenWith).is_some());
+        assert!(shelf.accepting(PickSlot::OpenWith));
+    }
+
+    /// ② 两路互不串：一路在等不影响另一路，结果各回各家、提示各写各的。
+    #[test]
+    fn the_two_picks_are_independent() {
+        let mut shelf = PickShelf::default();
+        assert!(shelf.install(PickSlot::OpenWith,
+                              crate::filepicker::PickJob::test_pending()));
+        assert!(shelf.accepting(PickSlot::Background), "另一路不受影响");
+        let png = PathBuf::from(r"C:\pics\a.png");
+        assert!(shelf.install(PickSlot::Background,
+                              crate::filepicker::PickJob::test_ready(Some(vec![png.clone()]))));
+        let mut bg = shelf.take(PickSlot::Background).expect("背景结果应存在");
+        assert_eq!(pick_step(bg.job.try_take(), Duration::ZERO),
+                   PickStep::Got(Some(vec![png])));
+        assert!(shelf.slot(PickSlot::OpenWith).is_some(), "打开方式仍在等待");
+        assert!(shelf.slot(PickSlot::Background).is_none());
+        shelf.note(PickSlot::Background, "背景已更新", true);
+        assert!(shelf.notice(PickSlot::OpenWith).is_none(), "提示不能串到另一路");
+        assert!(shelf.notice(PickSlot::Background).is_some());
+    }
+
+    /// ③ 结果只落地一次：槽位取出即清空，句柄本身也只吐一次结果。
+    #[test]
+    fn result_is_applied_only_once() {
+        let mut shelf = PickShelf::default();
+        assert!(shelf.install(PickSlot::Background, crate::filepicker::PickJob::test_ready(
+            Some(vec![PathBuf::from(r"C:\a.png")]))));
+        let mut w = shelf.take(PickSlot::Background).expect("第一次必须取到");
+        assert!(shelf.take(PickSlot::Background).is_none(), "槽位取出即清空");
+        assert!(w.job.try_take().is_some(), "结果应可取出一次");
+        assert!(w.job.try_take().is_none(), "同一份结果不会出第二遍");
+        assert!(w.job.finished());
+    }
+
+    /// ④ 轮询判定：等待中 / 已有结果 / UI 侧兜底超时。
+    #[test]
+    fn poll_step_covers_pending_result_and_timeout() {
+        assert_eq!(pick_step(None, Duration::ZERO), PickStep::Pending);
+        assert_eq!(pick_step(None, UI_PICK_TIMEOUT - Duration::from_millis(1)),
+                   PickStep::Pending);
+        assert_eq!(pick_step(None, UI_PICK_TIMEOUT), PickStep::Timeout,
+                   "到点必须放弃等待，不能让界面永久停在「等待选择…」");
+        assert_eq!(pick_step(Some(None), Duration::ZERO), PickStep::Got(None),
+                   "取消 / 起不来 / 工作线程没了都归纳为「没有路径」");
+        assert_eq!(pick_step(Some(Some(vec![PathBuf::from("x")])), Duration::ZERO),
+                   PickStep::Got(Some(vec![PathBuf::from("x")])));
+    }
+
+    /// ⑤ 打开方式：只认第一个路径，显示名取文件主名（与原同步实现一致）。
+    #[test]
+    fn openwith_choice_takes_the_first_path_and_stems_the_name() {
+        let (exe, name) = openwith_pick_choice(Some(vec![
+            PathBuf::from(r"C:\Tools\My Viewer.exe"),
+            PathBuf::from(r"C:\Tools\other.exe")])).expect("第一个必须被采用");
+        assert_eq!(exe, PathBuf::from(r"C:\Tools\My Viewer.exe"));
+        assert_eq!(name, "My Viewer");
+        assert!(openwith_pick_choice(None).is_none(), "取消不产生候选");
+        assert!(openwith_pick_choice(Some(vec![])).is_none(), "空结果不产生候选");
+    }
+
+    /// ⑥ 背景：只接受「存在且是普通文件」的路径。
+    #[test]
+    fn background_outcome_requires_an_existing_file() {
+        let (p, text, ok) = background_pick_outcome(None);
+        assert!(p.is_none() && !ok, "取消不能改动背景");
+        assert!(text.contains("已取消"));
+        assert!(background_pick_outcome(Some(vec![])).0.is_none());
+
+        let dir = std::env::temp_dir()
+            .join(format!("zf-bg-pick-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img = dir.join("bg.png");
+        std::fs::write(&img, b"png").expect("写测试文件");
+        let (p, _, ok) = background_pick_outcome(Some(vec![img.clone()]));
+        assert_eq!(p.as_deref(), Some(img.as_path()), "真实文件必须落地");
+        assert!(ok);
+
+        // 已被移走的路径 / 目录都不能当背景，否则配置里留下死路径、下次启动直接空。
+        let (p, text, ok) = background_pick_outcome(Some(vec![dir.join("gone.png")]));
+        assert!(p.is_none() && !ok);
+        assert!(text.contains("不存在"));
+        let (p, _, ok) = background_pick_outcome(Some(vec![dir.clone()]));
+        assert!(p.is_none() && !ok, "目录不能当背景");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 取 `Action::<name> => { … }` 这一分支的源码文本（到下一个分支为止）。
+    fn action_branch(src: &str, name: &str) -> String {
+        let start = src.find(&format!("Action::{name} =>")).expect("分支必须存在");
+        let rest = &src[start + 1..];
+        let end = rest.find("\n            Action::").unwrap_or(rest.len());
+        rest[..end].to_owned()
+    }
+
+    /// ⑦ 源码护栏：这两个分支里不能再出现同步 `pick_sync`，必须走非阻塞入口；
+    /// 轮询也必须真的挂在每帧的 `update` 上（否则结果永远取不回来）。
+    #[test]
+    fn the_two_action_branches_no_longer_block_on_the_picker() {
+        let src = include_str!("app.rs");
+        for name in ["OpenWithBrowse", "PickBackground"] {
+            let body = action_branch(src, name);
+            assert!(!body.contains("filepicker::pick_sync"),
+                    "Action::{name} 不能再同步等选择器（会冻死 UI 线程）");
+            assert!(body.contains("start_ui_pick"),
+                    "Action::{name} 必须走非阻塞的 start_ui_pick");
+        }
+        assert!(src.contains("self.poll_ui_picks(ctx);"),
+                "poll_ui_picks 必须每帧被调用");
+        assert!(src.contains("crate::filepicker::pick_async(None, exts, title, false)"),
+                "发起请求必须用非阻塞的 pick_async");
     }
 }

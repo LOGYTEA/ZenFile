@@ -18,14 +18,14 @@ use std::time::Duration;
 /// Motion durations in seconds.
 pub const FAST: f32 = 0.10;
 /// Hover feedback must react on the very first frames; a long symmetric curve
-/// reads as input lag. 0.20s is short enough to feel direct, long enough for the
+/// reads as input lag. 0.12s is short enough to feel direct, long enough for the
 /// fade-out to remain visible.
-pub const HOVER: f32 = 0.20;
+pub const HOVER: f32 = 0.12;
 /// A widget that was not painted for this long (scrolled out, popup closed,
 /// window asleep) must not inherit a stale hover value on its next appearance.
 const STALE_GAP: f64 = 0.25;
-pub const NORMAL: f32 = 0.20;
-pub const SLOW: f32 = 0.30;
+pub const NORMAL: f32 = 0.14;
+pub const SLOW: f32 = 0.15;
 
 const STORE_KEY: &str = "zenfile-anim-store";
 /// Hard per-kind entry cap; total state can never exceed ~4 x 320 entries.
@@ -409,17 +409,24 @@ mod tests {
     #[test]
     fn fade_ramps_both_enter_and_leave() {
         let ctx = Context::default();
+        // 采样点按时长比例取，改 `HOVER` 不会让断言失效。
+        let duration = HOVER as f64;
+        let step = duration / 4.0;
         let a = fade_frame(&ctx, 0.0, true, "hover-ramp", HOVER);
-        let b = fade_frame(&ctx, 0.05, true, "hover-ramp", HOVER);
-        let c = fade_frame(&ctx, 0.10, true, "hover-ramp", HOVER);
-        let settled = fade_frame(&ctx, 0.20, true, "hover-ramp", HOVER);
+        let b = fade_frame(&ctx, step, true, "hover-ramp", HOVER);
+        let c = fade_frame(&ctx, step * 2.0, true, "hover-ramp", HOVER);
+        let settled = fade_frame(&ctx, duration + 0.02, true, "hover-ramp", HOVER);
         assert!(a < 0.02, "第一帧不能已经全亮: {a}");
-        assert!(b > 0.4 && b < 0.85, "50ms 内必须已有明显反馈，否则像卡顿: {b}");
+        assert!(b > 0.4 && b < 0.85, "四分之一时长内必须已有明显反馈，否则像卡顿: {b}");
         assert!(c > b && c < 1.0, "进入仍在推进: {c}");
         assert!(settled > 0.99, "到时长后必须全亮: {settled}");
-        let d = fade_frame(&ctx, 0.26, false, "hover-ramp", HOVER);
-        let e = fade_frame(&ctx, 0.32, false, "hover-ramp", HOVER);
-        let f = fade_frame(&ctx, 0.38, false, "hover-ramp", HOVER);
+        let base = duration + 0.02;
+        // 翻转那一帧只记录起点，仍是全亮；下一帧（一个 60Hz 帧间隔）才开淡。
+        let flip = fade_frame(&ctx, base, false, "hover-ramp", HOVER);
+        let d = fade_frame(&ctx, base + 0.048, false, "hover-ramp", HOVER);
+        let e = fade_frame(&ctx, base + 0.09, false, "hover-ramp", HOVER);
+        let f = fade_frame(&ctx, base + duration + 0.02, false, "hover-ramp", HOVER);
+        assert!(flip > 0.99, "翻转帧仍在原位: {flip}");
         assert!(d < 0.99 && d > 0.5, "移开第一帧不能瞬间熄灭: {d}");
         assert!(e < d && e > 0.05, "淡出要有中间帧: {e}");
         assert!(f < 0.05, "淡出最终归零: {f}");
@@ -430,7 +437,7 @@ mod tests {
     fn fade_drops_stale_state_when_widget_was_absent() {
         let ctx = Context::default();
         assert!(fade_frame(&ctx, 0.0, true, "stale-hover", HOVER) < 0.02);
-        assert!(fade_frame(&ctx, 0.14, true, "stale-hover", HOVER) < 0.99);
+        assert!(fade_frame(&ctx, 0.08, true, "stale-hover", HOVER) < 0.99);
         assert!(fade_frame(&ctx, 0.20, true, "stale-hover", HOVER) > 0.99);
         let again = fade_frame(&ctx, 3.0, true, "stale-hover", HOVER);
         assert!(again < 0.02, "隔了很久再出现必须从暗开始: {again}");
@@ -463,3 +470,5 @@ mod tests {
         assert!(frame(&ctx, 0.80, true, "cell-b", 0.5));
     }
 }
+
+

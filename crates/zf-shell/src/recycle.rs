@@ -25,8 +25,10 @@ pub struct RecycleRow {
 }
 
 /// 后台操作类型。UI 只提交任务，绝不直接调 Shell API。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind { Restore, Purge, Empty }
+
+fn kind_is_empty(kind: ActionKind) -> bool { kind == ActionKind::Empty }
 
 /// id -> (大小, 是否文件夹)。删除项的内容不会变，可跨刷新复用，避免每次
 /// 都对全部条目做一遍 IShellItem2 属性查询。只保留当前存在的 id，自动收敛。
@@ -262,18 +264,36 @@ pub fn run_chunked(p: &std::sync::Arc<crate::ops::Progress>,
                    kind: ActionKind, paths: &[PathBuf]) -> Result<(), String> {
     use std::sync::atomic::Ordering;
 
-    let items: Vec<trash::TrashItem> = match kind {
-        ActionKind::Empty => state().lock()
-            .map(|g| g.items.clone()).unwrap_or_default(),
-        ActionKind::Restore | ActionKind::Purge => by_paths(paths),
+    // 「清空」先拿内存快照，而不是一上来就全量 Shell 枚举。
+    //
+    // 旧实现在这里同步调 `trash::os_limited::list()`：几百个条目就是几百次
+    // COM 属性查询，耗时可达数秒，而这期间 `done` 恒为 0——用户看到的就是
+    // 「点了清空，窗口卡在 0% 不动」。快照本来就是后台线程枚举好的，先用它
+    // 立刻开工，进度从第一项起就能推进；等主体清完再补一次枚举，把快照之后
+    // 才删进回收站的残留一并清掉（正确性不依赖快照的新鲜度）。
+    let (items, need_sweep) = match kind {
+        ActionKind::Empty => {
+            let snap = state().lock().map(|g| g.items.clone()).unwrap_or_default();
+            if snap.is_empty() {
+                // 从没进过回收站页 / 快照为空：只能同步枚举一次，没有别的来源。
+                (trash::os_limited::list().unwrap_or_default(), false)
+            } else {
+                (snap, true)
+            }
+        }
+        ActionKind::Restore | ActionKind::Purge => (by_paths(paths), false),
     };
-    let total = items.len().max(1);
+    // 分母用真实待处理条数。提交阶段用的是 UI 快照条数，两者可能不同，
+    // 不校正就会出现「38 / 738 却已到 100%」这种自相矛盾的读数。
+    p.total_live.store(items.len() as u64, Ordering::Relaxed);
     let mut first_err: Option<String> = None;
+    let mut failed = 0usize;
     // 一次 IFileOperation 只处理一个条目。批量调用里删除一个含大量文件的
     // 文件夹可能耗时数秒，且 Windows 不提供中途 Abort，取消请求只能等整批
     // 结束才被发现（表现为「正在停止…」卡死、进度恒为 0%）。逐项执行把
     // 控制点压到单项边界，取消/暂停在毫秒级生效，进度也随之逐项推进。
-    for (i, item) in items.iter().enumerate() {
+    let mut processed = 0u64;
+    for item in items.iter() {
         if let Err(e) = crate::ops::control(p) {
             set_op_busy(false);
             refresh(true);
@@ -285,29 +305,64 @@ pub fn run_chunked(p: &std::sync::Arc<crate::ops::Progress>,
             ActionKind::Purge | ActionKind::Empty =>
                 trash::os_limited::purge_all(std::iter::once(item)),
         };
-        let done = i + 1;
-        p.files_done.store(done, Ordering::Relaxed);
-        p.done.store(((done as u64) * p.total / total as u64).min(p.total),
-                     Ordering::Relaxed);
+        processed += 1;
+        // 写真实条目数，不再按 p.total 缩放。缩放值只有在分母等于提交时
+        // 快照时才成立；一旦真实回收站比快照多（清空路径必然如此），
+        // `done/total` 会算出超过 100% 或被压到远小于真实进度，连续进度
+        // 模型也就跟着算错。分母由上面的 total_live 校正，这里只报原始值。
+        p.files_done.store(processed as usize - failed, Ordering::Relaxed);
+        p.done.store(processed, Ordering::Relaxed);
         // 删完当前这一项就再检查一次；取消无需等待下一批开始。
         if let Err(e) = crate::ops::control(p) {
             set_op_busy(false);
             refresh(true);
             return Err(e);
         }
-        if let Err(e) = r {
-            first_err = Some(match kind {
-                ActionKind::Restore => format!("还原失败：{e}"),
-                ActionKind::Purge => format!("永久删除失败：{e}"),
-                ActionKind::Empty => format!("清空回收站失败：{e}"),
-            });
-            break;
+        // 单项失败不再中断整批：一个被占用的条目不该挡住其余项被清掉。
+        // 记下首个错误与失败总数，收尾时一并汇报。
+        if r.is_err() {
+            failed += 1;
+            if first_err.is_none() {
+                first_err = Some(match kind {
+                    ActionKind::Restore => format!("还原失败：{}", r.unwrap_err()),
+                    ActionKind::Purge => format!("永久删除失败：{}", r.unwrap_err()),
+                    ActionKind::Empty => format!("清空回收站失败：{}", r.unwrap_err()),
+                });
+            }
+        }
+    }
+    // 快照是「开始清空那一刻」的集合；清空期间别的程序仍可能往回收站里丢
+    // 东西。主体清完后补一次枚举，只处理快照里没有的新条目，把残留清干净。
+    // 补清同样逐项推进进度，所以曲线不会在这里突然停住。
+    if need_sweep && first_err.is_none() {
+        let known: HashSet<String> = items.iter().map(id_of).collect();
+        if let Ok(fresh) = trash::os_limited::list() {
+            let extra: Vec<trash::TrashItem> = fresh.into_iter()
+                .filter(|it| !known.contains(&id_of(it)))
+                .collect();
+            if !extra.is_empty() {
+                p.total_live.store(processed + extra.len() as u64, Ordering::Relaxed);
+                for item in &extra {
+                    if crate::ops::control(p).is_err() { break; }
+                    let _ = trash::os_limited::purge_all(std::iter::once(item));
+                    processed += 1;
+                    p.files_done.store(processed as usize - failed, Ordering::Relaxed);
+                    p.done.store(processed, Ordering::Relaxed);
+                }
+            }
         }
     }
     set_op_busy(false);
     // 成功或中途失败都可能已改变回收站内容，必须重读快照。
     refresh(true);
-    match first_err { Some(e) => Err(e), None => Ok(()) }
+    match first_err {
+        Some(e) => Err(if failed > 1 {
+            format!("{e}（共失败 {failed} 项）")
+        } else {
+            e
+        }),
+        None => Ok(()),
+    }
 }
 
 /// 删除到系统回收站（不硬删除）。给操作队列用，能拿到具体错误类型。
@@ -400,6 +455,7 @@ mod tests {
             unit: crate::ops::OpUnit::Items, total_bytes: 0,
             files_done: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             files_total: 10,
+            skipped: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             finished: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             policy: std::sync::Arc::new(std::sync::Mutex::new(crate::ops::CopyPolicy::Single)),
             effective_policy: std::sync::Arc::new(std::sync::Mutex::new(crate::ops::CopyPolicy::Single)),

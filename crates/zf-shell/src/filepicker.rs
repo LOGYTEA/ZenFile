@@ -54,6 +54,150 @@ pub fn kind_allows(kind: usize, is_dir: bool, ext: &str) -> bool {
     list.is_empty() || list.contains(&ext.to_ascii_lowercase().as_str())
 }
 
+// ---------------------------------------------------------------------------
+// 「文件名 / 路径」输入框里的绝对路径
+//
+// 真机缺陷：文件夹模式下把 `C:\...\dist` 打进「文件名」框再点「选择」，回传的
+// 却是**当前目录**，列表也不动 —— 输入框里的绝对路径被整条忽略。手工逐级下钻
+// 才能把深层目录加进索引范围，体验极差。
+//
+// 规则（与资源管理器一致，且只认**绝对**路径；纯文件名 / 空串走原有分支）：
+//   文件夹模式 + 存在的目录 → 采纳该目录
+//   文件模式   + 存在的文件 → 采纳该文件
+//   文件模式   + 存在的目录 → 进入该目录
+//   类别不符 / 不存在 / 读不到 → 页内提示，留在原地
+//
+// 判定与归一化都是纯函数，真实文件系统只通过 `PathProbe` 注入，便于单测。
+// ---------------------------------------------------------------------------
+
+/// 一次路径输入被探测到的真实情况（不碰文件系统，方便单测注入）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PathProbe {
+    /// 存在的目录。
+    Dir,
+    /// 存在的文件。
+    File,
+    /// 根本不存在。
+    Missing,
+    /// 存在但读不到（权限、被独占、路径过长…）。
+    Denied,
+}
+
+/// 「文件名 / 路径」输入框内容在**提交时**该被怎么理解。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PickInput {
+    /// 空串或纯文件名（相对形式）：完全交给原有的「cwd 拼接 / 未选中提示」逻辑。
+    Plain,
+    /// 直接采纳这个路径（已归一化，可直接回传给父进程）。
+    Adopt(PathBuf),
+    /// 文件模式下输入了存在的目录：进去（与资源管理器一致）。
+    Enter(PathBuf),
+    /// 看着像绝对路径，但不存在 / 类型不符 / 读不到。
+    Reject,
+}
+
+/// 拒绝时的页内提示文案（纯函数，方便单测钉死措辞）。
+fn pick_reject_tip(folder_mode: bool) -> &'static str {
+    if folder_mode { "路径不存在或不是文件夹" } else { "路径不存在或不是文件" }
+}
+
+/// 是否形如**绝对**路径（相对名一律不猜，交回原有逻辑）。
+///
+/// 只在 Windows 上认盘符 / UNC / 盘根三种形式；`C:rel`（驱动器相对）故意不算，
+/// 它并不是用户心里的「绝对路径」。
+fn is_absolute_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if std::path::MAIN_SEPARATOR != '\\' { return s.starts_with('/'); }
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return true;
+    }
+    if b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2] != b'?' && b[2] != b'.' {
+        return true;
+    }
+    b.first() == Some(&b'\\')
+}
+
+/// 归一化后**不能再被剥掉**的前缀长度：`C:\`、`\\server\share`、`\`、`/`。
+///
+/// 没有它，`C:\x\y\` 会被一路剥到 `C:`（驱动器相对，父进程 `is_dir()` 直接假）。
+fn root_floor(s: &str) -> usize {
+    let b = s.as_bytes();
+    if std::path::MAIN_SEPARATOR != '\\' {
+        return usize::from(s.starts_with('/'));
+    }
+    if b.len() >= 2 && b[0] == b'\\' && b[1] == b'\\' {
+        // UNC 根 = `\\server\share`：第 4 个分隔符（share 之后那个）的位置。
+        let mut seps = 0usize;
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'\\' {
+                seps += 1;
+                if seps == 4 { return i; }
+            }
+        }
+        s.len()
+    } else if b.len() >= 2 && b[1] == b':' {
+        if b.len() >= 3 && b[2] == b'\\' { 3 } else { 2 }
+    } else if b.first() == Some(&b'\\') {
+        1
+    } else {
+        0
+    }
+}
+
+/// 把用户在输入框里敲的一段文本归一化成可回传的路径；不是绝对路径就返回 None。
+///
+/// 归一化三件事：
+///  1. 正斜杠统一成平台分隔符（`C:/x/y` → `C:\x\y`，Windows 两种都能跑，
+///     统一是为了父进程写进 `roots` 后显示与去重一致）。
+///  2. 去掉 Win32 设备前缀 `\\?\` / `\\.\`（`\\?\UNC\s\sh` → `\\s\sh`）。
+///     **绝不**用 `canonicalize`：它会在 Windows 上吐 `\\?\C:\...`，父进程里
+///     那套按 `;` 拆根的插件字符串会带着诡异前缀，也不好展示。
+///  3. 去掉尾分隔符，但保住根（`C:\` / `\\server\share`）。
+fn normalize_input_path(text: &str) -> Option<PathBuf> {
+    let raw = text.trim();
+    if raw.is_empty() { return None; }
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut s: String = if sep == '\\' { raw.replace('/', "\\") } else { raw.to_owned() };
+    if sep == '\\' {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = match rest.strip_prefix("UNC\\") {
+                Some(unc) => format!(r"\\{unc}"),
+                None => rest.to_owned(),
+            };
+        } else if let Some(rest) = s.strip_prefix(r"\\.\") {
+            s = rest.to_owned();
+        }
+    }
+    if !is_absolute_like(&s) { return None; }
+    let floor = root_floor(&s);
+    while s.len() > floor && s.ends_with(sep) { s.pop(); }
+    if s.is_empty() || !is_absolute_like(&s) { return None; }
+    Some(PathBuf::from(s))
+}
+
+/// 真实文件系统探测：不 panic、不递归、不阻塞（单次 `metadata`）。
+fn probe_path(p: &Path) -> PathProbe {
+    match std::fs::metadata(p) {
+        Ok(md) if md.is_dir() => PathProbe::Dir,
+        Ok(_) => PathProbe::File,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathProbe::Missing,
+        Err(_) => PathProbe::Denied,
+    }
+}
+
+/// 判定表本体（纯函数）：输入 → 采纳 / 进入 / 拒绝 / 交给原逻辑。
+fn classify_pick_input(text: &str, folder_mode: bool,
+                       probe: impl Fn(&Path) -> PathProbe) -> PickInput {
+    let Some(path) = normalize_input_path(text) else { return PickInput::Plain };
+    match (probe(&path), folder_mode) {
+        (PathProbe::Dir, true) => PickInput::Adopt(path),
+        (PathProbe::Dir, false) => PickInput::Enter(path),
+        (PathProbe::File, false) => PickInput::Adopt(path),
+        (PathProbe::File, true) => PickInput::Reject,
+        (PathProbe::Missing, _) | (PathProbe::Denied, _) => PickInput::Reject,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PickerConfig {
     pub out: PathBuf,
@@ -168,13 +312,21 @@ pub fn parse_args(args: &[String]) -> PickerConfig {
     cfg.normalized()
 }
 
-/// Modal helper used by ZenFile's own "choose wallpaper / choose app" actions.
+/// **阻塞**版选择器 —— 只有不在 UI 线程上的调用者才可以用它。
+///
+/// 机制（为什么它绝不能跑在 UI 线程上，见 `pick_async`）：
+///   * 起一个**独立进程**（`ZenFile.exe --pick …`）画选择器窗口；
+///   * 父进程在这个循环里每 40 ms 轮询一次结果文件 `--pick-out`（子进程在
+///     「选择 / 取消」时一次性写入 `OK\n<paths>` 或 `CANCEL\n`）；
+///   * 600 s 兜底，超时或子进程自己退出就 kill 掉。
+///
+/// 也就是说选择器与父进程唯一的数据通道是那个临时文件，**不依赖父窗口的
+/// 消息循环**。所以把它挪到工作线程是完全安全的：父窗口照常 pump 消息，
+/// 子进程照常读写自己那份文件。
 pub fn pick_sync(start: Option<&Path>, exts: &[&str], title: &str,
                  folder_mode: bool) -> Option<Vec<PathBuf>> {
     let exe = std::env::current_exe().ok()?;
-    let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
-    let out = std::env::temp_dir()
-        .join(format!("zenfile-pick-{}-{}.txt", std::process::id(), stamp));
+    let out = pick_result_path();
     let _ = std::fs::remove_file(&out);
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--pick").arg("--pick-out").arg(&out).arg("--pick-title").arg(title);
@@ -182,7 +334,7 @@ pub fn pick_sync(start: Option<&Path>, exts: &[&str], title: &str,
     if !exts.is_empty() { cmd.arg("--pick-filter").arg(exts.join(",")); }
     if folder_mode { cmd.arg("--pick-folder"); }
     let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let deadline = Instant::now() + PICK_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(text) = std::fs::read_to_string(&out) {
             let _ = child.wait();
@@ -203,6 +355,152 @@ pub fn pick_sync(start: Option<&Path>, exts: &[&str], title: &str,
     let _ = child.kill();
     let _ = std::fs::remove_file(&out);
     None
+}
+
+/// 选择器结果文件的唯一化路径（同一毫秒并发两次也不会撞）。
+fn pick_result_path() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis()).unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "zenfile-pick-{}-{}-{}.txt", std::process::id(), stamp, n))
+}
+
+/// 选择器最长等待时间（与 `pick_sync` 的 600 s 兜底一致）。
+const PICK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// 一次**非阻塞**选择请求：UI 线程只发起、不等待。
+///
+/// ## 为什么必须这样（缺陷 B 的根因）
+///
+/// `pick_sync` 是一个 `while … sleep(40ms)` 的轮询循环。以前索引页的
+/// 「添加文件夹 / 添加文件」直接在 `App::update` 里调用它，于是 UI 线程
+/// 停在 `update` 里最长 600 s：winit 的消息循环不再 pump，主窗口变成
+/// 「(未响应)」；而选择器是独立进程、自己 pump，看起来是活的，但它是被
+/// 一个**僵死在前台的父窗口**拉起来的，`SetForegroundWindow` 在「前台窗口
+/// 属于无响应线程」时会被系统拒绝，点击落不进选择器 —— 于是两个窗口互相
+/// 僵住，只能强杀。
+///
+/// 现在：`pick_async` 立刻返回一个 `PickJob`，轮询循环跑在
+/// `zenfile-pick-wait` 工作线程里，结果通过 `std::sync::mpsc` 回投；UI 在
+/// 每帧的 `App::poll_index_ops` 里 `try_take()`，**永不阻塞**。
+pub fn pick_async(start: Option<&Path>, exts: &[&str], title: &str,
+                  folder_mode: bool) -> Option<PickJob> {
+    // 参数先拷成 owned：工作线程里再起选择器子进程（`CreateProcess` 在哪个
+    // 线程上调用都一样，UI 线程不必参与）。
+    let start = start.map(|p| p.to_path_buf());
+    let exts: Vec<String> = exts.iter().map(|e| (*e).to_owned()).collect();
+    let title = title.to_owned();
+    // 结果文件路径在**参数生成时**就定下来（唯一），工作线程与 UI 都不会猜错。
+    let out = pick_result_path();
+    let _ = std::fs::remove_file(&out);
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
+    // 工作线程自己兜底：即使 UI 已经不再取结果（窗口关了 / 用户又点了别的
+    // 按钮），600 s 或子进程退出后它也会收尾并退出，不会泄漏进程。
+    let out_thread = out.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zenfile-pick-wait".to_owned())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut result: Option<Vec<PathBuf>> = None;
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(_) => { let _ = tx.send(None); return; }
+            };
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--pick").arg("--pick-out").arg(&out_thread)
+                .arg("--pick-title").arg(&title);
+            if let Some(p) = start.as_ref() { cmd.arg("--pick-start").arg(p.as_os_str()); }
+            if !exts.is_empty() { cmd.arg("--pick-filter").arg(exts.join(",")); }
+            if folder_mode { cmd.arg("--pick-folder"); }
+            let Ok(mut child) = cmd.spawn() else {
+                // 选择器起不来：按「取消」回投，UI 只显示一条页内提示。
+                let _ = tx.send(None);
+                return;
+            };
+            let deadline = Instant::now() + PICK_TIMEOUT;
+            while Instant::now() < deadline {
+                if let Ok(text) = std::fs::read_to_string(&out_thread) {
+                    let _ = child.wait();
+                    let mut lines = text.lines();
+                    if lines.next() == Some("OK") {
+                        let v: Vec<PathBuf> = lines.filter(|s| !s.is_empty())
+                            .map(PathBuf::from).collect();
+                        if !v.is_empty() { result = Some(v); }
+                    }
+                    break;
+                }
+                if let Ok(Some(_)) = child.try_wait() { break; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if Instant::now() >= deadline {
+                // 兜底：超时就杀掉选择器，别让一个看不见的子进程永远挂着。
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_file(&out_thread);
+            // UI 侧接收端已经丢弃（窗口关闭）时这里失败，忽略即可。
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    Some(PickJob { rx, done: false })
+}
+
+/// `pick_async` 的句柄。结果**最多取出一次**：取到之后句柄进入「已完成」，
+/// 后续 `try_take` 一律返回 `None`（否则调用方一旦忘记丢弃句柄，就会把同一份
+/// 结果应用两遍，例如同一条根被追加两次）。
+pub struct PickJob {
+    rx: std::sync::mpsc::Receiver<Option<Vec<PathBuf>>>,
+    done: bool,
+}
+
+impl PickJob {
+    /// 非阻塞取结果：
+    ///   * `None` = 还没有结果（继续等下一帧），或本次结果已经被取走；
+    ///   * `Some(Some(paths))` = 已选中；
+    ///   * `Some(None)` = 取消 / 超时 / 选择器起不来。
+    pub fn try_take(&mut self) -> Option<Option<Vec<PathBuf>>> {
+        if self.done { return None; }
+        match self.rx.try_recv() {
+            Ok(v) => { self.done = true; Some(v) }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            // 工作线程没来得及投递就没了：按「取消」处理，绝不卡住界面。
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.done = true;
+                Some(None)
+            }
+        }
+    }
+
+    /// 是否已经出过结果（调用方据此把会话状态清回 idle）。
+    pub fn finished(&self) -> bool { self.done }
+}
+
+/// **仅供单测**构造 `PickJob`：真实句柄要起选择器子进程，单测里起不来，而
+/// 「等待中 / 已出结果 / 结果只取一次」这套状态机又必须被验证（打开方式与
+/// 自定义背景两处都靠它）。两个构造函数**不创建任何进程、不碰文件系统**。
+#[cfg(test)]
+impl PickJob {
+    /// 工作线程还在轮询（永远不会有结果投递）。
+    pub fn test_pending() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 发送端必须活到测试结束：一旦 drop，接收端就变成 Disconnected，
+        // 会被当成「工作线程没了」而立刻返回 `Some(None)`。
+        Box::leak(Box::new(tx));
+        Self { rx, done: false }
+    }
+
+    /// 结果**已经**投递好（工作线程已退出）。
+    pub fn test_ready(result: Option<Vec<PathBuf>>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(result);
+        drop(tx);
+        Self { rx, done: false }
+    }
 }
 
 fn load_theme() -> Theme {
@@ -283,6 +581,8 @@ pub struct PickerApp {
     preview_open: bool,
     scroll: f32,
     error: Option<String>,
+    /// 最后一条错误文案：`error` 被清空后仍要用它把淡出画完，否则提示会「硬消失」。
+    error_last: String,
     favorites: Vec<PathBuf>,
     recent: Vec<PathBuf>,
     nav_targets: Vec<PathBuf>,
@@ -333,7 +633,7 @@ impl PickerApp {
             query: String::new(), address: String::new(), address_edit: false,
             pending_nav: None, name: default_name, view: View::List,
             sort: Sort::Name, desc: false, kind: 0, show_hidden: false,
-            preview_open: true, scroll: 0.0, error: None,
+            preview_open: true, scroll: 0.0, error: None, error_last: String::new(),
             favorites: load_paths("picker_favorites.json"),
             recent: load_paths("picker_recent.json"),
             nav_targets: Vec::new(), crumb_targets: Vec::new(),
@@ -472,6 +772,18 @@ impl PickerApp {
     }
 
     fn confirm(&mut self, ctx: &Context) {
+        // 输入框里是**绝对路径**时以输入为准（真机缺陷：文件夹模式下这段文本被
+        // 整条忽略，点「选择」回传的是当前目录）。空串 / 纯文件名不受影响，
+        // 继续走下面的原有分支。
+        match classify_pick_input(&self.name, self.cfg.folder_mode, probe_path) {
+            PickInput::Adopt(p) => { self.finish_with(vec![p], ctx); return; }
+            PickInput::Enter(p) => { self.navigate(p, true); return; }
+            PickInput::Reject => {
+                self.error = Some(pick_reject_tip(self.cfg.folder_mode).to_owned());
+                return;
+            }
+            PickInput::Plain => {}
+        }
         let mut paths: Vec<PathBuf> = self.sel.iter().filter(|&p| if self.cfg.folder_mode { p.is_dir() } else { p.is_file() }).cloned()
             .collect();
         if paths.is_empty() && !self.name.trim().is_empty() && !self.cfg.folder_mode {
@@ -483,6 +795,11 @@ impl PickerApp {
             paths.push(self.cwd.clone());
         }
         if paths.is_empty() { self.error = Some("请先选中一个文件或文件夹".into()); return; }
+        self.finish_with(paths, ctx);
+    }
+
+    /// 选中结果的统一出口：排序 → 单选截断 → 写结果 → 关窗。
+    fn finish_with(&mut self, mut paths: Vec<PathBuf>, ctx: &Context) {
         paths.sort();
         if !self.cfg.multi { paths.truncate(1); }
         self.cfg.write_result(&paths);
@@ -667,14 +984,19 @@ impl eframe::App for PickerApp {
             self.draw_body(ui, p, ctx, body_r, &mut cmds, a, now);
             self.draw_footer_band(ui, p, ctx, foot_r, &mut cmds, a);
             self.draw_status(p, status_r, a, now);
-            if let Some(e) = &self.error {
+            if let Some(e) = self.error.clone() { self.error_last = e; }
+            // 页内提示淡入淡出：`error` 被清掉（换目录 / 重新选择）时用它自己的
+            // 0→1 过渡把最后一条文案画完，提示不会「硬消失」。
+            let err_a = anim::fade(ctx, "zfp-error-fade", self.error.is_some(), anim::SLOW);
+            if err_a > 0.004 && !self.error_last.is_empty() {
                 let er = Rect::from_min_size(
                     egui::pos2(sr.left() + 12.0, foot_r.top() - 26.0),
                     egui::vec2(sr.width() - 24.0, 24.0));
                 p.rect_filled(er, CornerRadius::same(4),
-                              anim::dim(self.t.danger, 0.16));
+                              anim::dim(self.t.danger, 0.16 * err_a));
                 text(p, egui::pos2(er.left() + 10.0, er.center().y),
-                     &fit(e, er.width() - 20.0, 10.5), 10.5, self.t.danger);
+                     &fit(&self.error_last, er.width() - 20.0, 10.5), 10.5,
+                     anim::dim(self.t.danger, err_a));
             }
         });
 
@@ -1371,6 +1693,47 @@ impl PickerApp {
 mod tests {
     use super::*;
 
+    /// 非阻塞句柄的核心契约：结果**只取出一次**。
+    ///
+    /// 缺陷 B（索引页「添加文件夹」把主窗口和选择器一起冻死）的修法就是
+    /// 「UI 只发起 → 工作线程轮询 → 每帧 `try_take`」。若同一份结果能在两帧里
+    /// 被取到两次，用户选一次目录会被追加两条根、白扫两遍盘。
+    #[test]
+    fn pick_job_yields_its_result_exactly_once() {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
+        let mut job = PickJob { rx, done: false };
+        // 还没结果：不能阻塞，也不能被当成「取消」。
+        assert!(job.try_take().is_none());
+        assert!(!job.finished());
+        tx.send(Some(vec![PathBuf::from(r"C:\资料")])).unwrap();
+        assert_eq!(job.try_take(), Some(Some(vec![PathBuf::from(r"C:\资料")])));
+        assert!(job.finished());
+        // 已经出过结果：后面一律 None（调用方即使忘丢弃句柄也不会重复应用）。
+        assert!(job.try_take().is_none());
+        assert!(job.try_take().is_none());
+    }
+
+    /// 工作线程没投递就消失（被杀 / panic）时按「取消」处理 —— 界面必须能
+    /// 从「等待选择…」退回可用状态，绝不能再卡住。
+    #[test]
+    fn dropped_worker_reads_as_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
+        let mut job = PickJob { rx, done: false };
+        drop(tx);
+        assert_eq!(job.try_take(), Some(None));
+        assert!(job.finished());
+        assert!(job.try_take().is_none(), "取消也只报一次");
+    }
+
+    /// 每次请求的结果文件路径互不相同（并发两次选择器也不会互相覆盖）。
+    #[test]
+    fn result_paths_are_unique_per_request() {
+        let a = pick_result_path();
+        let b = pick_result_path();
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("zenfile-pick-"));
+    }
+
     #[test]
     fn url_protocol_args_are_decoded() {
         let dir = std::env::temp_dir().join("zfp-url-test");
@@ -1425,5 +1788,168 @@ mod tests {
         cfg.write_cancel();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "CANCEL\n");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// 「文件名 / 路径」输入框里的绝对路径 → 采纳 / 进入 / 拒绝。
+    ///
+    /// 真机缺陷：文件夹模式下输入 `C:\...\dist` 点「选择」回传的是当前目录。
+    /// 这里把判定表逐格钉死；文件系统不参与（`PathProbe` 注入），所以每个
+    /// 分支都可复现、与机器状态无关。
+    #[cfg(windows)]
+    mod pick_input_paths {
+        use super::*;
+
+        fn dir(_p: &Path) -> PathProbe { PathProbe::Dir }
+        fn file(_p: &Path) -> PathProbe { PathProbe::File }
+        fn missing(_p: &Path) -> PathProbe { PathProbe::Missing }
+        fn denied(_p: &Path) -> PathProbe { PathProbe::Denied }
+
+        fn norm(text: &str) -> String {
+            normalize_input_path(text)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<none>".into())
+        }
+
+        /// 判定表（输入 × 模式 × 探测 → 结论）。
+        ///
+        /// ```text
+        /// 输入                          模式   探测     结论
+        /// C:\x\y                        文件夹 Dir  采纳 C:\x\y
+        /// C:/x/y                        文件夹 Dir  采纳 C:\x\y（正斜杠归一）
+        /// C:\x\y\                       文件夹 Dir  采纳 C:\x\y（去尾分隔符）
+        /// \\server\share\dir            文件夹 Dir  采纳（UNC 保留 \\ 形式）
+        /// \\server\share\dir\           文件夹 Dir  采纳 \\server\share\dir
+        /// C:\x\y                        文件   Dir  进入 C:\x\y
+        /// C:\x\y\a.txt                  文件   File 采纳 C:\x\y\a.txt
+        /// C:\x\y                        文件夹 File 拒绝 +「不是文件夹」
+        /// C:\x\y                        文件夹 Missing/Denied 拒绝 +「路径不存在」
+        /// notes.txt / 相对名             任何   -    维持现状（Plain）
+        /// 空串 / 纯空白                  任何   -    维持现状（Plain）
+        /// ```
+        #[test]
+        fn folder_mode_adopts_existing_absolute_dir() {
+            assert_eq!(classify_pick_input(r"C:\x\y", true, dir),
+                       PickInput::Adopt(PathBuf::from(r"C:\x\y")));
+        }
+
+        #[test]
+        fn folder_mode_adopts_forward_slash_dir() {
+            assert_eq!(classify_pick_input("C:/x/y", true, dir),
+                       PickInput::Adopt(PathBuf::from(r"C:\x\y")));
+        }
+
+        #[test]
+        fn folder_mode_strips_trailing_separator() {
+            assert_eq!(norm(r"C:\x\y\"), r"C:\x\y");
+            assert_eq!(norm(r"C:\x\y\\"), r"C:\x\y");
+            assert_eq!(norm("c:/x/y/"), r"c:\x\y");
+            assert_eq!(classify_pick_input(r"C:\x\y\", true, dir),
+                       PickInput::Adopt(PathBuf::from(r"C:\x\y")));
+        }
+
+        #[test]
+        fn folder_mode_adopts_unc_dir() {
+            assert_eq!(classify_pick_input(r"\\server\share\dir", true, dir),
+                       PickInput::Adopt(PathBuf::from(r"\\server\share\dir")));
+            // 尾分隔符只剥到 UNC 根之后，`\\server\share` 自己绝不能被剥成 `\\server`。
+            assert_eq!(norm(r"\\server\share\dir\"), r"\\server\share\dir");
+            assert_eq!(norm(r"\\server\share\"), r"\\server\share");
+            assert_eq!(norm(r"\\server\share"), r"\\server\share");
+        }
+
+        #[test]
+        fn roots_survive_trailing_trim() {
+            // 盘根 / UNC 根是「根」，不是「带尾分隔符的路径」。
+            assert_eq!(norm(r"C:\"), r"C:\");
+            assert_eq!(norm("C:/"), r"C:\");
+            assert_eq!(norm(r"\x\y"), r"\x\y");
+        }
+
+        #[test]
+        fn file_mode_enters_existing_dir() {
+            assert_eq!(classify_pick_input(r"C:\x\y", false, dir),
+                       PickInput::Enter(PathBuf::from(r"C:\x\y")));
+            assert_eq!(classify_pick_input(r"C:\x\y\", false, dir),
+                       PickInput::Enter(PathBuf::from(r"C:\x\y")));
+        }
+
+        #[test]
+        fn file_mode_adopts_existing_file() {
+            assert_eq!(classify_pick_input(r"C:\x\y\a.txt", false, file),
+                       PickInput::Adopt(PathBuf::from(r"C:\x\y\a.txt")));
+        }
+
+        #[test]
+        fn folder_mode_rejects_file() {
+            assert_eq!(classify_pick_input(r"C:\x\y\a.txt", true, file),
+                       PickInput::Reject);
+            assert_eq!(pick_reject_tip(true), "路径不存在或不是文件夹");
+        }
+
+        #[test]
+        fn missing_and_denied_paths_are_rejected() {
+            assert_eq!(classify_pick_input(r"C:\nope\nope", true, missing), PickInput::Reject);
+            assert_eq!(classify_pick_input(r"C:\nope\nope", false, missing), PickInput::Reject);
+            // 存在但读不到（权限 / 被独占 / 超长）：同样只提示，绝不采纳。
+            assert_eq!(classify_pick_input(r"C:\Windows\System32\config", true, denied),
+                       PickInput::Reject);
+            assert_eq!(classify_pick_input(r"C:\Windows\System32\config", false, denied),
+                       PickInput::Reject);
+            assert_eq!(pick_reject_tip(false), "路径不存在或不是文件");
+        }
+
+        #[test]
+        fn relative_names_and_empty_input_keep_legacy_behaviour() {
+            for text in ["", "   ", "notes.txt", r"sub\dir", "..", ".", r"C:rel"] {
+                assert_eq!(classify_pick_input(text, true, dir), PickInput::Plain, "{text:?}");
+                assert_eq!(classify_pick_input(text, false, file), PickInput::Plain, "{text:?}");
+            }
+            // `C:rel` 是「驱动器相对」，不是绝对路径 —— 不能被当成某盘下的目录。
+            assert_eq!(normalize_input_path(r"C:rel"), None);
+        }
+
+        /// 回传契约：**不能**出现 `\\?\` 前缀，否则父进程那套「按 `;` 拆根再
+        /// `is_dir()`」的判定会把正常目录当成坏路径。
+        #[test]
+        fn verbatim_prefix_is_stripped() {
+            assert_eq!(norm(r"\\?\C:\x\y"), r"C:\x\y");
+            assert_eq!(norm(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
+            assert_eq!(norm(r"\\.\C:\x\y"), r"C:\x\y");
+            for text in [r"\\?\C:\x\y", r"\\?\UNC\server\share\dir"] {
+                let out = norm(text);
+                assert!(!out.contains("?\\"), "{out}");
+                assert!(!out.starts_with(r"\\?\"), "{out}");
+            }
+        }
+
+        /// 端到端：真实文件系统探测（`probe_path`）+ 真实目录 → 采纳。
+        ///
+        /// 这条用临时目录跑真 `metadata`，证明「判定表」在真机上走通，
+        /// 且归一化后的路径父进程 `Path::is_dir()` 判定为真。
+        #[test]
+        fn real_dir_is_adopted_with_live_probe() {
+            let dir = std::env::temp_dir().join("zfp-pick-path-test");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = dir.to_string_lossy().into_owned();
+            // 三种常见写法都要落到同一个目录上。
+            for typed in [text.clone(), text.replace('\\', "/"), format!("{text}\\")] {
+                match classify_pick_input(&typed, true, probe_path) {
+                    PickInput::Adopt(p) => {
+                        assert!(p.is_dir(), "{p:?}");
+                        assert!(!p.to_string_lossy().contains("?\\"));
+                    }
+                    other => panic!("{typed:?} → {other:?}"),
+                }
+            }
+            // 文件模式给目录 → 进入同一个目录。
+            assert_eq!(classify_pick_input(&text, false, probe_path),
+                       PickInput::Enter(dir.clone()));
+            // 不存在的绝对路径 → 拒绝（只提示，不动 cwd）。
+            let ghost = dir.join("ghost-sub-dir");
+            assert_eq!(classify_pick_input(&ghost.to_string_lossy(), true, probe_path),
+                       PickInput::Reject);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

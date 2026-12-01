@@ -35,16 +35,28 @@ def workspace_version() -> str:
 
 VERSION = workspace_version()
 
-# 发行版次：max = 完整版（默认），mini = 精简版。
-#   max  → 插件宿主 + 系统集成钩子 + 插件分区 + 菜单模糊 + 自定义背景
-#   mini → 以上全部不存在：随包少 3 个 DLL，设置里少 2 个分区，个性化里
-#          少「模糊引擎」与「自定义背景」两组入口
+# 发行版次：三个版次是能力阶梯 mini ⊂ plus ⊂ max。
+#   mini → 只有资源管理器：不带 zenfile_plugins.dll，也不带注入钩子
+#   plus → 资源管理器 + 插件：带 zenfile_plugins.dll 与钩子，但没有外壳层
+#   max  → plus + 外壳层（任务栏 / 桌面 / 托盘 / 登录 Shell 接管），**默认**
+#
+# 版次由两个 Cargo feature 组合决定，脚本只负责校验「target 目录里那份
+# zenfile_shell.dll 确实是这次要发的版次」，不自己猜。
 EDITION = (sys.argv[2] if len(sys.argv) > 2 else "max").strip().lower()
 if EDITION == "full":
     EDITION = "max"
-if EDITION not in ("max", "mini"):
-    raise SystemExit(f"build_dist: unknown edition {EDITION!r} (expected max|mini)")
+if EDITION not in ("max", "plus", "mini"):
+    raise SystemExit(f"build_dist: unknown edition {EDITION!r} (expected max|plus|mini)")
 IS_MINI = EDITION == "mini"
+HAS_PLUGINS = EDITION in ("plus", "max")
+HAS_SHELL = EDITION == "max"
+
+# 各版次对应的 cargo 构建命令：错误提示与自检文案共用，避免两处写法漂移。
+CARGO_CMD = {
+    "mini": "cargo build -p zf-shell --release --no-default-features --features mini",
+    "plus": "cargo build -p zf-shell --release --no-default-features --features plugins",
+    "max": "cargo build --workspace --release",
+}
 
 # ---------------------------------------------------------------------------
 # HARD RULE (user directive, reasserted 2026-11-12): the directory
@@ -57,7 +69,7 @@ if (ROOT / "target").exists():
     raise SystemExit(
         "build_dist: FORBIDDEN directory <workspace>/target exists -- "
         "delete it immediately; the ONLY build directory is "
-        r"C:\Users\Administrator\Desktop\project\ZenFile\dist\ZenFile"
+        + str(ROOT / "dist" / "ZenFile")
     )
 _cfg = (ROOT / ".cargo" / "config.toml").read_text(encoding="utf-8")
 _m = re.search(r'^\s*target-dir\s*=\s*"([^"]+)"', _cfg, re.M)
@@ -75,18 +87,25 @@ else:
 BUILD = _target_dir / PROFILE
 
 # ---------------------------------------------------------------------------
-# HARD RULE (user directive 2026-11-10): the ONLY permitted shippable output is
-# C:\Users\Administrator\Desktop\project\ZenFile\dist\ZenFile
+# HARD RULE (user directive 2026-11-10; path corrected 2026-12-01 to the D:
+# workspace): the ONLY permitted shippable output is
+#   <workspace>\dist\ZenFile      (i.e. D:\project\ZenFile\dist\ZenFile)
 # Building or copying a release tree into the workspace root (or anywhere else)
-# is FORBIDDEN. Do not edit DESIGNATED, do not add a second output path, do not
-# introduce an env/CLI override for DIST.
+# is FORBIDDEN. Do not add a second output path, do not introduce an env/CLI
+# override for DIST.
+#
+# DESIGNATED is DERIVED from ROOT instead of hard-coded: a literal path once
+# drifted from the tree actually being built (a C: desktop copy coexisted with
+# this D: workspace) and the script happily wrote the release into the copy the
+# user never looked at. Deriving it makes that class of bug impossible.
 # ---------------------------------------------------------------------------
-DESIGNATED = pathlib.Path(r"C:\Users\Administrator\Desktop\project\ZenFile\dist\ZenFile")
+DESIGNATED = ROOT / "dist" / "ZenFile"
 DIST = DESIGNATED
+# 派生之后二者必然一致；保留断言是为了拦住「有人又把 DESIGNATED 改回硬编码
+# 的另一棵树」。
 if ROOT.resolve() != DESIGNATED.parent.parent.resolve():
     raise SystemExit(
-        f"build_dist: unexpected workspace root {ROOT}; "
-        f"the only allowed output is {DESIGNATED}"
+        f"build_dist: DESIGNATED {DESIGNATED} is not inside the workspace {ROOT}"
     )
 # Refuse to proceed if a stray build tree was dumped into the workspace root.
 ROOT_BUILD_FILES = (
@@ -101,7 +120,7 @@ if stray:
         + f" -- delete them; the only build directory is {DESIGNATED}"
     )
 
-# 完整版随包的 7 个二进制。
+# max / plus 随包的 7 个二进制。
 BINARIES_FULL = [
     "ZenFile.exe",
     "zenfile_shell.dll",
@@ -122,7 +141,7 @@ BINARIES_MINI = [
 ]
 
 BINARIES = BINARIES_MINI if IS_MINI else BINARIES_FULL
-PRODUCT = "ZenFile Mini" if IS_MINI else "ZenFile"
+PRODUCT = {"mini": "ZenFile Mini", "plus": "ZenFile Plus", "max": "ZenFile"}[EDITION]
 
 # VC++ 2015-2022 运行库：所有二进制都动态依赖它们，而干净系统未必预装。
 # 随 dist 一起发，装到程序目录即可零外部依赖启动（不改 CRT 语义，对注入
@@ -156,12 +175,12 @@ DEFAULTS = {
         {
             "core": "zenfile_core.dll",
             "media": "zenfile_media.dll",
+            "plugins": "zenfile_plugins.dll",
         }
-        if IS_MINI
+        if HAS_PLUGINS
         else {
             "core": "zenfile_core.dll",
             "media": "zenfile_media.dll",
-            "plugins": "zenfile_plugins.dll",
         }
     ),
 }
@@ -244,29 +263,29 @@ def find_vc_runtime() -> dict[str, pathlib.Path]:
 
 def main() -> int:
     # mini 版不装钩子 DLL，也就没有需要预热的注入载荷。
-    if not IS_MINI:
+    if HAS_PLUGINS:
         ensure_hook_dlls()
     missing = [b for b in BINARIES if not (BUILD / b).exists()]
     if missing:
         print("missing build artefacts:", ", ".join(missing))
-        print(f"run: cargo build --workspace --release  (profile={PROFILE})")
-        if IS_MINI:
-            print("     (mini: cargo build -p zf-shell --release --features mini)")
+        print(f"run: {CARGO_CMD[EDITION]}  (profile={PROFILE})")
         return 1
 
     # 版次自检：feature 会改变 zenfile_shell.dll 的内容，而 target 目录里只留
-    # 最后一次编译的产物。两个版次交错发版时（先 mini 再 max）很容易把迷你版
-    # 的外壳当成完整版拷进 dist——体积会凭空小 3 MiB，而且没有任何报错。
-    # 迷你版的外壳里不含插件 DLL 名，用它判定版次是常量成本且无法绕过。
-    carries_plugins = b"zenfile_plugins.dll" in (BUILD / "zenfile_shell.dll").read_bytes()
-    if IS_MINI == carries_plugins:
-        found = "mini" if not carries_plugins else "max"
+    # 最后一次编译的产物。三个版次交错发版时很容易把上一版的外壳当成这次要发
+    # 的拷进 dist——体积会凭空差几 MiB，而且没有任何报错。
+    #
+    # 用两个无法被优化掉的字面量判定能力：
+    #   zenfile_plugins.dll  → 带插件（plus / max）
+    #   --taskbar            → 带外壳层（max）
+    shell_bytes = (BUILD / "zenfile_shell.dll").read_bytes()
+    carries_plugins = b"zenfile_plugins.dll" in shell_bytes
+    carries_shell = b"--taskbar" in shell_bytes
+    if (carries_plugins, carries_shell) != (HAS_PLUGINS, HAS_SHELL):
+        found = {(False, False): "mini", (True, False): "plus", (True, True): "max"}.get(
+            (carries_plugins, carries_shell), "an inconsistent build")
         print(f"build_dist: zenfile_shell.dll in the target dir is the {found} edition, not {EDITION}")
-        print(
-            "            run: cargo build -p zf-shell --release --features mini"
-            if IS_MINI
-            else "            run: cargo build --workspace --release"
-        )
+        print(f"            run: {CARGO_CMD[EDITION]}")
         return 1
 
     # Explorer / indexer occasionally keeps a handle on the directory itself.

@@ -1003,6 +1003,9 @@ pub struct Tab {
     pub view: DirView,
     pub view_mode: ViewMode,
     pub show_hidden: bool,
+    /// 受保护的系统文件（带 SYSTEM 属性）是否显示；与 show_hidden 分开，
+    /// 跟资源管理器「隐藏受保护的操作系统文件」一致，默认关闭。
+    pub show_system: bool,
 }
 
 impl Tab {
@@ -1019,6 +1022,7 @@ impl Tab {
             view,
             view_mode: ViewMode::Details,
             show_hidden: false,
+            show_system: false,
         }
     }
 
@@ -1281,6 +1285,14 @@ impl LayoutButton {
             LayoutButton::Cut => "剪切", LayoutButton::Rename => "重命名",
             LayoutButton::Share => "共享",
         }
+    }
+
+    /// 点开的是**菜单**而不是立刻执行命令。命令栏要在它右边画一个下拉箭头，
+    /// 菜单也必须从按钮正下方展开（不是跟着鼠标）。这一份清单同时决定
+    /// 箭头、宽度和展开方向，别再各写一套。
+    pub fn opens_menu(self) -> bool {
+        matches!(self, LayoutButton::NewFolder | LayoutButton::Sort
+                     | LayoutButton::View | LayoutButton::More)
     }
 }
 
@@ -2346,6 +2358,8 @@ pub enum Action {
     ToggleColumn(ColumnId),
     /// 列头右键「恢复默认列」：顺序与可见性一起回到出厂值。
     ResetColumns,
+    /// 列布局生效范围：0 = 当前目录，1 = 全局。
+    SetColumnScope(u8),
     SetViewMode(ViewMode),
     SetZoom(f32),
     SetFilter { leaf: u64, text: String },
@@ -2356,6 +2370,7 @@ pub enum Action {
     CopyPath { leaf: u64 },
     CopySel { leaf: u64 },
     CutSel { leaf: u64 },
+    ShowPropertiesSelected { leaf: u64 },
     Paste { leaf: u64 },
     DeleteSel { leaf: u64 },
     NewFolder { leaf: u64 },
@@ -2374,6 +2389,14 @@ pub enum Action {
     RecycleEmpty { leaf: u64 },
     /// 确认弹窗点「清空回收站」后真正提交任务。
     RecycleEmptyConfirm { leaf: u64 },
+    /// 回收站条目「永久删除」确认弹窗点确认后真正提交任务。
+    RecyclePurgeConfirm { leaf: u64 },
+    /// 粘贴冲突弹窗：目标目录已存在 `n` 个同名项。
+    /// 替换 = 覆盖已存在项；保留两者 = 目标自动改名 `X - 副本 (i)`；
+    /// 跳过 = 跳过冲突项，其余照常提交。
+    PasteReplace { leaf: u64 },
+    PasteKeepBoth { leaf: u64 },
+    PasteSkip { leaf: u64 },
     /// 关闭通用确认弹窗（取消 / Esc / 点遮罩）。
     CloseConfirm,
     RecycleRefresh { leaf: u64 },
@@ -2381,8 +2404,6 @@ pub enum Action {
     Rename { leaf: u64, new_name: String },
     ShowMenu { menu: MenuId, pos: (f32, f32) },
     CloseMenu,
-    /// Dismiss the themed tray popup viewport.
-    CloseTrayMenu,
     ToggleTheme,
     ToggleNav,
     TogglePreview,
@@ -2399,6 +2420,8 @@ pub enum Action {
     CutPaths(Vec<PathBuf>),
     DeletePaths(Vec<PathBuf>),
     ToggleHidden,
+    /// 显示受保护的隐藏文件（带 SYSTEM 属性的条目）。
+    ToggleProtected,
     SetAccentWidths { nav: Option<f32>, preview: Option<f32> },
     /// Replace the whole layout from the drag editor (applied every drag frame).
     SetLayout(LayoutConfig),
@@ -2416,11 +2439,10 @@ pub enum Action {
     SetFolderOpenMode(u8),
     /// 下拉里选「open 动词」：先弹风险确认卡片，不直接落注册表。
     ShowFolderVerbConfirm,
-    /// Startup / tray preferences (persisted in state.json).
+    /// Startup / background-residency preferences (persisted in state.json).
     ToggleAutostart,
     ToggleSilentStart,
-    ToggleCloseToTray,
-    /// Close-button intent: exit, or suspend to the tray if configured.
+    /// Close-button intent: always hide the window and stay resident.
     RequestClose,
     /// Startup session behaviour: 0=new tab, 1=last location, 2=ask.
     SetStartupMode(u8),
@@ -2482,6 +2504,11 @@ pub enum Action {
     /// Toggle a switch in the Properties window. Kept as a draft so 取消 discards it.
     SetPropertyDraft { readonly: bool, hidden: bool },
     SetFileAttributes { path: PathBuf, readonly: bool, hidden: bool },
+    /// Commit every changed property draft, closing only when every write succeeds.
+    CommitProperties {
+        path: PathBuf, readonly: bool, hidden: bool,
+        write_attributes: bool, icon: Option<(String, i32)>, close: bool,
+    },
     /// 个性化: write desktop.ini for a folder and reset it again.
     ApplyFolderIcon { path: PathBuf, file: String, index: i32 },
     ResetFolderIcon { path: PathBuf },
@@ -2523,8 +2550,28 @@ pub enum Action {
     RefreshTaskManager,
     /// Task Manager > 服务: start or stop one service.
     ControlService { name: String, start: bool },
+    /// Task Manager > 服务: restart one service.
+    RestartService { name: String },
+    /// Task Manager > 服务: change startup type.
+    SetServiceStartType { name: String, start_type: String },
     /// Task Manager > 启动应用: enable or disable one start-up task.
     SetStartup { key: String, scope: String, enabled: bool },
+    /// Task Manager > 进程: change scheduling priority.
+    SetProcessPriority { pid: u32, priority: String },
+    /// Task Manager > 进程: toggle EcoQoS / efficiency mode.
+    SetProcessEfficiency { pid: u32, enabled: bool },
+    /// Task Manager > 进程: suspend or resume all threads.
+    SetProcessSuspended { pid: u32, suspended: bool },
+    /// Task Manager > 连接: close one IPv4 TCP connection.
+    CloseConnection {
+        protocol: String,
+        local_addr: String,
+        local_port: u16,
+        remote_addr: String,
+        remote_port: u16,
+        state: String,
+        pid: u32,
+    },
     /// Properties > 磁盘占用 > 压缩: sub-panel and WOF compression controls.
     OpenCompactPanel,
     CloseCompactPanel,
@@ -2585,7 +2632,7 @@ pub enum Action {
     SpaceReveal { path: PathBuf },
     /// 共享: create/remove an SMB share for this folder.
     CreateShare { path: PathBuf, name: String, remark: String, all_access: bool, max_uses: u32 },
-    DeleteShare { name: String },
+    DeleteShare { path: PathBuf, name: String },
     ToggleOperations,
     CancelOperation { id: u64 },
     PauseOperation { id: u64, paused: bool },
@@ -2622,6 +2669,11 @@ pub enum Action {
     ClearIndex,
     /// 立即卸载空闲插件描述符。
     UnloadIdlePlugins,
+    /// 登录外壳接管开关（`true` = 写入 HKCU Winlogon\Shell，`false` = 还原）。
+    ///
+    /// 只写当前用户注册表，且必须先备份原值；还原是幂等的。动作本身由
+    /// `zf-shell::shellmode::registry` 执行，reducer 只负责调起与提示。
+    ShellTakeover(bool),
     /// 调整后台文件操作的最大并发路数。
     SetMaxConcurrency(usize),
     /// 用遮罩层预览某个条目（不真的打开它）。
@@ -2638,12 +2690,18 @@ pub enum Action {
     SetRenameClickDelay(u16),
     /// 快速回收站：删除时优先直接写 `$I`/`$R`，跳过逐文件扫描。
     ToggleFastRecycle,
-    /// 托盘右键菜单懒创建（关闭时不再每帧建隐藏子窗口）。
-    ToggleTrayMenuLazy,
-    /// 菜单材质实现方式：0=系统 DWM，1=自研回读本窗口下层。
+    /// 打开「设置 → 插件 → 已删除文件恢复」详情面板。
+    OpenRecovery,
+    /// 只读扫描某个本地 NTFS 卷的空闲 MFT 记录（插件后台执行）。
+    RecoveryScan { drive: char },
+    /// 把一条已删除文件记录恢复到指定目录（插件后台执行）。
+    RecoveryRestore { id: String, dest: String },
+    /// 菜单背板材质：0 = 系统 DWM 背板，1 = 自研模糊。
     SetMenuBackdrop(u8),
     /// 菜单渲染方式：0 = 整合（主窗口内 Area，默认）；1 = 独立窗口（可画出主窗口）。
     SetMenuWindow(u8),
+    /// 设置 > 外观：新建菜单最大高度占屏幕高度的百分比。
+    SetMenuMaxHeight(u8),
     ToggleRestoreUpScroll,
     ToggleRestoreUpSelection,
     /// 某套右键菜单的某一项：切换显隐。参数 = (菜单名, 项 key)。
@@ -2705,8 +2763,14 @@ pub enum Action {
     ApplyShellIntegration,
     /// 恢复所有原值、删除 ZenFile 创建的键。
     RestoreShellIntegration,
-    /// 单个文件操作进度窗口：切换进度条 / 速度视图、隐藏。
-    ToggleOperationView { id: u64 },
+    /// 设置 ·「曲线」页：切换文件操作窗里某条指标曲线的显示。
+    /// `series` 是 `opchart::Series` 的下标；越界（历史 / 手工数据）直接忽略，
+    /// 不让一个坏数字把整页设置带崩。
+    ToggleOpChartSeries { series: u8 },
+    /// 设置 ·「曲线」页：把某条曲线的颜色循环到调色板的下一个槽位。
+    CycleOpChartColor { series: u8 },
+    /// 设置 ·「曲线」页：曲线选择与配色一起恢复默认组合。
+    ResetOpChart,
     HideOperationWindow { id: u64 },
     /// 内置文档阅读器：在 ZenFile 内打开、切编码、切源码/渲染、调字号。
     OpenInReader { path: PathBuf },
@@ -3946,3 +4010,4 @@ mod special_file_tests {
         assert_eq!(dotfile.ntfs, [None; 4]);
     }
 }
+
