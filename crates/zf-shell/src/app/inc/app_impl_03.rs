@@ -10,6 +10,40 @@ impl App {
         let _ = crate::loader::trim_working_set();
     }
 
+    fn restore_navigation_view(
+        &mut self,
+        leaf: u64,
+        path: &PathBuf,
+        scroll: Option<f32>,
+        selection: Option<PathBuf>,
+    ) {
+        if !self.tree.pane(leaf)
+            .is_some_and(|pane| pane.tab().path.as_path() == path.as_path())
+        {
+            return;
+        }
+        let Some(tab) = self.tree.pane_mut(leaf).map(|pane| pane.tab_mut()) else { return; };
+        if scroll.is_some() || selection.is_some() {
+            tab.view.restart_restore_animation();
+        }
+        tab.view.restore_scroll_offset = scroll;
+        tab.view.restore_selection = selection;
+    }
+
+    fn split_open_target(&mut self, ctx: &Context, leaf: u64, path: &PathBuf) -> Option<PathBuf> {
+        match self.split_target(leaf, path.as_path()) {
+            crate::cloud::path::SplitPathPlan::Navigate(path) => Some(path),
+            crate::cloud::path::SplitPathPlan::Reader(path) => Some(path),
+            crate::cloud::path::SplitPathPlan::Parent => {
+                Some(path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone()))
+            }
+            crate::cloud::path::SplitPathPlan::Reject => {
+                self.reject_cloud_local_operation(ctx, std::slice::from_ref(path));
+                None
+            }
+        }
+    }
+
     /// Records press origins only. Every action fires on the corresponding
     /// RELEASE (see `ui::released` / `key_released` / `button_released`).
     fn sync_press(&mut self, ctx: &Context) {
@@ -688,15 +722,7 @@ impl App {
                 let restore_selection = (restore_parent && self.cfg.restore_up_selection)
                     .then_some(cur.clone());
                 self.load_path(ctx, leaf, path.clone(), false);
-                if restore_parent && self.tree.pane(leaf).is_some_and(|pane| pane.tab().path == path) {
-                    if let Some(tab) = self.tree.pane_mut(leaf).map(|pane| pane.tab_mut()) {
-                        if restore_scroll.is_some() || restore_selection.is_some() {
-                            tab.view.restart_restore_animation();
-                        }
-                        tab.view.restore_scroll_offset = restore_scroll;
-                        tab.view.restore_selection = restore_selection;
-                    }
-                }
+                self.restore_navigation_view(leaf, &path, restore_scroll, restore_selection);
             }
             Action::Up { leaf } => {
                 let cur = self.tree.pane(leaf).map(|p| p.tab().path.clone()).unwrap_or_default();
@@ -730,15 +756,7 @@ impl App {
                 } else { None };
                 let restore_selection = self.cfg.restore_up_selection.then_some(cur.clone());
                 self.apply_one(ctx, Action::Navigate { leaf, path: up.clone() });
-                if self.tree.pane(leaf).is_some_and(|pane| pane.tab().path == up) {
-                    if let Some(tab) = self.tree.pane_mut(leaf).map(|pane| pane.tab_mut()) {
-                        if restore_scroll.is_some() || restore_selection.is_some() {
-                            tab.view.restart_restore_animation();
-                        }
-                        tab.view.restore_scroll_offset = restore_scroll;
-                        tab.view.restore_selection = restore_selection;
-                    }
-                }
+                self.restore_navigation_view(leaf, &up, restore_scroll, restore_selection);
             }
             Action::Refresh { leaf } => {
                 let idx = self.tree.pane(leaf).map(|p| p.active).unwrap_or(0);
@@ -884,17 +902,7 @@ impl App {
             }
             Action::OpenInSplit { leaf, path } => {
                 // 目标：文件夹→自己；软件内可打开的文件→阅读器页；其余→所在目录。
-                let target = match self.split_target(leaf, &path) {
-                    crate::cloud::path::SplitPathPlan::Navigate(path) => path,
-                    crate::cloud::path::SplitPathPlan::Reader(path) => path,
-                    crate::cloud::path::SplitPathPlan::Parent => {
-                        path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone())
-                    }
-                    crate::cloud::path::SplitPathPlan::Reject => {
-                        self.reject_cloud_local_operation(ctx, &[path]);
-                        return;
-                    }
-                };
+                let Some(target) = self.split_open_target(ctx, leaf, &path) else { return; };
                 let tab_id = self.next_id();
                 let pane_id = self.next_id();
                 let mut t = Tab::new(tab_id, target);
@@ -916,17 +924,7 @@ impl App {
                 // 上/下用竖直刀口；左侧与上侧的新窗格必须排在前面，否则它
                 // 会跑到源窗格右边 / 下面，方向就反了。
                 use zenfile_core::model::Axis;
-                let target = match self.split_target(leaf, &path) {
-                    crate::cloud::path::SplitPathPlan::Navigate(path) => path,
-                    crate::cloud::path::SplitPathPlan::Reader(path) => path,
-                    crate::cloud::path::SplitPathPlan::Parent => {
-                        path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone())
-                    }
-                    crate::cloud::path::SplitPathPlan::Reject => {
-                        self.reject_cloud_local_operation(ctx, &[path]);
-                        return;
-                    }
-                };
+                let Some(target) = self.split_open_target(ctx, leaf, &path) else { return; };
                 let tab_id = self.next_id();
                 let pane_id = self.next_id();
                 let mut t = Tab::new(tab_id, target);

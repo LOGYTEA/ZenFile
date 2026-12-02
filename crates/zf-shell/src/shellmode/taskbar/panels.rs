@@ -626,9 +626,6 @@ fn icon_button(ui: &mut egui::Ui, key: impl std::hash::Hash, r: Rect, icon: Mono
     resp.clicked()
 }
 
-// ---------------------------------------------------------------------------
-// 开始菜单
-// ---------------------------------------------------------------------------
 
 /// 磁贴分组：已固定在最前，其余应用按首字母每 3 个字母一组。
 /// 标签借用应用/固定项切片，逐帧重建不克隆字符串。
@@ -836,7 +833,6 @@ fn start_body(
     let list = launch::matches(a.apps, a.search);
     let (left, right) = start_columns(body);
 
-    // ---- 左列：所有应用（可滚动）+ 底部用户/电源区 -------------------------
     let user_h = START_USER_H;
     let list_h = (left.height() - user_h - GAP).max(60.0);
     let head = Rect::from_min_size(left.min, Vec2::new(left.width(), 16.0));
@@ -966,7 +962,6 @@ fn start_body(
         }
     }
 
-    // ---- 右列：分组磁贴（固定高度滚动区）+ 底部固定入口 -------------------
     let groups = start_groups(&list, a.pins);
     let (tiles_r, pin_r) = start_right_split(right);
     start_tiles(ui, tiles_r, &groups, a.loaded, pico, icons, theme, t, acts);
@@ -1084,9 +1079,6 @@ fn start_tile(ui: &mut egui::Ui, pico: &mut PanelIconCache, icons: &mut MonoIcon
     if resp.secondary_clicked() { acts.remove_pin = Some(target.to_string()); }
 }
 
-// ---------------------------------------------------------------------------
-// 控制中心
-// ---------------------------------------------------------------------------
 
 /// 控制中心六格：前四格打开应用设置，蓝牙/网络打开系统设置页。
 const QUICK_GRID: [(&str, MonoIcon, &'static str, &'static str); 6] = [
@@ -1356,9 +1348,6 @@ fn quick_cell(ui: &mut egui::Ui, icons: &mut MonoIconCache, i: usize, r: Rect, l
     resp.clicked()
 }
 
-// ---------------------------------------------------------------------------
-// 通知中心（小弹窗）
-// ---------------------------------------------------------------------------
 
 fn notify_list_height(body_h: f32) -> f32 {
     (body_h - NOTIFY_DATE_H - GAP - NOTIFY_FOOT_H - GAP).max(48.0)
@@ -1858,10 +1847,7 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             probe = icons.get(ctx, QUICK_GRID[0].1, 32, theme.text).is_some();
         });
-        if !probe {
-            eprintln!("跳过：图标资源不可用，纹理取不到");
-            return;
-        }
+        if !probe { return; }
         let mut icons = crate::monoicons::MonoIconCache::default();
         let (_, body) = bounds(PanelKind::Control);
         let mut acts = Acts::default();

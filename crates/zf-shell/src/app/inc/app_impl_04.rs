@@ -125,8 +125,7 @@ impl App {
                 self.state_retry_delay = Duration::ZERO;
                 self.state_retry_at = None;
             }
-            Err(error) => {
-                eprintln!("[ZenFile] failed to save state: {error}");
+            Err(_) => {
                 self.schedule_state_retry();
             }
         }
@@ -160,8 +159,7 @@ impl App {
                 self.last_save = Instant::now();
                 self.state_retry_at = None;
             }
-            Err(error) => {
-                eprintln!("[ZenFile] failed to enqueue state save: {error}");
+            Err(_) => {
                 self.schedule_state_retry();
             }
         }

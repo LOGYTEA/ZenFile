@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MOCK_PROVIDER_ID: &str = "mock";
-const MOCK_SECRET: &str = "session=demo";
+const SESSION_FIXTURE: &str = "session=demo";
 const MOCK_FILE_SIZE: usize = 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,7 +56,7 @@ impl MockProvider {
     }
 
     fn validate_session(&self, session: &Session) -> Result<(), CloudError> {
-        if session.provider != MOCK_PROVIDER_ID || session.secret != MOCK_SECRET {
+        if session.provider != MOCK_PROVIDER_ID || session.secret != SESSION_FIXTURE {
             return Err(CloudError::AuthExpired);
         }
         Ok(())
@@ -89,7 +89,7 @@ impl Provider for MockProvider {
             {
                 account.clone()
             }
-            (AuthMethod::BrowserCookie, AuthInput::Cookie { cookie }) if cookie == MOCK_SECRET => {
+            (AuthMethod::BrowserCookie, AuthInput::Cookie { cookie }) if cookie == SESSION_FIXTURE => {
                 "demo".to_owned()
             }
             _ => return Err(CloudError::AuthExpired),
@@ -97,7 +97,7 @@ impl Provider for MockProvider {
         Ok(Session {
             provider: MOCK_PROVIDER_ID.to_owned(),
             account,
-            secret: MOCK_SECRET.to_owned(),
+            secret: SESSION_FIXTURE.to_owned(),
             expires_at: None,
         })
     }

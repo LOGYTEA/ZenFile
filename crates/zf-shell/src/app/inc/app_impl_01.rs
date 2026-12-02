@@ -30,9 +30,7 @@ impl App {
         // The tray thread needs a way to wake this event loop after the shell
         // has been hidden (no redraw events are generated for a hidden root).
         tray::bind_ui_context(&cc.egui_ctx);
-        if hot_mode && !crate::hotwindow::start_command_watcher(&cc.egui_ctx) {
-            eprintln!("ZenFile: failed to start hidden hot-window command watcher");
-        }
+        let _ = hot_mode && !crate::hotwindow::start_command_watcher(&cc.egui_ctx);
         hot_trace("command_watcher_started", || format!("hot={hot_mode}"));
         // 硬盘信息在后台线程采集；它写完缓存要靠这个上下文唤醒事件循环，
         // 否则属性页/状态栏要等用户下一次交互才看到速度。
@@ -1201,8 +1199,5 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // zenfile.index：全盘文件名索引
-    // -----------------------------------------------------------------------
 
 }

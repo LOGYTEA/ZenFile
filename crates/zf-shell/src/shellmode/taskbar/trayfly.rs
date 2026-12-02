@@ -61,9 +61,6 @@ impl Item {
     fn has_flyout(self) -> bool { matches!(self, Item::Net | Item::Volume) }
 }
 
-// ---------------------------------------------------------------------------
-// 几何：纯计算
-// ---------------------------------------------------------------------------
 
 /// 普通托盘按钮宽度；空间不足时只压缩到 `MIN_SLOT_W`。
 pub const SLOT_W: f32 = 24.0;
@@ -139,9 +136,6 @@ pub fn button_rect(full: Rect, tray: Rect, expanded: f32, i: usize) -> Rect {
     )
 }
 
-// ---------------------------------------------------------------------------
-// 输入法
-// ---------------------------------------------------------------------------
 
 /// 语言 ID 的主语言是中文（0x04）即为中文布局。
 pub fn ime_is_chinese(langid: u16) -> bool { langid & 0xff == 0x04 }
@@ -279,9 +273,6 @@ fn ime_apply_now(hkl: isize) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 语言栏下拉：真实布局表
-// ---------------------------------------------------------------------------
 
 /// 下拉菜单尺寸与动画：展开 160ms 淡入并上浮 5px，收起 120ms 淡出。
 const IME_MENU_W: f32 = 208.0;
@@ -368,9 +359,6 @@ fn lbutton_now() -> bool {
 #[cfg(not(windows))]
 fn lbutton_now() -> bool { false }
 
-// ---------------------------------------------------------------------------
-// 网络
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetKind { Wifi, Ethernet, Disconnected }
@@ -549,9 +537,6 @@ fn open_settings(uri: &str) {
 #[cfg(not(windows))]
 fn open_settings(_uri: &str) {}
 
-// ---------------------------------------------------------------------------
-// 音量
-// ---------------------------------------------------------------------------
 
 pub fn clamp_percent(p: i32) -> u32 { p.clamp(0, 100) as u32 }
 
@@ -561,9 +546,6 @@ pub fn volume_at(track: Rect, x: f32) -> u32 {
     clamp_percent((((x - track.left()) / track.width()) * 100.0).round() as i32)
 }
 
-// ---------------------------------------------------------------------------
-// 浮层
-// ---------------------------------------------------------------------------
 
 const DWELL_MS: u128 = 150;
 /// 指针离开按钮后浮层还能活多久：留出「从按钮移到浮层」的时间。
@@ -621,9 +603,6 @@ pub(super) fn icon_font_ready(ctx: &egui::Context) -> bool {
     ctx.fonts(|f| f.families().contains(&crate::theme::icon_font_id()))
 }
 
-// ---------------------------------------------------------------------------
-// 托盘状态
-// ---------------------------------------------------------------------------
 
 const QUICK_MS: u128 = 500;
 
@@ -1520,9 +1499,9 @@ mod tests {
         assert_eq!(down.label(), "断开");
         assert_eq!(down.detail(), "未连接");
 
-        let wifi = Net::new(Some(NetKind::Wifi), "WLAN".into(), "192.168.1.20".into());
+        let wifi = Net::new(Some(NetKind::Wifi), "WLAN".into(), "192.0.2.20".into());
         assert_eq!(wifi.label(), "Wi-Fi");
-        assert_eq!(wifi.detail(), "WLAN · 192.168.1.20");
+        assert_eq!(wifi.detail(), "WLAN · 192.0.2.20");
         let eth = Net::new(Some(NetKind::Ethernet), "以太网".into(), String::new());
         assert_eq!(eth.label(), "以太网");
         assert_eq!(eth.detail(), "以太网", "没有 IP 时只显示连接名");

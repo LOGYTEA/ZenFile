@@ -59,11 +59,6 @@ mod extras {
         }
     }
 
-    // ---- A) independent dialog windows ----------------------------------
-    // egui's ViewportCommand::StartDrag is not honoured by immediate
-    // viewports, so a properties window could never be moved. Track the OS
-    // window under the cursor and move it directly while the title bar drag
-    // is live.
     /// `key` identifies the drag surface (viewport id + a small salt). Several
     /// independent dialogs are painted in the same frame; with a single global
     /// slot the idle ones called `dialog_drag_end()` every frame and cancelled
@@ -105,10 +100,6 @@ mod extras {
         if g.as_ref().map(|d| d.key) == Some(key) { *g = None; }
     }
 
-    // ---- B) tab ghost that can leave the OS window -----------------------
-    // An egui layer painter is clipped by the OS window, so a tab dragged
-    // past the edge simply vanished. A TOPMOST layered window follows the
-    // physical cursor and is therefore visible anywhere on screen.
     struct TabGhost {
         hwnd: HWND, dc: HDC, bmp: HBITMAP, bits: *mut u32,
         old_bmp: HGDIOBJ, font: HFONT, old_font: HGDIOBJ, brush: HBRUSH,
@@ -213,7 +204,6 @@ mod extras {
         if let Some(gt) = GHOST.lock().unwrap().as_ref() { gt.hide(); }
     }
 
-    // ---- C) Windows hidden / system attributes ---------------------------
     pub fn file_flags(path: &std::path::Path) -> (bool, bool) {
         let w: Vec<u16> = path.as_os_str().encode_wide()
             .chain(std::iter::once(0)).collect();

@@ -23,10 +23,6 @@ impl eframe::App for App {
 
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        // env-gated 帧诊断：ZF_FRAME_DIAG=1 时收集各阶段耗时，每 240 帧
-        // 汇总写临时文件。正常运行为空操作（一次 atomic 读）。
-        let mut fdiag = FrameDiag::start();
-
         // Reap background persistence results before any early return. A failed
         // latest snapshot restores `dirty` and schedules bounded backoff.
         self.poll_state_saves();
@@ -80,7 +76,6 @@ impl eframe::App for App {
                             hot_trace("handoff_allow_visible_done", || "guard.allow_visible returned".into());
                         } else {
                             hot_trace("handoff_allow_visible_missing_guard", || "visibility guard missing".into());
-                            eprintln!("ZenFile: hot handoff lost its prewarm guard");
                         }
                     }
                     crate::hotwindow::HotHandoffAction::Visible => {
@@ -129,7 +124,6 @@ impl eframe::App for App {
                 hot_trace("command_consumed", || format!("command={command:?}"));
                 if self.prewarm_window_guard.is_none() {
                     hot_trace("command_abort_missing_guard", || "prewarm guard is None".into());
-                    eprintln!("ZenFile: refusing hot handoff without visibility guard");
                     return;
                 }
                 // A prewarmed process only becomes the persistent main shell
@@ -176,7 +170,6 @@ impl eframe::App for App {
                     self.hot_ready_phase,
                 ) else {
                     hot_trace("handoff_create_refused", || "ready phase cannot hand off".into());
-                    eprintln!("ZenFile: refusing handoff before first-frame presentation");
                     return;
                 };
                 hot_trace("handoff_created", || "HotHandoff::for_ready_phase returned Some".into());
@@ -295,7 +288,6 @@ impl eframe::App for App {
         // edge is consumed exactly once at the end of THIS frame, and the next
         // frame's snapshot becomes `None`, so it can never be counted twice.
         let menu_before = self.menu;
-        menu_trace::frame_start(menu_before, self.menu_exit.epoch(), self.menu_exit.alpha(now));
         self.sync_press(ctx);
         // A queued OLE handoff runs HERE, at the very start of a frame. The
         // PREVIOUS frame was painted and swapped without an in-window drag
@@ -330,9 +322,7 @@ impl eframe::App for App {
             // 这里只负责把不透明度压回 0，防止外部改动（缩放、主题、DPI）把
             // 一个本该看不见的窗口重新点亮。
             if self.hwnd != 0 && self.prewarm_window_guard.is_some() {
-                if !tray::enforce_transparent_hwnd(self.hwnd) {
-                    eprintln!("ZenFile: failed to keep suspended shell transparent");
-                }
+                let _ = tray::enforce_transparent_hwnd(self.hwnd);
             }
             // 隐藏的窗口不产生任何可见输出，只需要低频心跳；系统消息（再次启动
             // 的唤起广播）由 `wake_ui()` 立刻唤醒，不依赖这个节拍。
@@ -408,7 +398,6 @@ impl eframe::App for App {
             collect_views(&mut self.tree, &mut views);
             self.enums.pump(&mut views);
         }
-        fdiag.mark("enums_pump");
         // Bounded recursive search results land on the UI thread here.
         let mut hits: Vec<(u64, u64, Vec<Entry>)> = Vec::new();
         while let Ok(h) = self.search_rx.try_recv() { hits.push(h); }
@@ -425,7 +414,6 @@ impl eframe::App for App {
             self.reindex_dirty();
         }
         self.reindex_dirty();
-        fdiag.mark("reindex");
         // 枚举推进 / 结束之后才取列表的索引子项统计（不逐帧跨 FFI）。
         self.refresh_index_dir_stats();
         // A newly created item is selected and put straight into rename mode
@@ -454,7 +442,6 @@ impl eframe::App for App {
         if !self.suspended {
             self.watch();
         }
-        fdiag.mark("watch");
         if was_busy && !self.ops.running() { self.refresh_all(); }
         // 删除这类极短的后台任务可能在两帧之间就结束，单靠
         // was_busy 会漏掉刷新。独立标记保证至少刷新一次。
@@ -514,7 +501,6 @@ impl eframe::App for App {
             menu_system_backdrop: false,
             menu_self_blur: false,
         };
-        // --- 插件扩展点：背景图覆盖 ---
         if !self.plugin_registry
             .active_contributions(ExtensionPoint::BackgroundImage).is_empty() {
             if let Some(p) = self.plugin_registry
@@ -526,12 +512,7 @@ impl eframe::App for App {
             }
         }
         self.backdrop.sync(ctx, &backdrop_conf);
-        fdiag.mark("backdrop_sync");
 
-        // --- 系统 DWM 背板（Acrylic / Mica） ---------------------------
-        // WinUI 的 AcrylicBrush / MicaBrush 用的就是这层能力：DWM 把窗口
-        // 背后的实时合成结果模糊后送到窗口背后，天然不含自己的窗口，
-        // 不需要抓屏、壁纸或 framebuffer 回读。
         if self.hwnd == 0 {
             use raw_window_handle::HasWindowHandle as _;
             if let Ok(h) = frame.window_handle() {
@@ -557,7 +538,6 @@ impl eframe::App for App {
             self.shell_hooks_ready = true;
             crate::hit::install(self.hwnd);
             if let Err(error) = crate::native_drag::install_drop_target(self.hwnd) {
-                eprintln!("ZenFile: external drop target unavailable: {error}");
                 crate::notify::push(format!("外部文件拖放不可用：{error}"), true);
             }
             if self.hot_mode && !tray::hide_shell_hwnd(self.hwnd) {
@@ -598,7 +578,6 @@ impl eframe::App for App {
         let _ = blocked;
 
         let mut draw_theme = self.backdrop.themed(self.theme, &backdrop_conf);
-        // --- 插件扩展点：主题色覆盖 ---
         if !self.plugin_registry
             .active_contributions(ExtensionPoint::ThemeColor).is_empty() {
             if let Some(hex) = self.plugin_registry
@@ -613,7 +592,6 @@ impl eframe::App for App {
             }
         }
 
-        // --- 插件扩展点：UI 自定义（按页面语义色覆盖） ---
         {
             let page = self.tree.pane(self.active_leaf)
                 .map(|p| p.tab().path.to_string_lossy().into_owned())
@@ -924,7 +902,6 @@ impl eframe::App for App {
             // 预览层永远最后画：悬停浮层 → 遮罩层，都盖在菜单与列表之上。
             ui::draw_preview_layers(&mut d);
             ui::draw_dialog_bar(&mut d);
-            fdiag.mark("draw_all");
             self.address = std::mem::take(&mut d.address);
             self.address_editing = d.address_editing;
             self.search = std::mem::take(&mut d.search);
@@ -1000,8 +977,6 @@ impl eframe::App for App {
                 self.menu_exit.arm(m, p, now, self.menu_seq);
             }
         }
-        menu_trace::frame_end(menu_before, self.menu, self.menu_exit.epoch(),
-                             self.menu_exit.alpha(now), self.menu_exit.refused());
         if self.menu_exit.active() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1109,7 +1084,6 @@ impl eframe::App for App {
                        else if unfocused { 200 } else { 90 };
             ctx.request_repaint_after(Duration::from_millis(idle));
         }
-        fdiag.end("tail");
         if self.hot_mode {
             let ready_before = self.hot_ready_phase;
             self.hot_ready_phase.on_frame_submitted();
@@ -1178,7 +1152,7 @@ impl eframe::App for App {
         let deadline = Instant::now() + EXIT_SAVE_WAIT;
         match wait_for_state_save(&mut ticket.receiver, deadline) {
             Some(Ok(())) => {}
-            Some(Err(error)) => eprintln!("[ZenFile] failed to save final state: {error}"),
+            Some(Err(_)) => {}
             None => ticket.cancel(),
         }
     }

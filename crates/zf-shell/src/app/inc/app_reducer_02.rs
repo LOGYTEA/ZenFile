@@ -75,7 +75,6 @@ impl App {
             Action::OpenWithBrowse => {
                 // No OS common dialog: use the ZenFile picker for every
                 // "browse for an application" request.
-                //
                 // 旧实现在这里同步 `pick_sync`（`while … sleep(40ms)`，最长
                 // 600 s）→ UI 线程不返回、主窗口「(未响应)」、选择器也拿不到
                 // 前台焦点。现在只发起请求，结果由 `poll_ui_picks` 取回并落进

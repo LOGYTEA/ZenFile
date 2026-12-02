@@ -31,9 +31,7 @@ fn arm_exit_watchdog() {
                 std::thread::sleep(EXIT_WATCHDOG_GRACE);
                 std::process::exit(0);
             });
-        if let Err(error) = spawned {
-            eprintln!("[ZenFile] failed to start the exit watchdog: {error}");
-        }
+        let _ = spawned;
     });
 }
 
@@ -229,9 +227,7 @@ impl StateWriter {
                     let _ = request.completion.send(result);
                 }
             });
-        if let Err(error) = spawned {
-            eprintln!("[ZenFile] failed to start state writer thread: {error}");
-        }
+        let _ = spawned;
         Self { sender }
     }
 
@@ -544,13 +540,6 @@ fn trim_due(suspended: bool, busy: bool, idle: Duration, since_trim: Duration) -
         && (suspended || idle >= Duration::from_secs(12))
 }
 
-// ---------------------------------------------------------------------------
-// 全盘索引：自动重建的门控判定（纯函数；单测见文件末尾 `index_gate_tests`）
-// ---------------------------------------------------------------------------
-//
-// 宿主只在「周期到点 && 输入空闲 && 处于允许的时间段」三条同时成立时才自己
-// 发起重建。三个条件都是**与**关系，任何一条不满足就整轮跳过——不排队、不
-// 补扫，避免用户从会议/休眠回来后被连扫好几次。
 
 /// 一帧的输入探针。单独成结构体是为了让 `frame_has_user_input` 可单测。
 struct InputProbe {

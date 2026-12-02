@@ -131,9 +131,6 @@ pub fn build_buttons(recs: &[WindowRec], own_pid: u32) -> Vec<Button> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// 采集（Win32）
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 pub fn collect(own_pid: u32) -> Vec<WindowRec> {

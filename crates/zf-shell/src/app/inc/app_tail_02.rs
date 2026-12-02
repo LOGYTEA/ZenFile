@@ -63,7 +63,6 @@ mod opchart_persist_tests {
         assert_eq!(cfg, UiConfig::default().op_chart);
     }
 
-    // ---- 「曲线」页的三个 Action（App::apply_one 就调这三个函数）----------
 
     #[test]
     fn toggle_action_never_turns_the_last_curve_off() {
@@ -113,7 +112,7 @@ mod opchart_persist_tests {
         let mut cfg = OpChartCfg { active: Series::Cpu.bit(), colors: [7, 7, 7, 7, 7, 7] };
         assert!(opchart_reset(&mut cfg));
         assert_eq!(cfg, OpChartCfg::default());
-        // 默认就是用户要求的「速度 + 硬盘读取 + 硬盘写入」三条。
+        // 默认是「速度 + 硬盘读取 + 硬盘写入」三条。
         assert_eq!(cfg.active_count(), 3);
         assert!(cfg.on(Series::Speed) && cfg.on(Series::DiskRead) && cfg.on(Series::DiskWrite));
         assert!(!cfg.on(Series::Cpu) && !cfg.on(Series::Ops) && !cfg.on(Series::DiskIo));
@@ -225,7 +224,7 @@ mod index_gate_tests {
     fn idle_gate_is_closed_while_file_ops_run() {
         // 复制 / 移动 / 删除正在跑：即使已经空闲 30 分钟也不扫。
         assert!(!idle_gate_open(true, mins(30), 5, true));
-        // 门控关掉时文件操作也不再是理由（用户明确要「按周期扫」）。
+        // 门控关闭后不再受文件操作影响。
         assert!(idle_gate_open(false, Duration::ZERO, 5, true));
         assert!(idle_gate_open(false, Duration::ZERO, 5, false));
     }
@@ -883,7 +882,7 @@ mod ui_pick_tests {
             assert!(body.contains("start_ui_pick"),
                     "Action::{name} 必须走非阻塞的 start_ui_pick");
         }
-        let eframe = include_str!("app_eframe_01.rs");
+        let eframe = include_str!("app_eframe_impl_01.rs");
         assert!(eframe.contains("self.poll_ui_picks(ctx);"),
                 "poll_ui_picks 必须每帧被调用");
         let picker = include_str!("app_impl_02.rs");

@@ -192,9 +192,18 @@ mod win {
         effect & DROPEFFECT_MOVE != 0
     }
 
-    // ---------------------------------------------------------------------
-    // System clipboard (CF_HDROP + Preferred DropEffect)
-    // ---------------------------------------------------------------------
+    unsafe fn write_preferred_drop_effect(fmt: u32, effect: u32) {
+        use windows_sys::Win32::System::DataExchange::SetClipboardData;
+        use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+        let mem = GlobalAlloc(GMEM_FLAGS, 4);
+        if mem.is_null() { return; }
+        let p = GlobalLock(mem) as *mut u32;
+        if p.is_null() { return; }
+        *p = effect;
+        GlobalUnlock(mem);
+        SetClipboardData(fmt, mem);
+    }
+
 
     const PREFERRED_DROP_EFFECT: &[u16] = &[
         b'P' as u16, b'r' as u16, b'e' as u16, b'f' as u16, b'e' as u16,
@@ -224,17 +233,7 @@ mod win {
             if SetClipboardData(CF_HDROP as u32, mem).is_null() { CloseClipboard(); return false; }
 
             let fmt = RegisterClipboardFormatW(PREFERRED_DROP_EFFECT.as_ptr());
-            if fmt != 0 {
-                let mem = GlobalAlloc(GMEM_FLAGS, 4);
-                if !mem.is_null() {
-                    let p = GlobalLock(mem) as *mut u32;
-                    if !p.is_null() {
-                        *p = effect;
-                        GlobalUnlock(mem);
-                        SetClipboardData(fmt, mem);
-                    }
-                }
-            }
+            if fmt != 0 { write_preferred_drop_effect(fmt, effect); }
             CloseClipboard();
         }
         true
@@ -277,9 +276,6 @@ mod win {
         }
     }
 
-    // ---------------------------------------------------------------------
-    // External drop target (Explorer -> ZenFile)
-    // ---------------------------------------------------------------------
 
     #[derive(Clone, Debug, Default)]
     struct ExternalDragState {
@@ -577,9 +573,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         Ok(())
     }
 
-    // ---------------------------------------------------------------------
-    // Shell IDataObject
-    // ---------------------------------------------------------------------
     /// Reference implementation kept for diagnostics. The live drag uses
     /// `hdrop_data_object` below, which serves CF_HDROP directly.
     #[allow(dead_code)]
@@ -608,15 +601,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         if hr == S_OK && !obj.is_null() { Some(obj) } else { None }
     }
 
-    // ---------------------------------------------------------------------
-    // Explicit CF_HDROP IDataObject
-    //
-    // `CIDLData_CreateFromIDArray(NULL, ...)` exposes Shell PIDL formats but
-    // its delayed CF_HDROP rendering is not reliably marshalled to another
-    // process, so Explorer / the desktop answer DROPEFFECT_NONE (the "no
-    // drop" cursor). A real CF_HDROP payload is what every shell-style drop
-    // target accepts, so we serve it directly from an HGLOBAL.
-    // ---------------------------------------------------------------------
     const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
     const IID_IENUMFORMATETC: GUID = GUID::from_u128(0x00000103_0000_0000_C000_000000000046);
     const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -963,7 +947,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         unsafe { ReleaseCapture(); }
     }
 
-    // ---------------------------------------------------------------------
     /// Build an HICON from the shell's Fluent RGBA glyph so the OLE image and
     /// the in-window egui ghost show exactly the same artwork.
     fn hicon_from_rgba(icon: &DragIcon) -> Option<HICON> {
@@ -1015,8 +998,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         }
     }
 
-    // Layered drag image: compact translucent icon + state text
-    // ---------------------------------------------------------------------
     struct DragImage {
         hwnd: HWND,
         dc: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -1255,11 +1236,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         }
     }
 
-    // ---------------------------------------------------------------------
-    // IDropSource. MUST be #[repr(C)]: COM expects lpVtbl at offset 0, and
-    // Rust's default layout may reorder fields, which makes OLE jump through
-    // a garbage vtable and fast-fail (0xC0000409).
-    // ---------------------------------------------------------------------
     #[repr(C)]
     struct DropSource {
         vtbl: *const SourceVtbl,
@@ -1369,10 +1345,7 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
             dropped: false, copy: initial_copy, effect: 0, screen: cursor(),
         };
         if paths.is_empty() { return result; }
-        if let Err(error) = ensure_ole_initialized() {
-            eprintln!("ZenFile: drag-out unavailable: {error}");
-            return result;
-        }
+        if ensure_ole_initialized().is_err() { return result; }
 
         // An explicit CF_HDROP object: Explorer / the desktop accept this
         // format directly, unlike the Shell PIDL object's delayed rendering.
@@ -1735,8 +1708,3 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 }
 
 
-// ---------------------------------------------------------------------------
-// Window-level helpers: dialog dragging, a cross-window tab ghost and file
-// attribute probing. These live outside `win` so they can be added without
-// touching the OLE drag state machine.
-// ---------------------------------------------------------------------------

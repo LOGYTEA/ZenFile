@@ -5,6 +5,12 @@ use std::thread;
 
 const WORKER_STACK_BYTES: usize = 512 * 1024;
 
+fn store_spawn_error<T>(slot: &Mutex<Option<Result<T, CloudError>>>, message: &'static str) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(Err(CloudError::Io(message.to_owned())));
+    }
+}
+
 #[cfg(debug_assertions)]
 const MOCK_AUTH_METHODS: &[AuthMethod] = &[AuthMethod::Password, AuthMethod::Sms];
 
@@ -244,11 +250,7 @@ pub fn start_login(manager: Arc<CloudManager>, dialog: CloudDialog) -> CloudLogi
             }
         });
     if spawn_result.is_err() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(Err(CloudError::Io(
-                "could not start cloud login worker".to_owned(),
-            )));
-        }
+        store_spawn_error(&slot, "could not start cloud login worker");
     }
     CloudLoginJob {
         provider,
@@ -302,11 +304,7 @@ pub fn spawn_account_load(manager: Arc<CloudManager>, providers: Vec<String>) ->
             }
         });
     if spawn_result.is_err() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(Err(CloudError::Io(
-                "could not start cloud account worker".to_owned(),
-            )));
-        }
+        store_spawn_error(&slot, "could not start cloud account worker");
     }
     CloudAccountsJob { slot }
 }
@@ -326,11 +324,7 @@ pub fn spawn_store_session(manager: Arc<CloudManager>, session: Session) -> Clou
             }
         });
     if spawn_result.is_err() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(Err(CloudError::Io(
-                "could not start cloud session worker".to_owned(),
-            )));
-        }
+        store_spawn_error(&slot, "could not start cloud session worker");
     }
     CloudSessionJob { provider, slot }
 }
@@ -349,11 +343,7 @@ pub fn spawn_clear_session(manager: Arc<CloudManager>, provider: String) -> Clou
             }
         });
     if spawn_result.is_err() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(Err(CloudError::Io(
-                "could not start cloud session worker".to_owned(),
-            )));
-        }
+        store_spawn_error(&slot, "could not start cloud session worker");
     }
     CloudSessionJob { provider, slot }
 }
@@ -391,6 +381,16 @@ mod tests {
     fn manager() -> Arc<CloudManager> {
         let root = TempRoot::new();
         Arc::new(CloudManager::with_vault(Vault::new(root.0.clone())))
+    }
+
+    #[test]
+    fn spawn_error_is_published_to_worker_slot() {
+        let slot: Mutex<Option<Result<(), CloudError>>> = Mutex::new(None);
+        store_spawn_error(&slot, "worker failed");
+        assert!(matches!(
+            slot.lock().unwrap().as_ref(),
+            Some(Err(CloudError::Io(message))) if message.as_str() == "worker failed"
+        ));
     }
 
     fn dialog(provider: &str, method: AuthMethod) -> CloudDialog {

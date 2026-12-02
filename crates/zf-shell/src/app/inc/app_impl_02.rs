@@ -339,9 +339,6 @@ impl App {
         self.index_notice = Some((text.into(), Instant::now(), ok));
     }
 
-    // -----------------------------------------------------------------------
-    // 索引页的两个「点了就卡死」缺陷（真机验证抓到）→ 全改成后台线程 + 每帧轮询
-    // -----------------------------------------------------------------------
 
     /// 发起一次**非阻塞**选择器请求（索引页「添加文件夹 / 添加文件」）。
     ///
@@ -481,7 +478,6 @@ impl App {
     fn poll_index_ops(&mut self, ctx: &Context) {
         let mut repaint = false;
 
-        // ① 清空索引 -------------------------------------------------------
         let mut clear_done: Option<bool> = None;
         let mut clear_late = false;
         if let Some((at, rx)) = self.index_clear.as_ref() {
@@ -514,7 +510,6 @@ impl App {
             repaint = true;
         }
 
-        // ② 添加索引范围的选择器 -------------------------------------------
         let mut pick_done: Option<(bool, Option<Vec<PathBuf>>)> = None;
         let mut pick_late = false;
         if let Some(pick) = self.index_pick.as_mut() {
@@ -581,9 +576,6 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // 另两处「点浏览就冻死主窗口」的旧调用点：打开方式浏览 / 自定义背景
-    // -----------------------------------------------------------------------
 
     /// 发起一次**非阻塞**选择器请求（打开方式浏览 / 自定义背景）。
     ///
@@ -1153,7 +1145,7 @@ impl App {
             .enqueue_with_options(snapshot, generation, merge_baseline, true)
         {
             Ok(ticket) => self.exit_ticket = Some(ticket),
-            Err(error) => eprintln!("[ZenFile] failed to queue the exit state save: {error}"),
+            Err(_) => {}
         }
     }
 

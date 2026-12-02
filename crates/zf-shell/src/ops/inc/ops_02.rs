@@ -1411,8 +1411,6 @@ mod tests {
             let src_dir = root.join(sname).join("src");
             let src = make_bench_files(&src_dir, count, fsize);
             let total = count as u64 * fsize;
-            println!("\n=== {sname}: {count} x {} KiB = {} MiB ===",
-                     fsize / 1024, total / 1048576);
             for &(plabel, policy) in policies {
                 let dst = root.join(sname).join(plabel);
                 let _ = std::fs::remove_dir_all(&dst);
@@ -1424,16 +1422,12 @@ mod tests {
                 let e = t.elapsed();
                 let copied = std::fs::read_dir(&dst).map(|it| it.count()).unwrap_or(0);
                 std::fs::remove_dir_all(&dst).ok();
-                println!("  {plabel:<9} {:>7.3}s  {:>7.1} MiB/s  workers={}  files={copied}/{}  ok={}",
-                         e.as_secs_f64(), total as f64 / e.as_secs_f64() / 1048576.0,
-                         batch_workers(&p, fsize), count, r.is_ok());
                 assert!(r.is_ok(), "{sname}/{plabel} failed: {r:?}");
                 assert_eq!(copied, count, "{sname}/{plabel} lost files");
             }
             std::fs::remove_dir_all(src_dir.parent().unwrap()).ok();
         }
         let _ = std::fs::remove_dir_all(root);
-        println!("\ncleanup complete: {}", !root.exists());
     }
 
     /// Real-machine benchmark on the Windows LTSC ISO. Run explicitly with:
@@ -1461,13 +1455,10 @@ mod tests {
             let e = t.elapsed();
             let ok = r.is_ok();
             let removed = std::fs::remove_file(dst).is_ok();
-            println!("{name:<24} {:>8.2}s  {:>7.1} MiB/s  ok={ok} removed={removed}",
-                     e.as_secs_f64(), size as f64 / e.as_secs_f64() / 1048576.0);
             assert!(ok, "{name} failed: {r:?}");
             assert!(removed, "benchmark copy was not cleaned up");
         };
 
-        println!("benchmark file: {} bytes ({:.2} GiB)", size, size as f64 / 1073741824.0);
         run("std::fs::copy", &|| std::fs::copy(src, dst).map(|_| ()).map_err(|e| e.to_string()));
         run("manual_stream_512K", &|| { let p = progress(1, size); copy_stream_fallback(&p, src, dst) });
         run("CopyFileExW", &|| { let p = progress(1, size); fast_copy::copy_file_ex(&p, src, dst, &no_abort, 0) });
@@ -1505,8 +1496,6 @@ mod tests {
             let elapsed = t.elapsed();
             let effective = *p.effective_policy.lock().unwrap();
             let removed = std::fs::remove_file(dst).is_ok();
-            println!("{name:<9} {:>7.2}s  effective={effective:?}  ok={}  removed={removed}",
-                     elapsed.as_secs_f64(), r.is_ok());
             assert!(r.is_ok(), "{name} failed: {r:?}");
             assert!(removed, "{name} left a copy behind");
         }
@@ -1515,7 +1504,6 @@ mod tests {
             .join("ZenFile").join("op_bench.json");
         let txt = std::fs::read_to_string(&bench).expect("bench file must exist");
         assert!(txt.contains("same_aligned"), "auto bench must record wall-clock timings");
-        println!("bench file: {} bytes, records saved", txt.len());
     }
 
     /// Second probe: is the ~1 GiB/s ceiling the filesystem/software path or
@@ -1554,13 +1542,8 @@ mod tests {
             let r = raw_copy(src, to, flags);
             let e = t.elapsed();
             let removed = std::fs::remove_file(to).is_ok();
-            println!("{name:<26} {:>8.2}s  {:>7.1} MiB/s  ok={} removed={removed}",
-                     e.as_secs_f64(), size as f64 / e.as_secs_f64() / 1048576.0,
-                     r.is_ok());
-            if let Err(e) = r { println!("   error: {e}"); }
         };
 
-        println!("benchmark file: {} bytes ({:.2} GiB)", size, size as f64 / 1073741824.0);
         run("E->E serial", same, 0);
         run("E->D serial (other disk)", cross, 0);
         run("E->E NO_BUFFERING", same, NO_BUFFERING);

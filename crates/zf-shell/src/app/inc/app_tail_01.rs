@@ -1,5 +1,4 @@
 
-// ---------------------------------------------------------------------------
 
 fn collect_views<'a>(node: &'a mut Node, out: &mut Vec<(&'a mut DirView, u64)>) {
     match node {
