@@ -315,9 +315,7 @@ pub fn launch(exe: &str, file: &str) -> Result<(), String> {
         .map_err(|e| format!("无法启动 {exe}：{e}"))
 }
 
-// ---------------------------------------------------------------------------
 // Narrow JSON surface (no serde in this DLL)
-// ---------------------------------------------------------------------------
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -357,10 +355,8 @@ pub fn describe_json(exe: &str) -> String {
     choice_json(&make_choice(Path::new(exe)))
 }
 
-// ---------------------------------------------------------------------------
 // 真实应用图标：SHGetFileInfoW 拿到 exe 内嵌的 HICON，再导出 32bpp RGBA。
 // 宿主按 exe 路径缓存成纹理；拿不到图标时才退回内置的语义彩色图标。
-// ---------------------------------------------------------------------------
 
 /// GDI 返回 BGRA 且经常不带 alpha；alpha 全零时改用 1bpp AND mask 还原透明。
 fn compose_rgba(w: usize, h: usize, bgra: &[u8], mask: Option<(&[u8], usize)>) -> Vec<u8> {

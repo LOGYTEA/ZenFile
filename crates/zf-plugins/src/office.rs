@@ -155,9 +155,7 @@ fn decode_entities(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-// ---------------------------------------------------------------------------
 // 最小 ZIP 读取（只读中央目录 + stored / deflate 两种方式）
-// ---------------------------------------------------------------------------
 
 /// 从任意名字候选里取第一个能解出来的条目（不同软件写的大小写不一致）。
 fn zip_entry(zip: &[u8], names: &[&str]) -> Option<Vec<u8>> {
@@ -241,7 +239,7 @@ fn read_local(zip: &[u8], local: usize, method: u16, comp: usize) -> Option<Vec<
 mod tests {
     use super::*;
 
-    /// 手搓一个「stored」ZIP，只为测试读取路径。
+    /// 构造一个「stored」ZIP，只为测试读取路径。
     fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let crc = crc32fast::hash(body);
@@ -323,7 +321,7 @@ mod tests {
             <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
             <row r="2"><c r="A2"><v>42</v></c></row>
         </sheetData></worksheet>"#;
-        // 两个条目：手搓 ZIP 只支持单条目，这里分别校验共享表解析与单元格解析
+        // 两个条目：构造 ZIP 只支持单条目，这里分别校验共享表解析与单元格解析
         let sst = shared_strings(shared.as_bytes());
         assert_eq!(sst, vec!["姓名".to_string(), "年龄".to_string()]);
         let zip = stored_zip("xl/worksheets/sheet1.xml", sheet.as_bytes());

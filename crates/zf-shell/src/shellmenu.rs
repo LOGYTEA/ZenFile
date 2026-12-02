@@ -65,7 +65,7 @@ pub struct ShellVerb {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellCategory {
-    /// 用户最在意的一组：「用 xxx 打开」，收进「打开」悬停子菜单。
+    /// 「用 xxx 打开」，收进「打开」悬停子菜单。
     OpenWith,
     /// 「发送到 / 共享」。
     Share,
@@ -515,11 +515,7 @@ unsafe fn hbitmap_to_rgba(
     Some((w as usize, h as usize, buf))
 }
 
-/// `GetDIBits` 的 BGRA 输出 → 可直接喂给 egui 的 RGBA。
-///
-/// 两个坑都在这里：① 通道顺序是 BGRA；② 没有 alpha 通道的位图（菜单里
-/// 常见的 24bpp 图标）取出来 alpha 全是 0，直接上传会得到一张全透明图，
-/// 看起来就是「没有图标」。
+/// BGRA 输出需转换为 RGBA，并补全缺失的 alpha 通道。
 fn normalize_bgra(buf: &mut [u8]) {
     let opaque = buf.as_chunks::<4>().0.iter().all(|c| c[3] == 0);
     if opaque {

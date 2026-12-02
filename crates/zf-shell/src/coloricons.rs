@@ -123,14 +123,9 @@ impl ColorIcon {
     /// unknown (so callers can fall back to `classify`/`for_kind`).
     /// `ext` may be mixed-case and may include a leading dot.
     ///
-    /// Two layers: a small curated table for the file families ZenFile has
-    /// always handled itself, then the locally maintained extension
-    /// classification in `filetype_map.rs`. Every resolved glyph is one of the
-    /// vendored general Fluent UI colour SVGs in `assets/fluent-color/`;
-    /// nothing here is hand-drawn or loaded from a second source. This is the
-    /// single selector shared by
-    /// `for_path`, `for_entry` and the folder-peek `child_thumb`, so
-    /// list/grid/properties/preview always agree.
+    /// Two layers: a curated family table then `filetype_map.rs` classification.
+    /// Glyphs come from vendored Fluent UI colour SVGs in `assets/fluent-color/`.
+    /// `for_path`, `for_entry` and `child_thumb` share this selector.
     pub fn for_extension(ext: &str) -> Option<ColorIcon> {
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
         // The dedicated per-format set wins. It carries the two product rules:

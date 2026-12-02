@@ -220,9 +220,7 @@ fn delete_volume_group(src: &Path) {
     let _ = std::fs::remove_file(src);
 }
 
-// ---------------------------------------------------------------------------
 // 7-Zip 后端
-// ---------------------------------------------------------------------------
 
 pub fn sevenzip() -> Option<PathBuf> {
     if let Ok(g) = CUSTOM_7Z.lock() {
@@ -421,9 +419,7 @@ fn run_7z(args: &[String]) -> Result<String, String> {
 /// 否则 7-Zip 会把引号当成文件名的一部分。
 fn arg_path(s: &str) -> String { s.to_owned() }
 
-// ---------------------------------------------------------------------------
 // 内置 ZIP（store + deflate）与 GZip 降级实现
-// ---------------------------------------------------------------------------
 
 fn read_u16(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]))
@@ -694,9 +690,7 @@ fn gz_write(items: &[PathBuf], dst: &Path, opt: &Options) -> Result<usize, Strin
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // 对外操作
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct Options {

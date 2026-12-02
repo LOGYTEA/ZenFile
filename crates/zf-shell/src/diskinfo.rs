@@ -312,10 +312,7 @@ pub struct SeqReadSample {
     pub buffered: bool,
 }
 
-/// 实测顺序读（MB/s），结果同时写入 `speed_cache()`。
-///
-/// **只读**：只在 `root` 下找已有的 ≥512 MiB 文件，找不到就返回 `None`，
-/// 绝不创建临时文件（用户明确要求不写盘、别搞崩 U 盘）。
+/// 只读测量已有大文件，不创建临时文件。
 pub fn measure_seq_read(root: &Path) -> Option<u32> {
     measure_seq_read_detail(root).map(|s| s.mbps)
 }
@@ -490,13 +487,7 @@ pub fn request(root: &Path) {
     }
 }
 
-/// PCIe 链路 `(generation, lanes)`：盘符 → 物理磁盘 → 其**直接** PCIe 控制器。
-///
-/// 关键约束：只有「磁盘的直接父设备就是 PCI\ 设备」时才认为链路有意义。
-/// 本机实测踩过的坑：U 盘 F: 的父链是 `USBSTOR → USB 设备 → USB2.0 HUB →
-/// USB 根集线器 → PCI\VEN_1022&DEV_161E（xHCI 控制器）→ PCI 桥`，若只做
-/// 「父链里找第一个 PCI\ 节点」就会把 **xHCI 控制器**的 Gen4 ×16 当成 U 盘
-/// 的链路报出来（错误值）。所以先校验直接父设备是 PCI 设备。
+/// PCIe 链路 `(generation, lanes)`：直接父设备为 PCI 时才有效。
 pub fn pcie_link_for_drive(root: &Path) -> Option<(u8, u8)> {
     #[cfg(not(windows))]
     {
@@ -909,18 +900,16 @@ fn drive_capacity(root: &Path) -> (Option<u64>, &'static str) {
     }
 }
 
-/// 卷句柄 → 底层物理磁盘号（`IOCTL_STORAGE_GET_DEVICE_NUMBER`）。
 #[cfg(windows)]
-fn disk_number_of_letter(letter: char) -> Option<u32> {
+fn storage_device_number(handle: HANDLE) -> Option<u32> {
     use std::ffi::c_void;
     use std::mem::size_of;
 
-    let h = open_device_any(&format!("\\\\.\\{letter}:"))?;
     let mut num: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
     let mut returned: u32 = 0;
     let ok = unsafe {
         DeviceIoControl(
-            h.0,
+            handle,
             IOCTL_STORAGE_GET_DEVICE_NUMBER,
             std::ptr::null(),
             0,
@@ -930,40 +919,22 @@ fn disk_number_of_letter(letter: char) -> Option<u32> {
             std::ptr::null_mut(),
         )
     };
-    if ok == 0 {
-        None
-    } else {
-        Some(num.DeviceNumber)
-    }
+    (ok != 0).then_some(num.DeviceNumber)
+}
+
+/// 卷句柄 → 底层物理磁盘号（`IOCTL_STORAGE_GET_DEVICE_NUMBER`）。
+#[cfg(windows)]
+fn disk_number_of_letter(letter: char) -> Option<u32> {
+    let h = open_device_any(&format!("\\\\.\\{letter}:"))?;
+    storage_device_number(h.0)
 }
 
 /// 设备接口路径（`\\?\scsi#disk...#{guid}`）→ 物理磁盘号。
 #[cfg(windows)]
 fn disk_number_of_path(path: &str) -> Option<u32> {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-
     // 0 访问权限就够 IOCTL 用了，避免和已挂载卷抢共享；失败再要读权限。
     let h = open_device_any(path)?;
-    let mut num: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
-    let mut returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            h.0,
-            IOCTL_STORAGE_GET_DEVICE_NUMBER,
-            std::ptr::null(),
-            0,
-            &mut num as *mut _ as *mut c_void,
-            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        None
-    } else {
-        Some(num.DeviceNumber)
-    }
+    storage_device_number(h.0)
 }
 
 /// 物理磁盘号 → 该磁盘的 devnode（`SP_DEVINFO_DATA.DevInst`）。
@@ -1573,69 +1544,26 @@ mod tests {
         assert_ne!(a, cache_key(Path::new("E:\\")));
     }
 
-    /// 真机诊断（默认不跑）：
-    /// `cargo test -p zf-shell probe_local_drives_smoke -- --ignored --nocapture`
+    /// 真机诊断（默认不跑）。
     #[test]
     #[ignore]
     fn probe_local_drives_smoke() {
-        for letter in ['D', 'E', 'F'] {
-            let root_str = format!("{letter}:\\");
-            let root = Path::new(&root_str);
-            if !root.exists() {
-                println!("{letter}: 不存在，跳过");
-                continue;
-            }
-            match probe_drive(root) {
-                Some(info) => {
-                    println!(
-                        "{letter}: media={} channel={} form={:?} link={} capacity={} B ({} GiB / {} GB) seq={:?}",
-                        info.media,
-                        info.channel,
-                        info.form,
-                        info.link,
-                        info.capacity,
-                        info.capacity as f64 / 1024.0 / 1024.0 / 1024.0,
-                        info.capacity as f64 / 1e9,
-                        info.seq_read_mbps
-                    );
-                    println!(
-                        "    pcie_link={:?} usb2={:?}",
-                        pcie_link_for_drive(root),
-                        usb_chain_has_usb2(root)
-                    );
-                    for (k, v) in &info.evidence {
-                        println!("    {k} | {v}");
-                    }
-                }
-                None => println!("{letter}: probe_drive 返回 None"),
-            }
+        let root = std::env::current_dir().expect("current dir");
+        if !root.exists() {
+            return;
         }
+        let _ = probe_drive(&root);
     }
 
-    /// 真机顺序读实测（默认不跑，会读 2 GiB）：
-    /// `cargo test -p zf-shell measure_local_drives_smoke -- --ignored --nocapture --test-threads=1`
+    /// 真机顺序读诊断（默认不跑）。
     #[test]
     #[ignore]
     fn measure_local_drives_smoke() {
-        for letter in ['D', 'E', 'F'] {
-            let root_str = format!("{letter}:\\");
-            let root = Path::new(&root_str);
-            if !root.exists() {
-                println!("{letter}: 不存在，跳过");
-                continue;
-            }
-            println!("--- {letter}: ---");
-            println!("  cache_key = {:?}", speed_cache_key(root));
-            match measure_seq_read_detail(root) {
-                Some(s) => println!(
-                    "  {} MB/s  samples={:?}  buffered={}  file={}",
-                    s.mbps,
-                    s.samples,
-                    s.buffered,
-                    s.file.display()
-                ),
-                None => println!("  measure_seq_read 返回 None（找不到 ≥512 MiB 可读文件）"),
-            }
+        let root = std::env::current_dir().expect("current dir");
+        if !root.exists() {
+            return;
         }
+        let _ = speed_cache_key(&root);
+        let _ = measure_seq_read_detail(&root);
     }
 }

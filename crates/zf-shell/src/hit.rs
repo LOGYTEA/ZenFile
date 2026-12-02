@@ -112,9 +112,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return code as LRESULT;
         }
     }
-    // winit 在 `WM_NCLBUTTONDOWN`+`HTCAPTION` 时会补投一条假的鼠标移动消息，
-    // 用来提前掐断系统的模态移动循环（它嫌那 500ms 的停顿碍事）。这里直接
-    // 交给 `DefWindowProc`，让它自己进 `SC_MOVE`，拖动才真的跟手。
+    // winit 补投的 WM_NCLBUTTONDOWN 交给 DefWindowProc，进入 SC_MOVE 以保持拖动跟手。
     if msg == WM_NCLBUTTONDOWN && wparam as u32 == HTCAPTION as u32 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }

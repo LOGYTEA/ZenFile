@@ -96,7 +96,6 @@ pub enum Action {
     TogglePcExpand,
     /// 导航窗格「收藏」分区的展开 / 收拢。
     ToggleFavExpand,
-    /// 收藏项置顶：把这一项移到收藏区最前。
     PinFavorite(PathBuf),
     /// 收藏项在区内上移 / 下移一位（delta 为 -1 / +1）。
     MoveFavorite { path: PathBuf, delta: i32 },
@@ -140,7 +139,7 @@ pub enum Action {
     ForceQuit,
     OpenSettings,
     SetSettingsSection(usize),
-    /// Open the account dialog for a registry provider id (or debug mock).
+    /// Open the account dialog for a registry provider id.
     OpenCloudLogin { provider: String },
     /// Submit the current cloud dialog; secrets move to a background worker.
     CloudLoginSubmit,
@@ -200,7 +199,6 @@ pub enum Action {
     ResetFolderIcon { path: PathBuf },
     /// Clear every icon/thumbnail cache and re-read the item (更新缓存).
     RefreshIconCache { path: PathBuf },
-    /// Dismiss the rename-failure feedback dialog.
     DismissRenameError,
     /// Context menu: release file locks held by other processes.
     UnlockFile { path: PathBuf },
@@ -218,7 +216,7 @@ pub enum Action {
     PickVerifyFile,
     HashVerifyManual { value: String },
     HashVerifyPaste,
-    /// Self-drawn file browser for 文件安全检验 (replaces the OS Open dialog).
+    /// 内置文件选择器操作。
     CloseFilePicker,
     FilePickerNavigate { path: PathBuf },
     FilePickerUp,
@@ -292,9 +290,7 @@ pub enum Action {
     /// anything touches the disk.
     FormatDrive { path: PathBuf, fs: String, unit: String,
                   quick: bool, label: String, confirm: bool },
-    /// 打开独立「格式化」向导窗口。
     OpenFormat { path: PathBuf },
-    /// 关闭「格式化」向导窗口。
     CloseFormat,
     /// 修改向导中的一个选项：key = fs / unit / quick / label / confirm。
     SetFormatOption { key: String, value: String },
@@ -366,7 +362,7 @@ pub enum Action {
     SetTaskbarDensity(bool),
     /// 调整后台文件操作的最大并发路数。
     SetMaxConcurrency(usize),
-    /// 用遮罩层预览某个条目（不真的打开它）。
+    /// 用遮罩层预览某个条目。
     OpenPreview(PathBuf),
     /// 关掉预览遮罩。
     ClosePreview,
@@ -454,8 +450,7 @@ pub enum Action {
     /// 恢复所有原值、删除 ZenFile 创建的键。
     RestoreShellIntegration,
     /// 设置 ·「曲线」页：切换文件操作窗里某条指标曲线的显示。
-    /// `series` 是 `opchart::Series` 的下标；越界（历史 / 手工数据）直接忽略，
-    /// 不让一个坏数字把整页设置带崩。
+    /// `series` 是 `opchart::Series` 的下标；越界索引直接忽略。
     ToggleOpChartSeries { series: u8 },
     /// 设置 ·「曲线」页：把某条曲线的颜色循环到调色板的下一个槽位。
     CycleOpChartColor { series: u8 },
@@ -487,7 +482,6 @@ pub enum Action {
     ReaderWrap { before: String, after: String },
     /// 阅读器视图直接切换：0 排版 / 1 源码 / 2 编辑。
     SetReaderView(u8),
-    /// 编辑器全选。
     ReaderSelectAll,
     /// 编辑器剪贴板：0 复制 / 1 剪切 / 2 粘贴。
     ReaderClipboard(u8),

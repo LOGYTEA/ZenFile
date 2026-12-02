@@ -99,9 +99,7 @@ pub(super) fn launch(target: &str) {
     { let _ = std::process::Command::new(&exe).spawn(); }
 }
 
-// ---------------------------------------------------------------------------
 // 安装中
-// ---------------------------------------------------------------------------
 
 pub(super) fn page(app: &mut Setup, ui: &mut Ui, ctx: &egui::Context, t: &Pal,
                    now: f64) {
@@ -259,9 +257,7 @@ fn carousel(app: &mut Setup, ui: &mut Ui, t: &Pal, now: f64, w: f32) {
         });
 }
 
-// ---------------------------------------------------------------------------
 // 完成
-// ---------------------------------------------------------------------------
 
 pub(super) fn done_page(app: &mut Setup, ui: &mut Ui, t: &Pal, now: f64) {
     let ok = app.result.lock().ok().and_then(|g| g.clone())

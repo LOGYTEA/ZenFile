@@ -77,7 +77,7 @@ impl Enumerator {
         let mut n = 0;
         while let Ok(mut ev) = self.rx.try_recv() {
             if !self.is_current(ev.tab_id, ev.generation) {
-                continue; // stale generation: drop the batch on the floor
+                continue;
             }
             let hit = views.iter().position(|(v, id)| {
                 *id == ev.tab_id && v.generation == ev.generation
@@ -261,14 +261,11 @@ mod hidden_filter_tests {
     fn hidden_only_follows_the_hidden_toggle() {
         assert!(!keep_entry(false, false, HIDDEN | ARCHIVE));
         assert!(keep_entry(true, false, HIDDEN | ARCHIVE));
-        // 「受保护」开关不影响纯隐藏条目：它仍是关的。
         assert!(!keep_entry(false, true, HIDDEN | ARCHIVE));
     }
 
     #[test]
     fn system_attributes_follow_the_protected_toggle_only() {
-        // pagefile.sys 这类 Hidden+System 条目：关「受保护」必须隐藏，
-        // 开「受保护」即显示——即使「显示隐藏的项目」仍是关的。
         assert!(!keep_entry(false, false, HIDDEN | SYSTEM | ARCHIVE));
         assert!(!keep_entry(true, false, HIDDEN | SYSTEM | ARCHIVE));
         assert!(keep_entry(false, true, HIDDEN | SYSTEM | ARCHIVE));

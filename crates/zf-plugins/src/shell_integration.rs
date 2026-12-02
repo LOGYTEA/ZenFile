@@ -123,9 +123,7 @@ unsafe fn delete_tree(root: HKEY, sub: &str) {
     RegDeleteTreeW(root, sw.as_ptr());
 }
 
-// ---------------------------------------------------------------------------
 // 备份 / 还原
-// ---------------------------------------------------------------------------
 
 fn backup_name(sub: &str) -> String { sub.replace('\\', "|") }
 
@@ -410,9 +408,7 @@ fn notify_shell() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 具体接管项
-// ---------------------------------------------------------------------------
 
 fn command(exe: &str) -> String { format!("\"{exe}\" --detached \"%1\"") }
 
@@ -441,8 +437,7 @@ unsafe fn register_application(exe: &str, exts: &[String]) -> bool {
     ok
 }
 
-/// 类型友好名：「ZenFile 内置 文档（.txt）」这类。用户明确要「ZenFile 内置xxx」
-/// 而不是 zenfile.exe，所以 ProgID 的 FriendlyTypeName 与「打开方式」都走它。
+/// 类型友好名由扩展名生成，ProgID 与「打开方式」共用。
 fn friendly_type_name(ext: &str) -> String {
     format!("ZenFile 内置 {ext}", ext = ext.to_ascii_uppercase())
 }
@@ -678,9 +673,7 @@ unsafe fn take_picker(exe: &str) -> bool {
     ok
 }
 
-// ---------------------------------------------------------------------------
 // 对外入口
-// ---------------------------------------------------------------------------
 
 /// 「接管文件夹打开」用哪条路径。占 mask 的第 8-9 位（bit0-7 是接管位、
 /// 8-12 是扩展名分组——但分组走的是独立的 `assoc` 参数，mask 的这几位空着）。
@@ -920,7 +913,7 @@ mod tests {
 
     #[test]
     fn friendly_type_name_uses_uppercase_ext_not_exe() {
-        // 用户要求：显示「ZenFile 内置 xxx」，而不是 zenfile.exe。
+        // 类型名由扩展名生成，不暴露可执行文件名。
         assert_eq!(friendly_type_name("txt"), "ZenFile 内置 TXT");
         assert_eq!(friendly_type_name("pptx"), "ZenFile 内置 PPTX");
         assert!(!friendly_type_name("zip").to_ascii_lowercase().contains("zenfile.exe"));
@@ -934,7 +927,7 @@ mod tests {
 
     #[test]
     fn executable_and_system_types_are_never_taken_over() {
-        // 用户明确点名 exe：自带 PE 图标的程序绝不能被替换成 ZenFile 图标。
+        // 自带图标的可执行与系统类型不进入接管范围。
         for e in ["exe", "EXE", "Exe", "dll", "lnk", "LNK", "url", "ico",
                   "msi", "scr", "cpl", "bat", "cmd", "ps1", "sys", "drv",
                   "appx", "msix", "jar", "reg", "hta", "library-ms"] {

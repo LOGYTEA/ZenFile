@@ -577,40 +577,21 @@ mod tests {
 mod live_device_test {
     use super::*;
 
-    /// 本机连着 MTP 手机时，用真实 WPD ID 跑一次枚举，确认
-    /// SHParseDisplayName 能解析设备 ID、且设备根目录可被读取。
-    /// 没有设备时自动跳过，避免在无手机机器上产生假失败。
+    /// 连接 MTP 设备时验证 Shell 命名空间可解析设备 ID。
     #[test]
     fn enumerate_a_connected_mtp_device_if_present() {
-        // 与 UI 用同一份合并列表：COM 枚举在某些主机上返回空，设备其实
-        // 是 SetupAPI 发现的，对应的 ID 是设备接口路径而非 PnP ID。
         let devices = crate::devices::enumerate_portable_for_test();
-        if devices.is_empty() { println!("[mtp] no device found - skipped"); return; }
-        println!("[mtp] {} device(s) discovered", devices.len());
+        if devices.is_empty() { return; }
         let mut resolved = 0usize;
         for (id, name) in &devices {
-            println!("[mtp] id = {id}");
-            match list(name, id, "") {
-                Ok(items) => {
-                    resolved += 1;
-                    println!("[mtp] {name}: OK, {} items", items.len());
-                    assert!(items.iter().all(|i| !i.name.is_empty()));
-                    // 根目录通常只有「内部存储设备」，必须能继续下钻。
-                    if let Some(dir) = items.iter().find(|i| i.is_dir) {
-                        match list(name, id, &dir.name) {
-                            Ok(inner) => println!(
-                                "[mtp] {}/{}: {} items", name, dir.name, inner.len()),
-                            Err(e) => println!(
-                                "[mtp] {}/{}: refused -> {e}", name, dir.name),
-                        }
-                    }
+            if let Ok(items) = list(name, id, "") {
+                resolved += 1;
+                assert!(items.iter().all(|i| !i.name.is_empty()));
+                if let Some(dir) = items.iter().find(|i| i.is_dir) {
+                    let _ = list(name, id, &dir.name);
                 }
-                Err(e) => println!("[mtp] {name}: refused -> {e}"),
             }
         }
-        // 至少有一台设备（本机 Xiaomi 17 状态 OK）必须能被 Shell 解析，
-        // 否则说明 ID 格式选错了，ZenFile 里会全部显示「无法定位」。
-        assert!(resolved > 0,
-            "没有任何设备 ID 能被 Shell 命名空间解析，检查 ID 来源");
+        assert!(resolved > 0, "设备 ID 必须能被 Shell 命名空间解析");
     }
 }

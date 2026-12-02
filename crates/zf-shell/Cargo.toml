@@ -118,7 +118,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     # AI 面板语音输入：winmm waveIn 采集
     "Win32_Media_Audio",
-    # timeBeginPeriod：缩放后台线程要 1ms 一拍的定时精度。Windows 默认
-    # 15.6ms，sleep(2ms) 实际睡 16ms，快速拖动时窗口会一顿一顿地跳。
+    # timeBeginPeriod 提供 1ms 定时精度，避免快速缩放时跳帧。
     "Win32_Media",
 ] }

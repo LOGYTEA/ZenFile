@@ -683,8 +683,7 @@ mod tests {
 
     #[test]
     fn progress_view_rate_matches_real_throughput_not_catch_up_speed() {
-        // 真值每秒只走 4 项，但位置因为起始落后会快速追赶。速率必须报告
-        // 真实的 4 项/s，而不是弹簧的追赶速度——曾经这里报过 200 项/s。
+        // 报告真实处理速率，不报告弹簧追赶速率。
         let mut v = ProgressView::default();
         v.advance(0.0, 0, true);
         let mut last_rate = 0.0f32;

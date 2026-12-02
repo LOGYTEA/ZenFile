@@ -109,7 +109,7 @@ pub fn insert_pos_for_group(items: &[MenuEntry], key: &str, at: usize) -> usize 
     if order(want) < order(target) { start } else { end + 1 }
 }
 
-/// 移除一项。编辑器的 × 走这里，和「添加」互为逆操作。
+/// 移除一项；与添加操作互为逆操作。
 pub fn remove_entry(items: &mut Vec<MenuEntry>, idx: usize) -> bool {
     if idx >= items.len() { return false; }
     items.remove(idx);
@@ -423,8 +423,7 @@ SELECT 1;
     v.push(spec("url", "网址快捷方式", ".url",                 txt("[InternetShortcut]\r\nURL=\r\n")));
     v.push(spec("sh", "Shell 脚本", ".sh",                 txt("#!/bin/sh\n\n")));
 
-    // 更多常用语言 / 配置：右栏「添加」里能捡的类型尽量齐，免得为了一个
-    // .go 先去建个 txt 再改名。
+    // 补齐常用语言与配置文件类型。
     v.push(spec("go", "Go 源文件", ".go",                 txt("package main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello, world!\")\n}\n")));
     v.push(spec("java", "Java 源文件", ".java", txt("public class Main {
     public static void main(String[] args) {
@@ -677,8 +676,7 @@ mod reg {
             let label = unsafe { friendly(&ext) }
                 .unwrap_or_else(|| format!("{} 文件", e.to_ascii_uppercase()));
             let template = file_name.as_deref().and_then(resolve_template);
-            // 只有 Command 而没有模板/数据时，是系统向导型（如 .lnk），
-            // 由内置「快捷方式」项处理，这里不再重复列一个坏条目。
+            // Command 无模板或数据时由内置快捷方式项处理。
             if command.is_some() && template.is_none() && data.is_none() && !null_file {
                 continue;
             }

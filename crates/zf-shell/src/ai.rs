@@ -1,5 +1,4 @@
-//! AI 助手（窗口内抽屉）。全部 UI 用 egui 自绘，配色取自主程序主题，
-//! 不再另开 OS 窗口——用户要求「全部改成内部展示」。
+//! AI 助手（窗口内抽屉）。UI 由 egui 绘制，配色取自主程序主题。
 //!
 //! 数据模型：
 //! - [`Provider`]：一个 OpenAI 兼容端点（地址 / 密钥 / 模型清单 / 思考强度 /
@@ -528,7 +527,7 @@ fn body_json(p: &Provider, history: &[(u8, String)], dir: &DirContext, allow_ops
         let lvl = if effort == "high" { "high" } else if effort == "low" { "low" } else { "medium" };
         format!(",\"reasoning_effort\":\"{lvl}\"")
     };
-    // 工具调用：声明一个占位能力，让上游按工具模式返回（这里不发 tools 数组）。
+    // 声明工具模式标记；不发送 tools 数组。
     let model = cur.map(|m| m.id.clone()).unwrap_or_else(|| p.model.clone());
     format!("{{\"model\":\"{}\",\"messages\":[{}]{temp}{effort_field}}}",
             json_escape(&model), msgs.join(","))
@@ -941,8 +940,7 @@ pub fn animating(state: &AiState, p: f32) -> bool {
         || state.fetch.is_some()
 }
 
-/// 抽屉主体当前显示的是哪一页：0 会话 / 1 引导。
-/// 设置弹窗是独立浮层，不参与这里的页切换。
+/// 抽屉页索引：0 会话，1 引导；设置弹窗不参与切换。
 pub fn page(state: &AiState) -> u8 {
     if state.ready() { 0 } else { 1 }
 }
@@ -1215,7 +1213,7 @@ fn human_size(n: u64) -> String {
 }
 
 /// 模型可以在回复里用 ```zenfile 代码块提出文件操作请求。
-/// 这里解析出操作列表，并同时返回去掉这些代码块后的展示文本。
+/// 返回操作列表及移除代码块后的展示文本。
 pub fn parse_ops(reply: &str) -> (String, Vec<zenfile_core::model::AiFileOp>) {
     const FENCE: &str = "```zenfile";
     let mut ops = Vec::new();

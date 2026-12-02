@@ -13,7 +13,7 @@ const MOUSE_MIDDLE: u8 = MOUSE_BASE;
 const MOUSE_EXTRA1: u8 = MOUSE_BASE + 1;
 const MOUSE_EXTRA2: u8 = MOUSE_BASE + 2;
 
-/// 可绑定的键盘键。空格是最顺手的「预览一下」，其余是常见空闲键。
+/// 可绑定的键盘键；空格与常见空闲键用于预览。
 const KEYS: &[(u8, Key, &str)] = &[
     (1, Key::Space, "空格"),
     (2, Key::F2, "F2"),

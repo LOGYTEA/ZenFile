@@ -1181,11 +1181,10 @@ const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
         }
         unsafe {
             let hwnd = hwnd as HWND;
-            let previous = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _previous = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if IsWindowVisible(hwnd) != 0 {
                 true
             } else {
-                eprintln!("ZenFile: failed to show transparent hot window (previous={previous})");
                 false
             }
         }
@@ -1274,7 +1273,7 @@ const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
                 // thread. SetLayeredWindowAttributes still sees WS_EX_LAYERED
                 // from the prewarm style, so alpha is restored before exstyle.
                 let hwnd = self.hwnd as HWND;
-                if IsWindow(hwnd) != 0
+                let _ = IsWindow(hwnd) != 0
                     && (SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
                         || !set_exstyle_checked(hwnd, self._state.original_exstyle)
                         || SetWindowPos(
@@ -1286,10 +1285,7 @@ const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
                                 | SWP_FRAMECHANGED,
-                        ) == 0)
-                {
-                    eprintln!("ZenFile: failed to restore hot-window opacity");
-                }
+                        ) == 0);
             }
         }
 
@@ -1313,7 +1309,6 @@ const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
                     HIDDEN_WINDOW_SUBCLASS_ID,
                 );
                 if removed == 0 {
-                    eprintln!("ZenFile: failed to restore hot-window wndproc");
                     return;
                 }
             }

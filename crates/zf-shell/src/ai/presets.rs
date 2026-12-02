@@ -145,7 +145,7 @@ pub const PRESETS: &[Preset] = &[
       ["ernie-4.5-8k-preview", "ernie-speed-128k"], "文心系列"),
     p!("azure", "Azure OpenAI", Cloud, "", "/chat/completions",
       true, "https://portal.azure.com/", "",
-      ["gpt-4o"], "地址填你自己的资源名，如 https://xxx.openai.azure.com/openai/deployments/yyy"),
+      ["gpt-4o"], "自定义 Azure OpenAI 部署地址"),
     p!("hunyuan", "腾讯混元（旧版专用）", Cloud,
       "https://hunyuan.tencentcloudapi.com", "/v1/chat/completions",
       true, "https://console.cloud.tencent.com/hunyuan", "",

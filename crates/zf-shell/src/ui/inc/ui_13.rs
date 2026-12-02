@@ -1,10 +1,5 @@
 /// 高精度圆角矩形填充。
-///
-/// `epaint` 的 `RectShape` 走 `path::rounded_rectangle` → `add_circle_quadrant`，
-/// 半径小于 18 时每象限只有 8 段（见 epaint-0.31.1/src/tessellator.rs），10pt
-/// 圆角在 96dpi 屏上每段弦长约 2px —— 四角就是肉眼可见的多边形台阶，正是
-/// 用户说的「坑坑洼洼」。这里按 96 段/象限自己铺一条闭合凸多边形，交给
-/// epaint 的 fill feathering 做 1px 抗锯齿，外轮廓才是一条平滑弧。
+/// 按 96 段/象限铺闭合凸多边形，交给 fill feathering 做 1px 抗锯齿。
 fn fine_round_fill(rect: egui::Rect, radius: f32, color: Color32) -> egui::Shape {
     const SEG: usize = 96;
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
@@ -131,9 +126,7 @@ fn menu_frame(_ctx: &Context, bd: &Backdrop, conf: BackdropConf, ui: &mut Ui, t:
             // 模糊底 alpha：入场（blur_full）始终满不透明 —— 菜单一出现
             // 就是模糊的，而不是先纯色后突然变模糊；只有退场才随 a 淡出。
             let blur_a = if blur_full { 1.0 } else { a };
-            // 独立菜单窗口的底板由 `popup_floor` 按 `alpha` 画好：这里再铺一遍
-            // 不透明材质，退场时就会盖住淡出，变成一坨黑块（实测）；圆角也会
-            // 被第二套半径覆盖，四角重新出现瑕疵。
+            // 独立菜单窗口的底板只由 popup_floor 绘制，避免覆盖淡出与圆角。
             if !window_card {
                 bd.paint_menu_ba(ui.painter(), r, base, a, blur_a, &conf,
                                  tex_owned.as_ref());
@@ -622,15 +615,7 @@ fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
     let (menu, pos) = d.menu.unwrap();
     crate::app::menu_trace::paint("live", menu, 1.0);
 
-    // 悬停展开的子菜单只是临时状态：指针完全离开「根菜单 + 子菜单」两块
-    // 卡片后必须收起。此前只有菜单里的行会报告 close，指针一移到卡片外就
-    // 再没有任何事件，子菜单会一直挂着不收（用户实测）。点击固定的子菜单
-    // 例外——它只能靠点击外部或点其他项关闭。
-    // 「新建 → 编辑菜单」是在**子菜单**里就地切成编辑态的：编辑面板比类型
-    // 面板矮一截（少了文件夹/快捷方式那一行），指针还停在原处就会被判成
-    // 「离开子菜单」→ 子菜单收起 → 编辑器跟着被丢弃，表现就是「点了编辑
-    // 菜单，整个全关掉」。所以编辑态期间把子菜单钉住，只认「取消 / 完成 /
-    // 点菜单外面」这三条退出路径。
+    // 指针离开根菜单与子菜单后收起悬停子菜单；编辑态只认取消、完成和外部点击。
     let keep_sub = d.new_menu_editor.is_some();
     if !d.submenu_pinned && !keep_sub && d.submenu.is_some() {
         if let Some(mr) = d.menu_rect {
@@ -667,23 +652,8 @@ fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
     }
 
     let closing_now = d.menu.is_none();
-    // 诊断用：ZF_MENU_ANIM_SECS 可临时拉长入场时长，便于抓动画中途帧。
-    // 拉长时用一条不受 0.9s 收敛上限约束的独立计时（仅诊断）。
-    let open_secs = std::env::var("ZF_MENU_ANIM_SECS").ok()
-        .and_then(|v| v.parse::<f32>().ok()).unwrap_or(anim::NORMAL);
-    let opening = if (open_secs - anim::NORMAL).abs() > 0.001 {
-        let id = Id::new(("zf-menu-open-dbg", menu_token(menu), d.menu_seq));
-        let mut start: Option<f64> = ctx.data(|m| m.get_temp(id));
-        let now = ctx.input(|i| i.time);
-        let s = *start.get_or_insert(now);
-        ctx.data_mut(|m| m.insert_temp(id, s));
-        let p = ((now - s) / open_secs as f64).clamp(0.0, 1.0) as f32;
-        if p < 1.0 { ctx.request_repaint_after(Duration::from_millis(16)); }
-        anim::ease(p)
-    } else {
-        anim::since_change(
-            ctx, "zf-menu-open", (menu_token(menu), d.menu_seq), open_secs)
-    };
+    let opening = anim::since_change(
+        ctx, "zf-menu-open", (menu_token(menu), d.menu_seq), anim::NORMAL);
     let open = if closing_now { 1.0 } else { opening };
     d.menu_alpha = open;
     d.submenu_request = None;
@@ -805,23 +775,8 @@ fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
 }
 
 
-/// 菜单子窗口的窗口属性。打开态与关闭态（常驻隐藏）必须**完全一致**：
-/// `ViewportBuilder::patch` 只要发现除 size/position/visible 之外的属性变了，
-/// 就会把整个 OS 窗口销毁重建，而重建发生在当前这一帧里 —— 正是要避免的。
-/// 独立窗口版菜单/子菜单共用的 OS 窗口参数。两个窗口必须**逐字段一致**地
-/// 走同一份 builder：`ViewportBuilder::patch` 只要发现任一 flag 变化就会销毁
-/// 重建 OS 窗口，圆角、位置会跟着丢。
-///
-/// 圆角靠「借背景」：窗口隐藏帧用 `tray::capture_client_rgba` 抓窗口背后的
-/// 真实桌面像素（`menu_patch`），显示时铺满整窗，卡片再用 `fine_round_fill`
-/// 自绘细弧叠上去 —— 圆角外露出的就是桌面本身，视觉等同真透明。
-/// 为什么不用 `SetWindowRgn` / 逐像素 alpha：Win10 的 glow 交换链没有逐像素
-/// alpha（实测 `with_transparent(true)` 加全透明清屏色也没用，清屏色 alpha
-/// 恒为 255，DWM 按不透明窗合成），而区域裁剪是纯像素台阶（用户实测
-/// 「坑坑洼洼」）；可见帧调 `SetWindowRgn` 还会让 DWM 重入、破坏交换链、
-/// 进程假死（实测无 panic 无 dump），`LWA_COLORKEY` 的 layered 路径同样假死。
-/// 卡片圆角由 `fine_round_fill` 自绘，独立窗口里不画 egui 投影
-/// （窗口==卡片，投影会被窗口边裁断成四角黑楔）。
+/// 菜单子窗口的窗口属性；打开态与关闭态必须逐字段一致，避免 OS 窗口重建。
+/// 圆角依赖隐藏帧抓取的背景贴图与自绘细弧，不使用逐像素透明。
 fn menu_viewport_builder(title: &str, wsz: [f32; 2], wpos: [f32; 2], visible: bool)
     -> egui::ViewportBuilder
 {
@@ -845,22 +800,12 @@ fn menu_viewport_builder(title: &str, wsz: [f32; 2], wpos: [f32; 2], visible: bo
     b
 }
 
-/// 弹层入场时长。`ZF_MENU_ANIM_SECS` 可临时拉长：0.14s 的曲线靠截图采样
-/// 抓不到中途帧，诊断「到底有没有动画」时把它设成 1.0 以上再抓。
+/// 弹层入场时长。
 fn menu_anim_secs() -> f32 {
-    std::env::var("ZF_MENU_ANIM_SECS").ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|s| *s > 0.0)
-        .unwrap_or(anim::NORMAL)
+    anim::NORMAL
 }
 
-/// 独立弹层窗口的入场进度（0→1）。
-///
-/// 计时不能早于窗口真正显示的那一帧：冷启动时两帧隐藏预热本身就可能花掉
-/// 0.15s，若从 `ShowMenu` 起算，首帧 present 时动画已经跑完（用户看到的
-/// 「冷启动第一次开菜单没有动画」）。这里让预热帧完全不碰动画状态，等
-/// `popup::frame` 报告 `shown_at` 之后再第一次调用 `anim::enter`：起点就是
-/// 窗口出现的第一帧，后续到点必然收敛到 1。
+/// 独立弹层窗口的入场进度（0→1），从窗口显示帧起算。
 fn menu_reveal(ctx: &Context, key: impl std::hash::Hash, shown_at: Option<Instant>) -> f32 {
     match shown_at {
         Some(_) => anim::enter(ctx, key, 0.0, menu_anim_secs()),
@@ -929,13 +874,9 @@ fn popup_floor(vctx: &Context, ui: &Ui, title: &'static str, patch: Id,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0),
                     egui::pos2(1.0, 1.0)),
                 Color32::WHITE);
-            // 卡片本体比窗口内缩 1px（材质自模糊时外框 fill 是透明的），不把
-            // 这圈补上就会露出背景贴图，肉眼看是卡片边框内侧一条亮线。边框与
-            // 底板都用 `fine_round_fill` 的细弧画：Frame 自带的描边是 8 段/
-            // 象限的粗弧，四角会留下锯齿阶梯。
+            // 卡片本体比窗口内缩 1px，补齐边框与底板；圆角统一用 fine_round_fill。
             let card = ui.max_rect();
-            // 外圈仍是圆角细弧，内圈半径少 1：这样四角都有等宽描边，不会再
-            // 漏出底下那张借来的背景贴图（之前外圈整块矩形让四个角变方）。
+            // 外圈细弧，内圈半径少 1，保证四角描边等宽。
             ui.painter().add(fine_round_fill(
                 card, POPUP_CORNER as f32, anim::dim(t.border, a)));
             ui.painter().add(fine_round_fill(
@@ -976,10 +917,7 @@ fn paint_menu_card(d: &mut Draw, vctx: &Context, ui: &mut Ui, title: &'static st
 }
 
 /// 独立子菜单窗口上一帧的几何快照。
-///
-/// `d.submenu` 一变 None，就没有任何东西还在描述那张卡片了：窗口若当场
-/// 隐藏，子菜单就是「啪」地消失。所以收起时把几何留下来，再用
-/// `closed_at` 驱动一段与根菜单等长的淡出，最后才真正关窗。
+/// 收起时保留几何并用 `closed_at` 驱动淡出，再真正关窗。
 #[derive(Clone, Copy)]
 struct SubGeom {
     menu: MenuId,
@@ -1262,10 +1200,7 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
                         !menu_vis, t, menu, tree, open, body_w, menu_max_h,
                         menu_exit_geom(ctx).map(|g| g.hint_h)
                             .unwrap_or_else(|| menu_content_hint(d, menu)));
-                    // 独立窗口**不能**做层缩放：immediate viewport 的回调跟主窗口
-                    // 共用同一个 Context，`LayerId::background()` 就是主窗口那一层，
-                    // 缩放它会让整个软件 UI 一起缩小（用户实测）。这里只保留
-                    // 淡入 + 位移 + 卡片底色淡入；FLIP 缩放只在主窗口内的整合模式做。
+                    // 独立窗口与主窗口共用 Context，禁止层缩放；只保留淡入、位移和卡片底色淡入。
                     let _ = pivot;
                 });
         });
