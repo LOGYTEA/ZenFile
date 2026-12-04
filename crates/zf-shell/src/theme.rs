@@ -14,7 +14,6 @@ pub const NAV_W: f32 = 224.0;
 pub const PREVIEW_W: f32 = 288.0;
 pub const ROW_H: f32 = 30.0;
 pub const HEADER_H: f32 = 30.0;
-pub const TAB_MIN_W: f32 = 108.0;
 pub const TAB_MAX_W: f32 = 212.0;
 pub const WINBTN_W: f32 = 46.0;
 pub const SASH_W: f32 = 6.0;
@@ -35,24 +34,23 @@ pub const FORMAT_H: f32 = 560.0;
 /// Rename-failure feedback: a compact, real OS viewport (not an egui Area).
 pub const RENAME_FAIL_W: f32 = 520.0;
 pub const RENAME_FAIL_H: f32 = 288.0;
-/// Transfer-progress viewport - compact and sized to its content. `OPS_H` is
-/// the upper cap; `draw_operations_window` derives a smaller, per-task height
-/// from `OPS_MIN_H` + `OPS_TASK_H` so a single task leaves no dead space.
+/// Transfer-progress viewport. `OPS_W` is the retired pre-compact width, kept
+/// only so the size regression test can assert the new window is narrower.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const OPS_W: f32 = 520.0;
-pub const OPS_H: f32 = 460.0;
-/// Minimum viewport height (chrome + empty state) and the per-task card height.
-/// Kept public so the operations dialog can size the window to the task count.
-pub const OPS_MIN_H: f32 = 236.0;
-pub const OPS_TASK_H: f32 = 104.0;
 /// 文件操作窗口：每个任务一个固定尺寸。窗口里只剩一张全程曲线卡（没有
 /// 进度条、也没有「速度 / 进度」两个视图），所以两个高度常量取同一个更
-/// 紧凑的值；`OP_H_SPEED` 只为 app.rs 的历史引用保留，不再代表第二个视图。
+/// 紧凑的值；`OP_H_SPEED` 只为尺寸回归测试保留，不再代表第二个视图。
 /// 高度与 dialogs.rs 的 `OP_BLOCKS` 严格对齐：40 + 14 + 264 + 58 = 376。
 pub const OP_W: f32 = 480.0;
 pub const OP_H_BAR: f32 = 376.0;
+#[cfg_attr(not(test), allow(dead_code))]
 pub const OP_H_SPEED: f32 = 376.0;
 
 /// Segoe MDL2 Assets / Segoe Fluent Icons PUA glyphs (Win10/Win11 share these).
+/// Complete glyph vocabulary addressed by name from the UI code, so unused
+/// entries are intentional table data rather than dead code.
+#[allow(dead_code)]
 pub mod ic {
     pub const MENU: char = '\u{E700}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
@@ -308,10 +306,6 @@ impl Theme {
             danger: c(0xFF, 0x99, 0x91),
             shadow: Color32::from_black_alpha(70),
         }
-    }
-
-    pub fn hairline(&self) -> Stroke {
-        Stroke::new(1.0_f32, self.border)
     }
 }
 

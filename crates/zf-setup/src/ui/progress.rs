@@ -192,6 +192,17 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, ctx: &egui::Context, t: &Pal,
     });
 }
 
+fn slide_dots(ui: &mut Ui, t: &Pal, n: usize, idx: usize) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for i in 0..n {
+            let (d, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+            let col = if i == idx { t.accent } else { t.border_strong };
+            ui.painter().circle_filled(d.center(), 3.0, col);
+        }
+    });
+}
+
 /// 产品展厅：左图右文，每 3.6s 换一页，底部小圆点指示。
 fn carousel(app: &mut Setup, ui: &mut Ui, t: &Pal, now: f64, w: f32) {
     let n = media::SLIDES.len().max(1);
@@ -242,16 +253,7 @@ fn carousel(app: &mut Setup, ui: &mut Ui, t: &Pal, now: f64, w: f32) {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{} / {}", idx + 1, n))
                         .size(9.2).color(t.text_faint));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        for i in 0..n {
-                            let (d, _) = ui.allocate_exact_size(vec2(6.0, 6.0),
-                                                               Sense::hover());
-                            let on = i == idx;
-                            ui.painter().circle_filled(d.center(), 3.0,
-                                if on { t.accent } else { t.border_strong });
-                        }
-                    });
+                    slide_dots(ui, t, n, idx);
                 });
             });
         });

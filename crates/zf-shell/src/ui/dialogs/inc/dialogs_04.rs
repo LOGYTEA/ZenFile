@@ -15,7 +15,6 @@ struct SpaceDetail {
     disk_size: u64,
     children: u64,
     files: u64,
-    dirs: u64,
     frac: f64,
     is_dir: bool,
     /// 相对主窗格左上角的矩形，供 Enter / 双击下钻做原地展开。
@@ -27,7 +26,7 @@ impl SpaceDetail {
         SpaceDetail {
             name: n.name.clone(), path: n.path.clone(),
             size: n.size, disk_size: n.disk_size,
-            children: n.children.len() as u64, files: n.files, dirs: n.dirs,
+            children: n.children.len() as u64, files: n.files,
             frac: (n.size as f64 / total.max(1) as f64).min(1.0),
             is_dir: n.is_dir, rect: None,
         }
@@ -42,7 +41,6 @@ struct SpaceAnim {
     /// 单调时钟，避免依赖子视口的帧时间推进。
     start: Instant,
     from: PathBuf,
-    to: PathBuf,
     /// 相对主窗格的矩形。Enter 是要展开的色块，Exit 是要缩回去的色块。
     rect: Rect,
     kind: ZoomKind,
@@ -275,7 +273,7 @@ fn paint_tiles(
         let detail = SpaceDetail {
             name: tl.name.clone(), path: tl.path.clone(),
             size: tl.size, disk_size: tl.disk_size,
-            children: tl.dirs, files: tl.files, dirs: tl.dirs,
+            children: tl.dirs, files: tl.files,
             frac: tl.frac, is_dir: tl.is_dir,
             rect: Some(Rect::from_min_size(
                 egui::pos2(r.min.x - map_min.x, r.min.y - map_min.y), r.size())),
@@ -367,7 +365,7 @@ fn draw_space_content(
         };
         if kind == ZoomKind::Replace { nav.rects.clear(); }
         nav.anim = Some(SpaceAnim {
-            start: Instant::now(), from, to: view.focus.clone(), rect: zr, kind,
+            start: Instant::now(), from, rect: zr, kind,
         });
         nav.focus = Some(view.focus.clone());
         ui.ctx().data_mut(|m| m.insert_temp(space_select_key(id), None::<SpaceDetail>));
@@ -995,6 +993,18 @@ mod ops_window_tests {
                    opchart::fmt_value(opchart::Unit::Bytes, 4096.0));
         assert_eq!(fmt_rate(9000.0, OpUnit::Items),
                    opchart::fmt_value(opchart::Unit::Count, 9000.0));
+    }
+
+    /// 超大任务的分母可能是几百 GB：1 位小数会让百分比长时间停在 0.0%。
+    #[test]
+    fn percent_keeps_two_decimals_below_one() {
+        assert_eq!(fmt_pct(0.0), "0.00%");
+        assert_eq!(fmt_pct(0.0004), "0.04%");
+        assert_eq!(fmt_pct(0.0099), "0.99%");
+        assert_eq!(fmt_pct(0.01), "1.0%");
+        assert_eq!(fmt_pct(0.704), "70.4%");
+        assert_eq!(fmt_pct(1.0), "100.0%");
+        assert_eq!(fmt_pct(1.4), "100.0%", "越界值必须夹紧");
     }
 
     #[test]

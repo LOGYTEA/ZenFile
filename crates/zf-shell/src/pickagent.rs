@@ -30,7 +30,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HWND, LPARAM,
     TRUE,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_KEYBOARD,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -203,9 +203,7 @@ pub fn takeover_enabled() -> bool {
     m & (1 | MASK_PICKER | MASK_OPEN_FOLDER) != 0 || taskbar_present()
 }
 
-// ---------------------------------------------------------------------------
 // Hook installation
-// ---------------------------------------------------------------------------
 struct Hooks {
     _lib: Option<libloading::Library>,
     uninstall: Option<unsafe extern "system" fn()>,
@@ -271,9 +269,7 @@ impl Drop for Hooks {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Filling the foreground dialog
-// ---------------------------------------------------------------------------
 static FOUND_EDIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 unsafe extern "system" fn enum_edit(hwnd: HWND, _l: LPARAM) -> i32 {
@@ -380,9 +376,7 @@ fn fill_dialog(target: HWND, path: &str, auto_enter: bool) {
     agent_log(&format!("filled {} (edit={used_edit}, enter={auto_enter})", path));
 }
 
-// ---------------------------------------------------------------------------
 // Picker invocation
-// ---------------------------------------------------------------------------
 fn run_picker() -> Option<Vec<PathBuf>> {
     let exe = std::env::current_exe().ok()?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
@@ -412,23 +406,12 @@ fn run_picker() -> Option<Vec<PathBuf>> {
     (!v.is_empty()).then_some(v)
 }
 
-// ---------------------------------------------------------------------------
 // Win key takeover (low-level keyboard hook)
-// ---------------------------------------------------------------------------
-
-/// 代理与任务栏共用的命名事件：单键 Win 的一次按下对应一次置位。
-pub(crate) const START_MENU_EVENT: &str = "ZenFile_StartMenuToggle";
 
 /// Win+E 是否处于「按下未松」状态：按住 E 产生的自动重复不应反复触发。
 static WIN_E_ARMED: AtomicBool = AtomicBool::new(false);
-/// Win 是否按下未松；自动重复的 down 不得重建单键候选。
-static WIN_ARMED: AtomicBool = AtomicBool::new(false);
-/// 本次 Win 按下尚未与任何组合键配对。
-static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static TAKE_WIN_E: AtomicBool = AtomicBool::new(false);
-static TASKBAR_PRESENT: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_HOOK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static START_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// 打开 ZenFile。和资源管理器的 Win+E 一致：**每次按下都开一个新窗口**，
 /// 而不是把已有窗口提到前台。没有实例时这一步会抢到单实例、成为常驻的
@@ -465,61 +448,27 @@ fn taskbar_present() -> bool {
     }
 }
 
-/// 钩子回调只置位内核事件，窗口查找与面板切换交给任务栏线程。
-fn signal_start_menu() {
-    let h = START_EVENT.load(Ordering::SeqCst);
-    if !h.is_null() { unsafe { SetEvent(h); } }
-}
-
-/// Win 之外的物理键是否有按住的；单键候选据此排除组合起始状态。
-fn other_key_down() -> bool {
-    for vk in 0x08u32..0xFF {
-        if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 { continue; }
-        if unsafe { GetAsyncKeyState(vk as i32) } < 0 { return true; }
-    }
-    false
-}
-
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize,
                                        lparam: isize) -> isize {
     if code == HC_ACTION as i32 && lparam != 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode;
-        let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
-        let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
-        let is_win = vk == VK_LWIN as u32 || vk == VK_RWIN as u32;
-        if is_down {
-            if is_win {
-                if !WIN_ARMED.swap(true, Ordering::SeqCst) {
-                    WIN_SOLO.store(!other_key_down(), Ordering::SeqCst);
-                }
-            } else {
-                if WIN_ARMED.load(Ordering::SeqCst) {
-                    WIN_SOLO.store(false, Ordering::SeqCst);
-                }
-                if vk == VK_E as u32 && TAKE_WIN_E.load(Ordering::SeqCst) {
-                    let win_down = GetAsyncKeyState(VK_LWIN as i32) < 0
-                        || GetAsyncKeyState(VK_RWIN as i32) < 0;
-                    if win_down {
-                        // 吞掉这次按键：资源管理器不会再打开。长按的自动重复只触发一次。
-                        if !WIN_E_ARMED.swap(true, Ordering::SeqCst) {
-                            open_zenfile();
-                        }
-                        return 1;
+        // 单键 Win 由任务栏热键钩子独占；这里只剩 Win+E，抬起一律放行
+        if wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN {
+            if vk == VK_E as u32 && TAKE_WIN_E.load(Ordering::SeqCst) {
+                let win_down = GetAsyncKeyState(VK_LWIN as i32) < 0
+                    || GetAsyncKeyState(VK_RWIN as i32) < 0;
+                if win_down {
+                    // 吞掉这次按键：资源管理器不会再打开。长按的自动重复只触发一次。
+                    if !WIN_E_ARMED.swap(true, Ordering::SeqCst) {
+                        open_zenfile();
                     }
-                }
-            }
-        } else if is_up {
-            if is_win {
-                WIN_ARMED.store(false, Ordering::SeqCst);
-                if WIN_SOLO.swap(false, Ordering::SeqCst)
-                    && TASKBAR_PRESENT.load(Ordering::SeqCst) {
-                    signal_start_menu();
                     return 1;
                 }
-            } else if vk == VK_E as u32 {
-                WIN_E_ARMED.store(false, Ordering::SeqCst);
             }
+        } else if (wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP)
+            && vk == VK_E as u32 {
+            WIN_E_ARMED.store(false, Ordering::SeqCst);
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -563,13 +512,11 @@ fn on_hotkey(cfg: &AgentConfig) {    // Capture the dialog BEFORE our own picker
     fill_dialog(target, &text, cfg.auto_enter);
 }
 
-// ---------------------------------------------------------------------------
 // Entry point
-// ---------------------------------------------------------------------------
-pub fn run() -> eframe::Result<()> {
+fn claim_agent_mutex() -> bool {
     if !takeover_enabled() {
         agent_log("takeover disabled at startup - exiting");
-        return Ok(());
+        return false;
     }
     unsafe {
         let name = wide(OsStr::new(MUTEX_NAME));
@@ -577,31 +524,96 @@ pub fn run() -> eframe::Result<()> {
         if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             if !m.is_null() { CloseHandle(m); }
             agent_log("another agent already running - exiting");
-            return Ok(());
+            return false;
         }
     }
+    true
+}
 
+fn dispatch_agent_message(
+    msg: &MSG,
+    cfg: &mut AgentConfig,
+    hotkey_on: &mut bool,
+    hooks: &mut Option<Hooks>,
+    watcher: &mut Option<crate::explorer_watch::Watch>,
+) -> bool {
+    if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
+        on_hotkey(cfg);
+        return true;
+    }
+    if msg.message == WM_TIMER && msg.wParam == WATCH_TIMER_ID {
+        if let Some(w) = watcher.as_mut() {
+            for (hwnd, path) in w.poll() {
+                crate::explorer_watch::Watch::close(hwnd);
+                agent_log(&format!("folder watch: Explorer {hwnd} -> ZenFile {}", path.display()));
+                crate::explorer_watch::spawn_zenfile(&path);
+            }
+        }
+        return true;
+    }
+    if msg.message != WM_TIMER {
+        return true;
+    }
+    if !takeover_enabled() {
+        agent_log("takeover switched off - shutting down");
+        return false;
+    }
+    let next = load_config();
+    if next.hotkey_mods != cfg.hotkey_mods || next.hotkey_vk != cfg.hotkey_vk
+        || next.enable_hotkey != cfg.enable_hotkey {
+        unsafe {
+            if *hotkey_on { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
+            *hotkey_on = next.enable_hotkey
+                && RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID,
+                    next.hotkey_mods, next.hotkey_vk) != 0;
+        }
+        agent_log(&format!("hotkey re-registered: {}", *hotkey_on));
+    }
+    if next.enable_hook != cfg.enable_hook {
+        *hooks = if next.enable_hook {
+            Some(Hooks::install(&exe_dir()))
+        } else { None };
+        agent_log(&format!("hooks enabled: {}", hooks.is_some()));
+    }
+    if next.take_win_e && !cfg.take_win_e {
+        crate::hotwindow::ensure_hot();
+    }
+    let want_watch = next.folder_open_mode == 3;
+    if want_watch && watcher.is_none() {
+        *watcher = Some(crate::explorer_watch::Watch::new());
+        agent_log("folder watch enabled");
+    } else if !want_watch && watcher.is_some() {
+        *watcher = None;
+        agent_log("folder watch disabled");
+    }
+    *cfg = next;
+    TAKE_WIN_E.store(cfg.take_win_e, Ordering::SeqCst);
+    true
+}
+
+fn cleanup_agent(hotkey_on: bool, hook_on: bool, hooks: Option<Hooks>) {
+    unsafe {
+        if hotkey_on { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
+    }
+    if hook_on { set_keyboard_hook(false); }
+    crate::hotwindow::stop_hot();
+    drop(hooks);
+    agent_log("agent stopped");
+}
+
+pub fn run() -> eframe::Result<()> {
+    if !claim_agent_mutex() { return Ok(()); }
     let mut cfg = load_config();
     if cfg.take_win_e { crate::hotwindow::ensure_hot(); }
     TAKE_WIN_E.store(cfg.take_win_e, Ordering::SeqCst);
-    TASKBAR_PRESENT.store(taskbar_present(), Ordering::SeqCst);
-    let start_event = wide(OsStr::new(START_MENU_EVENT));
-    unsafe {
-        let h = CreateEventW(std::ptr::null(), 1, 0, start_event.as_ptr());
-        START_EVENT.store(h, Ordering::SeqCst);
-    }
     let mut hooks = if cfg.enable_hook { Some(Hooks::install(&exe_dir())) } else { None };
     let mut hotkey_on = false;
     let hook_on = set_keyboard_hook(true);
-    // 模式三：代理监视 Explorer 文件夹窗口。开关关闭时 watcher 为 None，
-    // 完全不轮询，也不留任何状态。
     let mut watcher = if cfg.folder_open_mode == 3 {
         Some(crate::explorer_watch::Watch::new())
     } else { None };
     unsafe {
         SetTimer(std::ptr::null_mut(), TIMER_ID, 1500, None);
-        // 窗口监视单独一个更快的 timer：1.5s 才轮询的话，Explorer 窗口
-        // 已经画出来闪半天了才被关掉。250ms 足够快，开销也可忽略。
         SetTimer(std::ptr::null_mut(), WATCH_TIMER_ID, 250, None);
         if cfg.enable_hotkey && RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID,
             cfg.hotkey_mods, cfg.hotkey_vk) != 0 { hotkey_on = true; }
@@ -614,68 +626,12 @@ pub fn run() -> eframe::Result<()> {
         let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 { break; }
         unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-            on_hotkey(&cfg);
-        } else if msg.message == WM_TIMER && msg.wParam == WATCH_TIMER_ID {
-            // 模式三：把新出现的 Explorer 文件夹窗口关掉，转到 ZenFile。
-            if let Some(w) = watcher.as_mut() {
-                for (hwnd, path) in w.poll() {
-                    crate::explorer_watch::Watch::close(hwnd);
-                    agent_log(&format!("folder watch: Explorer {hwnd} -> ZenFile {}", path.display()));
-                    crate::explorer_watch::spawn_zenfile(&path);
-                }
-            }
-        } else if msg.message == WM_TIMER {
-            // The Settings switch is the single source of truth: if it goes
-            // off, tear everything down and leave no resident process.
-            if !takeover_enabled() {
-                agent_log("takeover switched off - shutting down");
-                break;
-            }
-            let next = load_config();
-            if next.hotkey_mods != cfg.hotkey_mods || next.hotkey_vk != cfg.hotkey_vk
-                || next.enable_hotkey != cfg.enable_hotkey {
-                unsafe {
-                    if hotkey_on { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
-                    hotkey_on = next.enable_hotkey
-                        && RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID,
-                            next.hotkey_mods, next.hotkey_vk) != 0;
-                }
-                agent_log(&format!("hotkey re-registered: {hotkey_on}"));
-            }
-            if next.enable_hook != cfg.enable_hook {
-                hooks = if next.enable_hook {
-                    Some(Hooks::install(&exe_dir()))
-                } else { None };
-                agent_log(&format!("hooks enabled: {}", hooks.is_some()));
-            }
-            if next.take_win_e && !cfg.take_win_e {
-                crate::hotwindow::ensure_hot();
-            }
-            // 模式三开关变化：立即建/撤 watcher，不等重启。
-            let want_watch = next.folder_open_mode == 3;
-            if want_watch && watcher.is_none() {
-                watcher = Some(crate::explorer_watch::Watch::new());
-                agent_log("folder watch enabled");
-            } else if !want_watch && watcher.is_some() {
-                watcher = None;
-                agent_log("folder watch disabled");
-            }
-            cfg = next;
-            TAKE_WIN_E.store(cfg.take_win_e, Ordering::SeqCst);
-            TASKBAR_PRESENT.store(taskbar_present(), Ordering::SeqCst);
+        if !dispatch_agent_message(&msg, &mut cfg, &mut hotkey_on, &mut hooks, &mut watcher) {
+            break;
         }
     }
 
-    unsafe {
-        if hotkey_on { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
-    }
-    if hook_on { set_keyboard_hook(false); }
-    let ev = START_EVENT.swap(std::ptr::null_mut(), Ordering::SeqCst);
-    if !ev.is_null() { unsafe { CloseHandle(ev); } }
-    crate::hotwindow::stop_hot();
-    drop(hooks);
-    agent_log("agent stopped");
+    cleanup_agent(hotkey_on, hook_on, hooks);
     Ok(())
 }
 

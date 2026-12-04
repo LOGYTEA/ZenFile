@@ -285,10 +285,6 @@ pub const PALETTE: [Color32; 8] = [
     Color32::from_rgb(196, 96, 64),   // 赭红
 ];
 
-pub const PALETTE_NAMES: [&'static str; 8] = [
-    "天蓝", "青碧", "橙黄", "紫罗兰", "玫红", "黄绿", "靛蓝", "赭红",
-];
-
 /// 曲线的启用位与配色槽位。`active` 是位掩码（`Series::bit` 的组合），
 /// `colors` 是「这条序列用调色板的第几格」。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -326,11 +322,6 @@ impl OpChartCfg {
         }
     }
 
-    pub fn toggle(&mut self, s: Series) {
-        let on = self.on(s);
-        self.set_on(s, !on);
-    }
-
     /// 槽位来自状态文件，越界时回落到「序列自身下标」，永远指向一个真实颜色。
     pub fn slot(self, s: Series) -> u8 {
         let slot = self.colors[s.index()];
@@ -360,6 +351,7 @@ impl OpChartCfg {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_count(self) -> usize {
         let mask = Series::ALL.iter().fold(0u8, |m, s| m | s.bit());
         (self.active & mask).count_ones() as usize
@@ -556,8 +548,6 @@ impl Spline {
                 + ((a * a * a - a) * self.m[i] + (b * b * b - b) * self.m[i + 1]) * hi * hi / 6.0;
         if y.is_finite() { y } else { 0.0 }
     }
-
-    pub fn is_empty(&self) -> bool { self.xs.is_empty() }
 }
 
 #[cfg(test)]

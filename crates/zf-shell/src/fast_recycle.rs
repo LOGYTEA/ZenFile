@@ -392,26 +392,8 @@ fn bin_settings(root: &Path) -> Option<(u32, bool)> {
 }
 
 fn read_dword(key: &str, value: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-    };
-    let key = wide_path(Path::new(key));
-    let value = wide_path(Path::new(value));
-    let mut data = 0u32;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    // SAFETY: one DWORD is read into `data`; both names are NUL-terminated.
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut data as *mut u32).cast(),
-            &mut len,
-        )
-    };
-    (rc == 0).then_some(data)
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    read_dword_in(HKEY_CURRENT_USER, key, value)
 }
 
 fn read_dword_in(hive: *mut std::ffi::c_void, key: &str, value: &str) -> Option<u32> {
@@ -689,7 +671,6 @@ mod live_tests {
         let root = drive_root(&file).expect("a drive root");
         let bin = root.join("$Recycle.Bin").join(&sid);
         if !bin.is_dir() || !local_ntfs(&root) {
-            eprintln!("skipping: no usable bin at {}", bin.display());
             let _ = fs::remove_dir_all(&base);
             return;
         }
@@ -698,7 +679,6 @@ mod live_tests {
         let moved = match batch.recycle(&file) {
             Some(path) => path,
             None => {
-                eprintln!("skipping: fast path declined this file");
                 let _ = fs::remove_dir_all(&base);
                 return;
             }
@@ -758,7 +738,6 @@ mod shell_visible_tests {
 
         let mut batch = Batch::default();
         let Some(moved) = batch.recycle(&file) else {
-            eprintln!("skipping: fast path declined");
             let _ = fs::remove_dir_all(&base);
             return;
         };

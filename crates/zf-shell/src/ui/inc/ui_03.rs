@@ -42,11 +42,9 @@ fn draw_dock_strips_filtered(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Region snapping in the LIVE shell: strips parked on a pane edge actually
 // render there (not only in the settings preview). `inner_geometry` carves
 // the bands out of the pane rect so the pane content never hides behind them.
-// ---------------------------------------------------------------------------
 fn inner_geometry(
     cfg: &LayoutConfig, pane: u8, mut r: Rect,
 ) -> (Rect, Vec<(LayoutInner, Rect)>) {
@@ -296,7 +294,6 @@ fn draw_side_dock(d: &mut Draw, ctx: &Context, tree: &Node, dock: LayoutDock) {
 }
 
 pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur) {
-    crate::app::diag_ui_begin();
     // 命中区按帧登记，旧矩形不能跨帧存活。
     crate::hit::begin_frame();
     let ctx = d.ctx;
@@ -316,7 +313,6 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
         bd.paint_window(&bp, ctx.screen_rect(), base_theme, &bd_conf,
                          crate::backdrop::Backdrop::screen_rect(ctx));
     }
-    crate::app::diag_stage("u_backdrop");
     // Rebuilt every frame. `prev_rows` is last frame's snapshot and is what
     // gesture dispatch uses to tell a row press from an empty-space press.
     d.press.nav_targets.clear();
@@ -462,7 +458,6 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
             }
         });
 
-    crate::app::diag_stage("u_center"); // 标题栏/导航/列表/状态栏（CentralPanel）
     draw_menus(d, ctx, tree, live);
     draw_radial_new(d, ctx);
     draw_search_panel(d, ctx, tree);
@@ -484,13 +479,14 @@ pub fn draw_all(d: &mut Draw, tree: &mut Node, live: &crate::live_blur::LiveBlur
     draw_ai_panel(d, ctx);
     // 新的通知 toast：右侧滑入、悬停暂停、离场滑出；旧的 30px 药丸层不再绘制。
     crate::notify::draw(ctx, &d.theme, &mut *d.mono_icons);
-    crate::app::diag_stage("u_popups");
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn properties_probe_allowed(path: &Path) -> bool {
     !crate::cloud::path::cloud_namespace_candidate(path)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn properties_fallback_target(
     path: &Path,
     selected: Option<&Path>,
@@ -513,6 +509,7 @@ fn properties_fallback_target(
 /// Pure F8 target selection. `local_first` is the first path produced by the
 /// production `read_dir`; tests inject a fixed enumeration result. Cloud paths
 /// ignore it and use only current entries or the virtual current directory.
+#[cfg_attr(not(test), allow(dead_code))]
 fn properties_fallback_target_with_local(
     path: &Path,
     selected: Option<&Path>,
@@ -539,9 +536,7 @@ pub fn draw_preview_layers(d: &mut Draw) {
     draw_preview_overlay(d);
 }
 
-// ---------------------------------------------------------------------------
 // AI 助手抽屉（窗口内展示，全部 egui 自绘）
-// ---------------------------------------------------------------------------
 
 const AI_PAD: f32 = 14.0;
 const AI_HEAD_H: f32 = 52.0;
@@ -624,19 +619,6 @@ fn ai_dots(p: &Painter, center: egui::Pos2, time: f32, color: Color32) {
         p.circle_filled(egui::pos2(center.x + i as f32 * 7.0, center.y),
                         1.6 + k * 1.0, anim::dim(color, 0.25 + 0.75 * k));
     }
-}
-
-fn ai_segment(d: &mut Draw, ui: &Ui, p: &Painter, r: Rect, key: impl std::hash::Hash,
-              label: &str, on: bool) -> bool {
-    let t = d.theme;
-    let h = egui::util::hash(&key);
-    let resp = ui.interact(r, Id::new(("ai-seg", h)), Sense::click());
-    let hov = anim::fade(d.ctx, ("ai-seg-h", h), resp.hovered(), anim::HOVER);
-    let fill = if on { t.accent } else { anim::mix(t.control_bg, t.control_hover, hov) };
-    ai_block(p, r, 6.0, fill, if on { t.accent } else { t.control_border });
-    text(p, r.center(), Align2::CENTER_CENTER, label, 10.0,
-         if on { t.on_accent } else { t.text_sub });
-    resp.clicked()
 }
 
 fn ai_row(d: &mut Draw, ui: &Ui, r: Rect, key: impl std::hash::Hash, label: &str,
@@ -814,7 +796,7 @@ fn ai_panel_body(d: &mut Draw, ui: &mut Ui, area: Rect, a: f32) {
 
 fn ai_empty_state(d: &mut Draw, ui: &mut Ui, p: &Painter, area: Rect, a: f32) {
     let t = d.theme;
-    // 引导卡从下方 12px 淡入上浮，图标再错开半拍，避免整块"啪"地出现。
+    // 引导卡入场上浮，图标延后，避免整块突现。
     let cin = anim::enter(d.ctx, "ai-empty-in", 0.0, 0.26);
     let a = a * cin;
     let w = (area.width() - AI_PAD * 2.0).min(330.0);

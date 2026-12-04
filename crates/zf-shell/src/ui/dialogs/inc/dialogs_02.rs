@@ -60,11 +60,9 @@ fn draw_disk_cleanup_card(
     actions
 }
 
-// ---------------------------------------------------------------------------
 // Per-item drafts for the editable tabs. Stored in egui's temp map, keyed by
 // path, so switching tabs never loses what the user typed and a different
 // item always starts from its own real values.
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct PropDraft {
@@ -81,8 +79,6 @@ struct PropDraft {
     /// Two-step destructive-action confirmation, scoped to this dialog.
     confirm_delete_share: bool,
     acl_confirm: Option<String>,
-    /// Selected target filesystem for the 格式化 card (NTFS / FAT32 / exFAT / ReFS).
-    format_fs: String,
 }
 
 fn draft_id(view: &PropertiesView) -> Id {
@@ -110,19 +106,6 @@ fn seed_draft(view: &PropertiesView) -> PropDraft {
         acl_allow: true,
         confirm_delete_share: false,
         acl_confirm: None,
-        format_fs: {
-            // Only drive roots need a device classification; classifying a
-            // regular file would issue a storage IOCTL on every dialog open.
-            if zenfile_core::model::is_drive_root(&view.path) {
-                let class = crate::devices::classify(&view.path);
-                let opts = crate::devices::format_fs_options(class);
-                let current = st.and_then(|s| s.fs_type.clone());
-                match current.filter(|f| opts.iter().any(|(n, _)| *n == f.as_str())) {
-                    Some(f) => f,
-                    None => crate::devices::default_fs(class),
-                }
-            } else { "NTFS".to_owned() }
-        },
     }
 }
 
@@ -1052,10 +1035,8 @@ fn draw_personalize_tab(
     actions
 }
 
-// ---------------------------------------------------------------------------
 // Compression sub-panel. Rendered INSIDE the Properties window (no second OS
 // viewport), so it inherits the parent's title strip, tabs and footer.
-// ---------------------------------------------------------------------------
 
 fn compact_skip_id(view: &PropertiesView) -> Id {
     Id::new(("zf-compact-skip", view.path.to_string_lossy().into_owned()))

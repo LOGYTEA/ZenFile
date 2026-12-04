@@ -52,7 +52,6 @@ impl PreviewCache {
 
     pub fn used_bytes(&self) -> usize { self.used }
     pub fn budget_bytes(&self) -> usize { self.budget }
-    pub fn entries(&self) -> usize { self.items.len() }
 }
 
 pub struct PreviewData {

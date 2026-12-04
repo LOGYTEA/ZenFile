@@ -4,8 +4,7 @@ mod crumb_tests {
 
     #[test]
     fn crumbs_do_not_ellipsize_while_they_fit() {
-        // 8 段、每段 60px：总宽 8*60 + 7*14 = 578，远小于 900。
-        // 旧实现只要「段数 > 5」就折叠，这里必须全部显示。
+        // 段数 > 5 不再折叠，全部显示。
         let widths = vec![60.0; 8];
         let (shown, hidden) = collapse_crumbs(&widths, 900.0);
         assert_eq!(shown, (0..8).collect::<Vec<_>>());
@@ -490,8 +489,7 @@ mod address_hover_tests {
             + (a.b() as i32 - b.b() as i32).abs()
     }
 
-    /// 类型列徽标必须和它所在的行底色拉得开：浅色主题曾经是「分类色混白」
-    /// 的白字压在近白底上，整列类型名都糊掉。深色主题也一并锁住。
+    /// 类型列徽标与两种主题的行底色保持足够对比。
     #[test]
     fn type_badge_text_is_readable_on_both_themes() {
         for dark in [false, true] {
@@ -509,8 +507,7 @@ mod address_hover_tests {
         }
     }
 
-    /// 旧配色把 `control_hover` 直接叠在输入框底色上：深色主题 #363636
-    /// 对 #333333，只差 3/255，肉眼完全看不见。回归锁住可辨性。
+    /// 面包屑悬停色与输入框底色保持足够对比。
     #[test]
     fn crumb_hover_is_visible_in_both_themes() {
         for t in [Theme::dark(), Theme::light()] {
@@ -767,7 +764,7 @@ mod crumb_menu_tests {
     fn list_viewport_is_a_fixed_15pct_shorter_max_height() {
         let h = crumb_list_height();
         assert!((h - 300.0).abs() < 0.01);
-        // 整个弹框：初版列表 360 + 固定 chrome 48 ≈ 408，现在 300 + 48 = 348。
+        // 固定 chrome 48，列表高度 300。
         let old = 360.0 + 48.0;
         let now = h + 48.0;
         assert!((now / old - 0.85).abs() < 0.02, "ratio {}", now / old);
@@ -887,8 +884,7 @@ mod marquee_start_tests {
                                     egui::pos2(120.0, 420.0)));
     }
 
-    /// 手速快时按下与松开同帧：那一帧 `primary_down()` 已是 false，
-    /// 只认 down 会让「点空白取消选中」失效（用户实测）。
+    /// 松开帧也可建立框选会话。
     #[test]
     fn release_frame_alone_arms_the_gesture() {
         assert!(super::marquee_frame_armed(false, true), "松开帧必须能建立会话");
@@ -1109,9 +1105,7 @@ mod radial_menu_tests {
         assert_eq!(rings[1].left.0, Group::Text);
     }
 
-    /// 左侧在中心左边、右侧在中心右边，且都在上方（y < 0）。
-    /// 左侧格子全在中心左边、右侧全在右边；每侧半圆要覆盖上下两个方向
-    /// （否则卡片全挤在上半圈，下半窗口一片空白）。
+    /// 左右两侧分居中心两侧，半圆覆盖上下方向。
     #[test]
     fn sides_sit_on_the_correct_half() {
         let rings = radial_layout(&[(Group::Text, 3), (Group::Office, 3)]);
@@ -1127,8 +1121,7 @@ mod radial_menu_tests {
         assert!(ys.iter().any(|y| *y > 10.0), "要有下方的格子: {ys:?}");
     }
 
-    /// 同一圈里任何两张卡片都不能重叠——早期版本左右两侧各铺满 160°，
-    /// 靠近正上/正下方的两张会压在一起（用户截图里的 Markdown/PowerPoint）。
+    /// 同圈卡片互不重叠。
     #[test]
     fn cards_in_a_ring_never_overlap() {
         use super::RADIAL_CARD;
@@ -1178,7 +1171,7 @@ mod split_egui_input_probe {
 
 #[cfg(test)]
 mod menu_window_tests {
-    /// 菜单渲染方式缺省必须是「整合」（0），否则老配置升级后会莫名切到独立窗口。
+    /// 菜单渲染方式默认使用整合模式。
     #[test]
     fn menu_window_defaults_to_integrated() {
         assert_eq!(crate::app::UiConfig::default().menu_window, 0);
@@ -1349,9 +1342,7 @@ mod status_disk_tests {
 mod context_menu_preview_tests {
     use crate::contextmenu;
 
-    /// 设置 › 菜单 的预览行依赖 `contextmenu::label` 取文字。曾经只查主表，
-    /// 收藏项 / 回收站 / 标签栏等 key 查不到而整列空白。这条把「每个 key 都
-    /// 有非空标签」钉死，任何新增菜单项忘了登记都会在这里失败。
+    /// 每个菜单 key 都有非空标签。
     #[test]
     fn every_menu_key_renders_a_label() {
         for (menu, reg) in contextmenu::MENUS {
@@ -1392,9 +1383,7 @@ mod alt_double_tests {
 
 #[cfg(test)]
 mod command_bar_right_cluster_tests {
-    /// 回归：自定义按钮分支（用户改过命令栏顺序）曾经只画那排按钮就返回，
-    /// 右侧簇（排序/查看/更多）与 AI 按钮整段丢失，表现为「右边一大块空白 +
-    /// AI 键消失」。这条断言两个分支都必须调用右侧簇绘制。
+    /// 自定义分支与内置分支都绘制右侧簇。
     #[test]
     fn both_branches_draw_the_right_cluster() {
         let src = include_str!("ui_04.rs");

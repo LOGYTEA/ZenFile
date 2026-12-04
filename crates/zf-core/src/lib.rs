@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! ZenFile core component.
 //!
@@ -24,11 +23,6 @@ unsafe fn path_from(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
     let slice = std::slice::from_raw_parts(ptr, len);
     let s = std::str::from_utf8(slice).ok()?;
     Some(std::path::PathBuf::from(s))
-}
-
-unsafe fn cstr(ptr: *const u8, len: usize) -> Option<String> {
-    if ptr.is_null() || len == 0 || len > 64 * 1024 { return None; }
-    Some(String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned())
 }
 
 /// Copy one file using the kernel fast path (CopyFile2 on Windows).
@@ -194,7 +188,7 @@ pub unsafe extern "C" fn zf_core_free(ptr: *mut u8, len: usize) {
     drop(Box::from_raw(slice as *mut [u8]));
 }
 
-/// Component self-test used by the installer / diagnostics.
+/// Volume space query used for disk information.
 /// Total / free bytes of a volume (Win32 GetDiskFreeSpaceExW).
 ///
 /// # Safety

@@ -132,7 +132,6 @@ pub fn register_uninstall(dir: &Path, bytes: u64) -> Result<(), String> {
     let mut h: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, key.as_ptr(), &mut h) };
     if rc != 0 || h.is_null() { return Err(format!("RegCreateKeyW = {rc}")); }
-    let exe = dir.join("ZenFile.exe");
     let icon = dir.join("zenfile.ico");
     let cmd = format!("\"{}\" --uninstall", uninstaller.to_string_lossy());
     let ok = set_sz(h, "DisplayName", crate::identity::PRODUCT)
@@ -141,12 +140,10 @@ pub fn register_uninstall(dir: &Path, bytes: u64) -> Result<(), String> {
         & set_sz(h, "InstallLocation", &dir.to_string_lossy())
         & set_sz(h, "DisplayIcon", &icon.to_string_lossy())
         & set_sz(h, "UninstallString", &cmd)
-        & set_sz(h, "HelpLink", "https://zenfile.local")
         & set_dword(h, "EstimatedSize", (bytes / 1024) as u32)
         & set_dword(h, "NoModify", 1)
         & set_dword(h, "NoRepair", 1);
     let _ = set_sz(h, "UninstallerExe", &uninstaller.to_string_lossy());
-    let _ = exe;
     unsafe { RegCloseKey(h); }
     if ok { Ok(()) } else { Err("部分卸载信息写入失败".into()) }
 }

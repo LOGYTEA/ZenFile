@@ -55,19 +55,9 @@ pub fn candidates(path: &Path) -> Vec<AppChoice> {
     loader::openwith_choices(path).into_iter().map(from_loader).collect()
 }
 
-/// 原生「选择应用」对话框，返回完整候选（含友好名与图标）。
-pub fn browse() -> Option<AppChoice> {
-    loader::openwith_browse().map(from_loader)
-}
-
 /// 用指定应用打开文件。
 pub fn launch(exe: &Path, file: &Path) -> Result<(), String> {
     loader::openwith_launch(exe, file)
-}
-
-/// 用系统默认关联打开（未设置 ZenFile 默认应用时走这里）。
-pub fn launch_default(file: &Path) -> Result<(), String> {
-    open::that(file).map_err(|e| format!("无法打开文件：{e}"))
 }
 
 /// 取应用的真实 exe 图标并缓存成 egui 纹理。

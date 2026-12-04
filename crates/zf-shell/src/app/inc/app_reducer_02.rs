@@ -337,11 +337,11 @@ impl App {
                 ctx.request_repaint();
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
-            Action::OpenUrl(url) => {
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    let _ = open::that(&url);
-                }
-            }
+            Action::OpenUrl(url) => match url_target(&url) {
+                UrlTarget::Settings => self.apply_one(ctx, Action::OpenSettings),
+                UrlTarget::System => { let _ = open::that(&url); }
+                UrlTarget::Rejected => {}
+            },
             Action::RunAiOp(op) => self.run_ai_op(ctx, op),
             Action::PickAiAttachments => {
                 for p in crate::ai::pick_attachments() {
@@ -608,6 +608,18 @@ impl App {
                 }
                 #[cfg(not(all(windows, feature = "shell")))]
                 { let _ = compact; }
+                self.dirty = true;
+            }
+            Action::SetTaskbarIconSpacing(tight) => {
+                #[cfg(all(windows, feature = "shell"))]
+                match crate::shellmode::set_icon_spacing_tight(tight) {
+                    Ok(()) => crate::notify::push(
+                        if tight { "任务栏图标间距已设为紧".into() } else { "任务栏图标间距已设为标准".into() },
+                        false),
+                    Err(e) => crate::notify::push(format!("任务栏图标间距设置失败：{e}"), true),
+                }
+                #[cfg(not(all(windows, feature = "shell")))]
+                { let _ = tight; }
                 self.dirty = true;
             }
             Action::OpenPreview(path) => {
@@ -936,6 +948,55 @@ impl App {
                 ctx.request_repaint();
             }
             other => self.apply_one_rest3(ctx, other),
+        }
+    }
+}
+
+/// `OpenUrl` 的落点：外部系统页交给 ShellExecute，ZenFile 自己的 URI 走内部动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UrlTarget { Settings, System, Rejected }
+
+/// 只放行 http(s) 与 `ms-` 系统协议；其余 scheme 一律拒绝，避免借 URI 起任意命令。
+fn url_target(url: &str) -> UrlTarget {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once(':') else { return UrlTarget::Rejected };
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" if rest.starts_with("//") => UrlTarget::System,
+        "zenfile" if rest.trim_start_matches('/') == "settings" => UrlTarget::Settings,
+        s if s.starts_with("ms-") && s.len() > 3 => UrlTarget::System,
+        _ => UrlTarget::Rejected,
+    }
+}
+
+#[cfg(test)]
+mod url_target_tests {
+    use super::{url_target, UrlTarget};
+
+    /// 系统设置页必须放行：54 条设置行全靠它。
+    #[test]
+    fn system_schemes_are_allowed() {
+        for url in ["ms-settings:", "ms-settings:display", "ms-clock:", "ms-actioncenter:",
+                    "http://example.com", "https://example.com/x?y=1"] {
+            assert_eq!(url_target(url), UrlTarget::System, "{url} 必须放行");
+        }
+    }
+
+    /// ZenFile 自己的 URI 不走 ShellExecute，改派内部动作。
+    #[test]
+    fn zenfile_uri_is_dispatched_internally() {
+        assert_eq!(url_target("zenfile:settings"), UrlTarget::Settings);
+        assert_eq!(url_target("zenfile://settings"), UrlTarget::Settings);
+        assert_eq!(url_target("zenfile:unknown"), UrlTarget::Rejected);
+    }
+
+    /// 未知 scheme 与本地路径全部拒绝，不留任意命令执行的入口。
+    #[test]
+    fn unknown_schemes_are_rejected() {
+        for url in ["file:///C:/Windows/System32/cmd.exe", "javascript:alert(1)",
+                    "cmd:/c calc", "shell:startup", "C:/Windows/notepad.exe", "",
+                    "https:/example.com", "ms-", "http:example.com"] {
+            assert_eq!(url_target(url), UrlTarget::Rejected, "{url} 必须拒绝");
         }
     }
 }

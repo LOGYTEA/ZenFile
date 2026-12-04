@@ -119,6 +119,20 @@ mod reg {
         }
     }
 
+    unsafe fn enum_value(h: HKEY, i: u32) -> Option<String> {
+        let mut name = vec![0u16; 260];
+        let mut nlen: u32 = name.len() as u32;
+        let mut ty: u32 = 0;
+        let mut vbuf = vec![0u16; 1024];
+        let mut vlen: u32 = (vbuf.len() * 2) as u32;
+        let r = RegEnumValueW(h, i, name.as_mut_ptr(), &mut nlen,
+                              std::ptr::null(), &mut ty,
+                              vbuf.as_mut_ptr() as *mut u8, &mut vlen);
+        if r != ERROR_SUCCESS { return None; }
+        let s = from_wide(&vbuf);
+        (!s.is_empty()).then_some(s)
+    }
+
     pub fn values(root: HKEY, sub: &str) -> Vec<String> {
         unsafe {
             let mut h: HKEY = std::ptr::null_mut();
@@ -128,17 +142,8 @@ mod reg {
             }
             let mut out = Vec::new();
             for i in 0..64u32 {
-                let mut name = vec![0u16; 260];
-                let mut nlen: u32 = name.len() as u32;
-                let mut ty: u32 = 0;
-                let mut vbuf = vec![0u16; 1024];
-                let mut vlen: u32 = (vbuf.len() * 2) as u32;
-                let r = RegEnumValueW(h, i, name.as_mut_ptr(), &mut nlen,
-                                      std::ptr::null(), &mut ty,
-                                      vbuf.as_mut_ptr() as *mut u8, &mut vlen);
-                if r != ERROR_SUCCESS { break; }
-                let s = from_wide(&vbuf);
-                if !s.is_empty() { out.push(s); }
+                let Some(s) = enum_value(h, i) else { break };
+                out.push(s);
             }
             RegCloseKey(h);
             out
@@ -317,25 +322,9 @@ pub fn launch(exe: &str, file: &str) -> Result<(), String> {
 
 // Narrow JSON surface (no serde in this DLL)
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn choice_json(c: &Choice) -> String {
     format!("{{\"n\":\"{}\",\"e\":\"{}\",\"i\":\"{}\",\"r\":{}}}",
-            esc(&c.name), esc(&c.exe), c.icon,
+            crate::json_escape(&c.name), crate::json_escape(&c.exe), c.icon,
             if c.recommended { 1 } else { 0 })
 }
 

@@ -346,7 +346,6 @@ impl ColorIconCache {
     }
 
     pub fn used_bytes(&self) -> usize { self.used }
-    pub fn count(&self) -> usize { self.items.len() }
 }
 
 #[cfg(test)]

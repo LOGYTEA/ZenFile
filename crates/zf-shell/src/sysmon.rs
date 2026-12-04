@@ -5,8 +5,6 @@
 //! without WMI / DXGI (memory speed, VRAM, SMART, NPU utilisation) are
 //! reported as explicit "不可用" rows instead of invented numbers.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -58,8 +56,6 @@ pub struct NicInfo {
     pub recv_bps: u64,
     pub send_bps: u64,
     pub status: String,
-    pub packets_in: u64,
-    pub packets_out: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -181,47 +177,12 @@ fn rate(now: u64, before: u64, seconds: f64) -> u64 {
 }
 
 #[cfg(windows)]
-fn collect(
-    prev_disk: &mut HashMap<u32, (u64, u64, i64)>,
-    prev_nic: &mut HashMap<u32, (u64, u64)>,
-) -> Snapshot {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-        SetupDiGetDeviceRegistryPropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
-        SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SP_DEVINFO_DATA,
-    };
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, EnumDisplaySettingsExW, DEVMODEW, DISPLAY_DEVICEW,
-        ENUM_CURRENT_SETTINGS,
-    };
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-        GetVolumeInformationW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::Foundation::GENERIC_READ;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
-        IOCTL_STORAGE_QUERY_PROPERTY, IOCTL_STORAGE_READ_CAPACITY,
-        STORAGE_PROPERTY_QUERY, STORAGE_READ_CAPACITY,
-        StorageDeviceSeekPenaltyProperty,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
+fn collect_cpu(out: &mut Snapshot) {
     use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     use windows_sys::Win32::System::SystemInformation::{
-        GetLogicalProcessorInformationEx, GetPhysicallyInstalledSystemMemory,
-        GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
-        RelationProcessorCore,
+        GetLogicalProcessorInformationEx, GetSystemInfo,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, SYSTEM_INFO, RelationProcessorCore,
     };
-
-    let mut out = Snapshot::default();
-    const DRIVE_FIXED: u32 = 3; // Win32_System_WindowsProgramming::DRIVE_FIXED
-
-    // ---- CPU --------------------------------------------------------------
     let mut si: SYSTEM_INFO = unsafe { std::mem::zeroed() };
     unsafe { GetSystemInfo(&mut si) };
     out.cpu.logical = si.dwNumberOfProcessors.max(1);
@@ -234,7 +195,7 @@ fn collect(
         if unsafe {
             GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
-                buf.as_mut_ptr() as *mut windows_sys::Win32::System::SystemInformation::SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
                 &mut len,
             )
         } != 0
@@ -262,8 +223,13 @@ fn collect(
     }
     out.cpu.usage = crate::procman::snapshot()
         .map(|s| s.total_cpu).unwrap_or(0.0);
+}
 
-    // ---- Memory -----------------------------------------------------------
+#[cfg(windows)]
+fn collect_memory(out: &mut Snapshot) {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
@@ -277,22 +243,26 @@ fn collect(
     if unsafe { GetPhysicallyInstalledSystemMemory(&mut installed) } != 0 {
         out.mem.installed = installed.saturating_mul(1024);
     }
+}
 
-    // ---- Logical volumes --------------------------------------------------
+#[cfg(windows)]
+fn collect_logical_volumes(out: &mut Snapshot) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+    const DRIVE_FIXED: u32 = 3;
     let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u32 {
         if mask & (1 << i) == 0 { continue; }
         let letter = (b'A' + i as u8) as char;
         let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(Some(0)).collect();
-        let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
-        if dtype != DRIVE_FIXED { continue; }
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED { continue; }
         let mut free_avail = 0u64;
         let mut total = 0u64;
         let mut free_total = 0u64;
-        let ok = unsafe {
+        if unsafe {
             GetDiskFreeSpaceExW(root.as_ptr(), &mut free_avail, &mut total, &mut free_total)
-        };
-        if ok == 0 { continue; }
+        } == 0 { continue; }
         let mut fs = [0u16; 32];
         unsafe {
             GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0,
@@ -308,8 +278,25 @@ fn collect(
             ..Default::default()
         });
     }
+}
 
-    // ---- Physical drives --------------------------------------------------
+#[cfg(windows)]
+fn collect_physical_drives(
+    out: &mut Snapshot,
+    prev_disk: &mut HashMap<u32, (u64, u64, i64)>,
+) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
+        IOCTL_STORAGE_QUERY_PROPERTY, IOCTL_STORAGE_READ_CAPACITY,
+        STORAGE_PROPERTY_QUERY, STORAGE_READ_CAPACITY, StorageDeviceSeekPenaltyProperty,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
     for n in 0..16u32 {
         let path: Vec<u16> = format!("\\\\.\\PhysicalDrive{n}")
             .encode_utf16().chain(Some(0)).collect();
@@ -338,7 +325,6 @@ fn collect(
             prev_disk.insert(key, (perf.BytesRead.max(0) as u64,
                                    perf.BytesWritten.max(0) as u64, perf.QueryTime));
         }
-
         let mut seek: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
         let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
         query.PropertyId = StorageDeviceSeekPenaltyProperty;
@@ -367,7 +353,6 @@ fn collect(
         }
         unsafe { CloseHandle(h) };
 
-        // 把物理盘信息挂到同编号的逻辑盘上；没有对应卷时单独列一行。
         let label = format!("磁盘 {n}");
         let letter = ((b'A' + n as u8) as char).to_string();
         let existing = out.disks.iter_mut().find(|d| d.name.trim_end_matches(':') == letter);
@@ -388,8 +373,14 @@ fn collect(
             });
         }
     }
+}
 
-    // ---- GPUs -------------------------------------------------------------
+#[cfg(windows)]
+fn collect_gpus(out: &mut Snapshot) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsExW, DEVMODEW, DISPLAY_DEVICEW,
+        ENUM_CURRENT_SETTINGS,
+    };
     for i in 0..8u32 {
         let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
         dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
@@ -411,22 +402,25 @@ fn collect(
         }
         out.gpus.push(GpuInfo { name, device_id: id, resolution, refresh });
     }
+}
 
-    // ---- NICs -------------------------------------------------------------
+#[cfg(windows)]
+fn collect_nics(out: &mut Snapshot, prev_nic: &mut HashMap<u32, (u64, u64)>) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     if unsafe { GetIfTable2(&mut table) } == 0 && !table.is_null() {
         let rows = unsafe { std::slice::from_raw_parts(
-            &(*table).Table as *const _ as *const windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2,
+            &(*table).Table as *const _ as *const MIB_IF_ROW2,
             (*table).NumEntries as usize) };
-        let now = Instant::now();
-        let _ = now;
         for row in rows {
             let name = from_wide(&row.Alias);
-            if name.is_empty() || row.Type == 24 /* IF_TYPE_SOFTWARE_LOOPBACK */ { continue; }
+            if name.is_empty() || row.Type == 24 { continue; }
             let key = row.InterfaceIndex;
             let (mut rbps, mut sbps) = (0u64, 0u64);
             if let Some(&(ri, si)) = prev_nic.get(&key) {
-                // 采样间隔约 1 秒；用固定 1 秒口径避免依赖跨线程时钟基准。
                 rbps = rate(row.InOctets, ri, 1.0);
                 sbps = rate(row.OutOctets, si, 1.0);
             }
@@ -443,14 +437,38 @@ fn collect(
                 recv_bps: rbps,
                 send_bps: sbps,
                 status,
-                packets_in: row.InUcastPkts + row.InNUcastPkts,
-                packets_out: row.OutUcastPkts + row.OutNUcastPkts,
             });
         }
         unsafe { FreeMibTable(table as *mut c_void) };
     }
+}
 
-    // ---- NPU (best-effort PnP name only) ---------------------------------
+#[cfg(windows)]
+unsafe fn pnp_device_name(
+    set: windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev: &windows_sys::Win32::Devices::DeviceAndDriverInstallation::SP_DEVINFO_DATA,
+) -> String {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiGetDeviceRegistryPropertyW, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
+    };
+    let mut buf = [0u8; 512];
+    let mut got = SetupDiGetDeviceRegistryPropertyW(set, dev, SPDRP_FRIENDLYNAME,
+        std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut());
+    if got == 0 {
+        got = SetupDiGetDeviceRegistryPropertyW(set, dev, SPDRP_DEVICEDESC,
+            std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut());
+    }
+    if got == 0 { return String::new(); }
+    let words = std::slice::from_raw_parts(buf.as_ptr() as *const u16, buf.len() / 2);
+    from_wide(words)
+}
+
+#[cfg(windows)]
+fn collect_npus(out: &mut Snapshot) {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA,
+    };
     let set = unsafe {
         SetupDiGetClassDevsW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
             DIGCF_ALLCLASSES | DIGCF_PRESENT)
@@ -462,23 +480,7 @@ fn collect(
             dev.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
             if unsafe { SetupDiEnumDeviceInfo(set, i, &mut dev) } == 0 { break; }
             i += 1;
-            let mut buf = [0u8; 512];
-            let got = unsafe {
-                SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_FRIENDLYNAME,
-                    std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32,
-                    std::ptr::null_mut())
-            };
-            if got == 0 {
-                unsafe {
-                    SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_DEVICEDESC,
-                        std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32,
-                        std::ptr::null_mut());
-                };
-            }
-            let words = unsafe {
-                std::slice::from_raw_parts(buf.as_ptr() as *const u16, buf.len() / 2)
-            };
-            let name = from_wide(words);
+            let name = unsafe { pnp_device_name(set, &dev) };
             let low = name.to_ascii_lowercase();
             if low.contains("npu") || low.contains("neural") || low.contains("ai accelerator") {
                 out.npus.push(NpuInfo {
@@ -496,7 +498,21 @@ fn collect(
             detail: "Windows 未提供稳定的 NPU 利用率 / 算力公开接口".into(),
         });
     }
+}
 
+#[cfg(windows)]
+fn collect(
+    prev_disk: &mut HashMap<u32, (u64, u64, i64)>,
+    prev_nic: &mut HashMap<u32, (u64, u64)>,
+) -> Snapshot {
+    let mut out = Snapshot::default();
+    collect_cpu(&mut out);
+    collect_memory(&mut out);
+    collect_logical_volumes(&mut out);
+    collect_physical_drives(&mut out, prev_disk);
+    collect_gpus(&mut out);
+    collect_nics(&mut out, prev_nic);
+    collect_npus(&mut out);
     out.error = None;
     out
 }

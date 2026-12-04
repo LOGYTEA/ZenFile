@@ -2,13 +2,11 @@
 mod command_row_fit_tests {
     use super::*;
 
-    /// 用户实测：窗口 1200pt、命令栏 10 个带文字按钮，右侧簇（排序/查看/
-    /// 更多 + AI）也带文字，两组直接叠成一坨。这条锁住「放不下就整排退化成
-    /// 纯图标」的判定。
+    /// 命令栏空间不足时整排退化为纯图标。
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn command_row_compacts_when_chips_would_collide() {
-        // 10 个带文字按钮 + 完整右侧簇：990（用户那张截图的实际宽度）放不下。
+        // 10 个带文字按钮与完整右侧簇在 990pt 下放不下。
         assert!(!command_row_fits_labelled(10, 990.0, true));
         // 1200 就够放下完整簇。
         assert!(command_row_fits_labelled(10, 1200.0, true));
@@ -21,8 +19,7 @@ mod command_row_fit_tests {
         assert!(CHIP_W_ICON < CHIP_W_LABEL);
     }
 
-    /// 紧凑模式下「新建」仍是带文字宽度（78），其余按钮才是 30：
-    /// 用户明确要求「除了新建按钮外」才变成纯图标。
+    /// 空间不足时「新建」保留文字，其余按钮退化为图标。
     #[test]
     fn compact_row_keeps_newfolder_labelled() {
         // 10 个按钮：新建 78 + 9 个 30 + 10 个间隙。
@@ -114,8 +111,7 @@ mod index_size_bar_tests {
         let c = Some(&m);
         assert_eq!(size_bar_model(&file("idx.bin", 250), total, c, 2), SizeBar::Solid(0.25));
         assert_eq!(size_bar_model(&file("scan.bin", 250), total, c, 2), SizeBar::Busy);
-        // k=2 的文件：目录已在索引里，但这个文件被 exclude / 刚新建挡住。
-        // 不能退化成空轨道 —— 用宿主手里的 size 画和旧实现一样的普通蓝条。
+        // k=2 文件按普通比例条绘制，不使用空轨道。
         assert_eq!(size_bar_model(&file("gone.bin", 250), total, c, 2), SizeBar::Plain(0.25));
         // 表里没有这个名字：扫描中 = 索引中（扫光），已完整 = 未收录。
         assert_eq!(size_bar_model(&file("new.bin", 250), total, c, 1), SizeBar::Busy);
@@ -187,8 +183,7 @@ mod index_size_bar_tests {
         assert_eq!(size_bar_model(&dir("unseen"), 1000, c, 1), SizeBar::Busy);
     }
 
-    /// 文件夹：没有快照就一条都不画（旧行为）；有快照且已索引就按子树占比画；
-    /// 索引中同样是扫光。
+    /// 文件夹需完整快照才绘制占比条；索引中使用扫光。
     #[test]
     fn directory_bars_need_a_snapshot_and_a_complete_state() {
         let total = 1000;
@@ -234,13 +229,7 @@ mod index_size_bar_tests {
         assert!(shimmer_pos(SHIMMER_PERIOD * 2.0).abs() < 1e-3);
     }
 
-    /// 分屏用错表（major）的回归：两栏两个标签、两个目录，**行模型必须各自
-    /// 取自己那张表**。
-    ///
-    /// 旧实现只有一个（活动标签的）`index_children`，另一栏的行会拿自己目录的
-    /// 名字去查对面目录的表：名字撞上就画出错位的比例，撞不上就把有索引的文件
-    /// 画成「未收录」（普通蓝条）。这里用同一批行名分别走两栏的 `PaneIndex`，
-    /// 断言结果互不相同且各自正确。
+    /// 分屏两栏各自使用对应目录的索引表。
     #[test]
     fn split_view_rows_use_their_own_pane_table() {
         fn stats(entries: &[(&str, u64)]) -> crate::app::IndexPaneStats {

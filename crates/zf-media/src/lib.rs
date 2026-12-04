@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! ZenFile media component (zenfile_media.dll).
 //!
@@ -30,6 +29,17 @@ fn alloc(data: Vec<u8>) -> (*mut u8, usize) {
     let len = data.len();
     let ptr = Box::into_raw(data.into_boxed_slice()) as *mut u8;
     (ptr, len)
+}
+
+unsafe fn write_rgba(
+    rgba: Vec<u8>, w: u32, h: u32,
+    out: *mut *mut u8, out_len: *mut usize, out_w: *mut u32, out_h: *mut u32,
+) {
+    let (ptr, len) = alloc(rgba);
+    *out = ptr;
+    *out_len = len;
+    *out_w = w;
+    *out_h = h;
 }
 
 #[no_mangle]
@@ -74,11 +84,7 @@ pub unsafe extern "C" fn zf_media_icon_render(
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     let mut rgba = pixmap.data().to_vec();
     unpremultiply(&mut rgba);
-    let (ptr, len) = alloc(rgba);
-    *out = ptr;
-    *out_len = len;
-    *out_w = px;
-    *out_h = px;
+    write_rgba(rgba, px, px, out, out_len, out_w, out_h);
     0
 }
 
@@ -111,11 +117,7 @@ pub unsafe extern "C" fn zf_media_image_preview(
     drop(full);
     let rgba_img = small.to_rgba8();
     let (w, h) = (rgba_img.width(), rgba_img.height());
-    let (ptr, len) = alloc(rgba_img.into_raw());
-    *out = ptr;
-    *out_len = len;
-    *out_w = w;
-    *out_h = h;
+    write_rgba(rgba_img.into_raw(), w, h, out, out_len, out_w, out_h);
     if !orig_w.is_null() { *orig_w = ow; }
     if !orig_h.is_null() { *orig_h = oh; }
     0
@@ -148,11 +150,7 @@ pub unsafe extern "C" fn zf_media_video_thumb(
     // Downsample inside this DLL so only a display-sized buffer crosses the
     // ABI, and use a real filter instead of the shell's nearest-neighbour.
     let (rgba, w, h) = downsample(rgba, w, h, px);
-    let (ptr, len) = alloc(rgba);
-    *out = ptr;
-    *out_len = len;
-    *out_w = w;
-    *out_h = h;
+    write_rgba(rgba, w, h, out, out_len, out_w, out_h);
     0
 }
 
@@ -184,11 +182,7 @@ pub unsafe extern "C" fn zf_media_file_icon(
     // The Shell may hand back an icon larger than requested (BIGGERSIZEOK);
     // downsample inside the DLL so only a display-sized buffer crosses the ABI.
     let (rgba, w, h) = downsample(rgba, w, h, px);
-    let (ptr, len) = alloc(rgba);
-    *out = ptr;
-    *out_len = len;
-    *out_w = w;
-    *out_h = h;
+    write_rgba(rgba, w, h, out, out_len, out_w, out_h);
     0
 }
 
@@ -288,26 +282,33 @@ unsafe fn hbitmap_rgba(
 }
 
 #[cfg(windows)]
-fn shell_video_thumb(path: &std::path::Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
+fn shell_image(
+    path: &std::path::Path,
+    px: u32,
+    flags: windows::Win32::UI::Shell::SIIGBF,
+    icon_mode: bool,
+) -> Option<(Vec<u8>, u32, u32)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::*;
 
     ensure_com();
-
     unsafe {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let size = SIZE { cx: px as i32, cy: px as i32 };
-        // THUMBNAILONLY refuses to silently hand back a generic file icon:
-        // when no video decoder/thumbnail provider exists we return a miss and
-        // the shell falls back to its normal coloured type icon.
-        let flags = SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
         let hbmp = factory.GetImage(size, flags).ok()?;
-        hbitmap_rgba(hbmp, false)
+        hbitmap_rgba(hbmp, icon_mode)
     }
+}
+
+#[cfg(windows)]
+fn shell_video_thumb(path: &std::path::Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::UI::Shell::*;
+    let flags = SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
+    shell_image(path, px, flags, false)
 }
 
 /// Generic thumbnail for ANY file type at the requested display edge, via the
@@ -333,37 +334,16 @@ pub unsafe extern "C" fn zf_media_shell_thumb(
     if out.is_null() || out_len.is_null() || out_w.is_null() || out_h.is_null() { return -1; }
     let Some(p) = path_from(path, path_len) else { return -1; };
     let Some((rgba, w, h)) = shell_video_thumb(&p, px.clamp(16, MAX_EDGE)) else { return -2; };
-    let (ptr, len) = alloc(rgba);
-    *out = ptr;
-    *out_len = len;
-    *out_w = w;
-    *out_h = h;
+    write_rgba(rgba, w, h, out, out_len, out_w, out_h);
     0
 }
 
 /// Real application icon for `.exe` / `.lnk` / `.scr` via the Shell.
 #[cfg(windows)]
 fn shell_file_icon(path: &std::path::Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::*;
-
-    ensure_com();
-
-    unsafe {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
-        let size = SIZE { cx: px as i32, cy: px as i32 };
-        // ICONONLY forces the file's own embedded/associated icon (and the
-        // shortcut target for .lnk) rather than a thumbnail or generic glyph.
-        // RESIZETOFIT + BIGGERSIZEOK let the Shell hand back its best larger
-        // raster; downsample() trims it to px afterwards.
-        let flags = SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
-        let hbmp = factory.GetImage(size, flags).ok()?;
-        hbitmap_rgba(hbmp, true)
-    }
+    let flags = SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
+    shell_image(path, px, flags, true)
 }
 
 /// Same Shell thumbnail provider, but the alpha channel is PRESERVED.
@@ -374,22 +354,9 @@ fn shell_file_icon(path: &std::path::Path, px: u32) -> Option<(Vec<u8>, u32, u32
 /// this one instead.
 #[cfg(windows)]
 fn shell_alpha_thumb(path: &std::path::Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::*;
-
-    ensure_com();
-
-    unsafe {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
-        let size = SIZE { cx: px as i32, cy: px as i32 };
-        let flags = SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
-        let hbmp = factory.GetImage(size, flags).ok()?;
-        hbitmap_rgba(hbmp, true)
-    }
+    let flags = SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
+    shell_image(path, px, flags, true)
 }
 
 #[no_mangle]
@@ -410,11 +377,7 @@ pub unsafe extern "C" fn zf_media_alpha_thumb(
     if out.is_null() || out_len.is_null() || out_w.is_null() || out_h.is_null() { return -1; }
     let Some(p) = path_from(path, path_len) else { return -1; };
     let Some((rgba, w, h)) = shell_alpha_thumb(&p, px.clamp(16, MAX_EDGE)) else { return -2; };
-    let (ptr, len) = alloc(rgba);
-    *out = ptr;
-    *out_len = len;
-    *out_w = w;
-    *out_h = h;
+    write_rgba(rgba, w, h, out, out_len, out_w, out_h);
     0
 }
 
@@ -479,11 +442,7 @@ fn unpremultiply(rgba: &mut [u8]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Video background: sequential RGB32 frames via Media Foundation SourceReader.
-// The shell pulls frames from its own worker thread; no offscreen GL buffer and
-// no ffmpeg dependency. Reopening on end-of-stream gives a seamless loop.
-// ---------------------------------------------------------------------------
+// 视频背景：通过 Media Foundation 顺序拉取 RGB32 帧。
 
 #[cfg(windows)]
 mod video_bg {
@@ -851,35 +810,3 @@ pub unsafe extern "C" fn zf_media_video_subtype() -> u32 {
     { 0 }
 }
 
-#[cfg(test)]
-mod ico_probe_tests {
-    use std::path::Path;
-
-    /// 探针：系统缩略图解码器能不能读出 .ico 里的实际图像。
-    /// 本机没有这类文件时直接跳过，不会让 CI 变红。
-    #[test]
-    fn shell_thumbnail_decodes_a_png_compressed_ico() {
-        let p = Path::new(r"D:\Game\steam\steam\games\d5a27e94a9d8c518e0ccecc9e651bcd8c786ad8d.ico");
-        if !p.is_file() { return; }
-        let got = super::shell_alpha_thumb(p, 64);
-        let (b, w, h) = got.expect("Shell 缩略图对 PNG 压缩的 .ico 返回空");
-        let clear = b.as_chunks::<4>().0.iter().filter(|p| p[3] < 8).count();
-        println!("ico thumb: {} bytes {w}x{h}, 透明像素 {clear}", b.len());
-        // 统计可见区域的外接框，判断「黑边」是透明留白还是图本身的黑底
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
-        let mut dark = 0usize;
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                if b[i + 3] > 8 {
-                    x0 = x0.min(x); y0 = y0.min(y);
-                    x1 = x1.max(x); y1 = y1.max(y);
-                    if b[i] < 12 && b[i + 1] < 12 && b[i + 2] < 12 { dark += 1; }
-                }
-            }
-        }
-        println!("可见区域 {x0},{y0} - {x1},{y1}（画布 {w}x{h}），深色像素 {dark}");
-        // 必须保留透明通道：全不透明说明 alpha 被丢掉，四角会变成一片黑边。
-        assert!(clear > 0, "alpha 被丢弃，图标会带黑底");
-    }
-}

@@ -565,8 +565,6 @@ impl App {
     fn index_ops_snapshot(&self) -> crate::ui::IndexOps {
         crate::ui::IndexOps {
             clearing: self.index_clear.is_some(),
-            clearing_secs: self.index_clear.as_ref()
-                .map(|(at, _)| at.elapsed().as_secs_f32()).unwrap_or(0.0),
             picking: self.index_pick.is_some(),
             picking_secs: self.index_pick.as_ref()
                 .map(|p| p.at.elapsed().as_secs_f32()).unwrap_or(0.0),

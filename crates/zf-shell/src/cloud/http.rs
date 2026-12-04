@@ -29,6 +29,7 @@ impl HttpClient {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_json_limited<T: DeserializeOwned>(
         &self,
         url: &str,
@@ -44,6 +45,7 @@ impl HttpClient {
         parse_json_response(response, max_bytes)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn post_form_limited<T: DeserializeOwned>(
         &self,
         url: &str,
@@ -62,6 +64,7 @@ impl HttpClient {
         parse_json_response(response, max_bytes)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_stream(
         &self,
         url: &str,
@@ -76,6 +79,7 @@ impl HttpClient {
     /// Content-Range value. Arbitrary response headers are never exposed.
     /// Status classification remains the caller's responsibility so no
     /// credential-bearing response detail is exposed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_stream_with_status(
         &self,
         url: &str,
@@ -134,6 +138,7 @@ fn validate_headers(headers: &[(&str, &str)]) -> Result<(), CloudError> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify_status(status: u16) -> Result<(), CloudError> {
     match status {
         401 | 403 => Err(CloudError::AuthExpired),
@@ -143,6 +148,7 @@ fn classify_status(status: u16) -> Result<(), CloudError> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_json_response<T: DeserializeOwned>(
     response: ureq::http::Response<ureq::Body>,
     max_bytes: usize,

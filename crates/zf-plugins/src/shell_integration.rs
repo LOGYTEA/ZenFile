@@ -137,20 +137,21 @@ unsafe fn backup_exists(name: *const u16) -> bool {
     rc == ERROR_SUCCESS
 }
 
+fn wide_bytes_to_string(bytes: &[u8]) -> String {
+    let u: Vec<u16> = bytes.as_chunks::<2>().0.iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    unsafe { from_wide(&u) }
+}
+
 unsafe fn backup_and_set(root: HKEY, sub: &str, value: &str) -> bool {
     let bn = wide(&backup_name(sub));
     // 一次 apply 里同一个键可能被写两次（例如扩展名列表 + 「所有文件」
     // 图标批量写）。第二次若重新备份，会把第一次写入的新值当成原值，
     // 还原时把这些键错误地保留下来。已有备份就只覆盖值。
     if backup_exists(bn.as_ptr()) { return write_default(root, sub, value); }
-    let original = match read_default(root, sub) {
-        Some(bytes) => {
-            let u: Vec<u16> = bytes.as_chunks::<2>().0.iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            from_wide(&u)
-        }
-        None => "<ABSENT>".to_owned(),
-    };
+    let original = read_default(root, sub)
+        .map(|bytes| wide_bytes_to_string(&bytes))
+        .unwrap_or_else(|| "<ABSENT>".to_owned());
     if let Some(h) = open(HKEY_CURRENT_USER, BACKUP, true) {
         let b = wide(&original);
         RegSetValueExW(h, bn.as_ptr(), 0, REG_SZ,
@@ -225,14 +226,9 @@ fn backup_name_for(sub: &str, name: Option<&str>) -> String {
 unsafe fn backup_named_and_set(root: HKEY, sub: &str, name: &str, value: &str) -> bool {
     let bn = wide(&backup_name_for(sub, Some(name)));
     if !backup_exists(bn.as_ptr()) {
-        let original = match read_named(root, sub, name) {
-            Some(bytes) => {
-                let u: Vec<u16> = bytes.as_chunks::<2>().0.iter()
-                    .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                from_wide(&u)
-            }
-            None => "<ABSENT>".to_owned(),
-        };
+        let original = read_named(root, sub, name)
+            .map(|bytes| wide_bytes_to_string(&bytes))
+            .unwrap_or_else(|| "<ABSENT>".to_owned());
         if let Some(h) = open(HKEY_CURRENT_USER, BACKUP, true) {
             let b = wide(&original);
             RegSetValueExW(h, bn.as_ptr(), 0, REG_SZ,
@@ -244,11 +240,6 @@ unsafe fn backup_named_and_set(root: HKEY, sub: &str, name: &str, value: &str) -
 }
 
 /// 删除一个我们在模式下改写过的命名值（还原 `DelegateExecute` 用）。
-unsafe fn delete_named(root: HKEY, sub: &str, name: &str) {
-    let nw = wide(name);
-    delete_value(root, sub, nw.as_ptr());
-}
-
 const CREATED_VALS: &str = "CreatedValues";
 
 /// 记录一个「我们新建的命名值」，还原时只删这一个值（不清整棵共享键）。
@@ -692,6 +683,8 @@ pub fn folder_mode(mask: u32) -> u8 {
 }
 
 /// 把模式编码进 mask（bit0 与模式位一起维护）。
+// 生产路径由宿主 zf-shell::loader::with_folder_mode 编码后下发，这里只被单测调用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn with_folder_mode(mask: u32, mode: u8) -> u32 {
     let cleared = mask & !(BIT_FOLDER | FOLDER_MODE_MASK);
     if mode == FOLDER_OPEN_OFF { return cleared; }
@@ -776,8 +769,8 @@ pub fn apply(mask: u32, icon_scope: u8, exts: &[&str], exe: &str, icon: &str)
             //   3. 只写 .ext\DefaultIcon，绝不改写第三方 ProgID 的
             //      DefaultIcon —— 旧版正是这一步把全系统图标连根替换。
             let value = format!("\"{icon}\",0");
-            for e in all_registered_exts(4000) {
-                if is_protected_ext(&e) || has_default_icon(&e) { continue; }
+            for e in all_registered_exts(4000).into_iter()
+                .filter(|e| !is_protected_ext(e) && !has_default_icon(e)) {
                 backup_and_set(HKEY_CURRENT_USER,
                     &format!(r"Software\Classes\.{e}\DefaultIcon"), &value);
             }

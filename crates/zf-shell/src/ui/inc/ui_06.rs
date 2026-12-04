@@ -130,9 +130,7 @@ fn split_tab_title(main: &str, other: Option<&str>, leaf_count: usize) -> String
     }
 }
 
-// ---------------------------------------------------------------------------
 // split tree + virtual file list
-// ---------------------------------------------------------------------------
 /// 窗格矩形过渡。首次见到的窗格（刚分出来的那一半）从目标矩形靠分栏线
 /// 的那条边塌成一条窄缝，再在 0.20s 内长开；之后每帧按缓动逼近目标。
 /// 分栏比例被拖动时也走这里，所以拖分栏线本身就是跟手的平滑过渡。
@@ -193,9 +191,7 @@ fn draw_split(d: &mut Draw, ui: &mut Ui, node: &mut Node, rect: Rect) {
                     )
                 }
             };
-            // 登记为「分界条」：框选/其它 raw-input 手势必须让开这里，
-            // 否则拖分栏线会顺带起一个选择框（用户实测）。沿拖动方向放宽
-            // 2pt，正好覆盖命中区边缘的 1~2pt 抖动。
+            // 分栏线登记为分界条，框选手势让开并沿拖动方向放宽 2pt。
             let grow = if *axis == Axis::Horizontal {
                 egui::vec2(2.0, 0.0)
             } else {
@@ -271,9 +267,7 @@ fn draw_split(d: &mut Draw, ui: &mut Ui, node: &mut Node, rect: Rect) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // settings tab
-// ---------------------------------------------------------------------------
 
 fn set_card(d: &mut Draw, p: &Painter, r: Rect, title: &str, icon: MonoIcon) {
     let t = d.theme;
@@ -336,19 +330,13 @@ fn dropdown_row(
     p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
                   egui::StrokeKind::Inside);
-    let ir = Rect::from_min_size(
-        egui::pos2(r.left() + 14.0, r.center().y - 10.0), egui::vec2(20.0, 20.0));
-    mono_icon(d, p, icon, ir, t.text);
+    row_lead_icon(d, p, r, icon, t.text);
 
     let ph_w = (r.width() * 0.40).clamp(112.0, 186.0);
     let ph = Rect::from_min_size(
         egui::pos2(r.right() - 14.0 - ph_w, r.center().y - 14.0),
         egui::vec2(ph_w, 28.0));
-    let label_w = (ph.left() - (r.left() + 46.0) - 8.0).max(28.0);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
-         &fit(p, label, 12.5, label_w), 12.5, t.text);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
-         &fit(p, desc, 10.5, label_w), 10.5, t.text_sub);
+    row_text(p, r, label, desc, ph.left() - 6.0, t.text, t);
 
     let open = dropdown_current(d) == key;
     let ph_resp = ui.interact(ph, ui.id().with(("zf-dd-ph", key)), Sense::click());
@@ -377,8 +365,7 @@ fn dropdown_row(
     let card = dropdown_expand_rect(menu, ph.center(), a);
     let layer = egui::LayerId::new(egui::Order::Foreground,
                                    Id::new(("zf-dd-layer", key)));
-    // ① 外壳与右键菜单同参数：10px 圆角、1px 主题边框、主题阴影和同色渐变。
-    // 这里不用菜单自己的白色上高线，截图里那条线正是它造成的。
+    // 下拉外壳沿用右键菜单参数，不使用白色上高线。
     let shell = d.ctx.layer_painter(layer).with_clip_rect(card.expand(12.0));
     let shadow = card.translate(egui::vec2(0.0, 5.0));
     let shadow_col = popup_shadow_color(t);
@@ -459,15 +446,10 @@ fn set_toggle(
         p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
                       egui::StrokeKind::Inside);
     }
-    let ir = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0), egui::vec2(20.0, 20.0));
-    mono_icon(d, p, icon, ir, t.text);
     let sw = Rect::from_min_size(egui::pos2(r.right() - 46.0, r.center().y - 10.0),
                                  egui::vec2(36.0, 20.0));
-    let tw = (sw.left() - (r.left() + 46.0) - 6.0).max(28.0);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
-         &fit(p, label, 12.5, tw), 12.5, t.text);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
-         &fit(p, desc, 10.5, tw), 10.5, t.text_sub);
+    row_lead_icon(d, p, r, icon, t.text);
+    row_text(p, r, label, desc, sw.left() - 6.0, t.text, t);
     // 与功能区复选框、插件设置开关共用同一配色，但状态用逐帧缓动：
     // 轨道颜色、滑块位置同步插值，按下时滑块轻微放大，hover 加一圈提示环。
     // key 只用 label（不含坐标），滚动时动画不会因为行位置变化而重启。
@@ -475,12 +457,7 @@ fn set_toggle(
     if released_r(d, &resp) { emit(d, action); }
 }
 
-/// 设置页统一的开关外观：提示环、轨道、滑块。
-///
-/// 抽成函数是因为「曲线」页的六个开关必须与普通 Toggle 行**几何与缓动完全
-/// 一致**，只把开启态的填充色换成各曲线自己的颜色（用户要求每个指标单独
-/// 颜色）。各画一套迟早会漂移。返回缓动进度 `s`（0 关 / 1 开），调用方可
-/// 用它同步别的元素，例如把关闭状态的色块一并压暗。
+/// 设置页统一的开关外观；返回缓动进度供调用方同步其他元素。
 fn set_switch(
     d: &Draw, p: &Painter, sw: Rect, key: impl std::hash::Hash, resp: &Response,
     on: bool, on_color: Color32, hover: f32,
@@ -520,7 +497,7 @@ fn set_series(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, idx: u8) {
     p.rect_filled(r, CornerRadius::same(7), base_row);
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
                   egui::StrokeKind::Inside);
-    // 几何与 Toggle 行逐像素对齐：图标位 14..34，文字 46 起，开关贴右边 46。
+    // 色块占行首 14..34 作数据标识，文字左缘仍固定 46，开关贴右边 46。
     let chip = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0),
                                    egui::vec2(20.0, 20.0));
     let sw = Rect::from_min_size(egui::pos2(r.right() - 46.0, r.center().y - 10.0),
@@ -552,11 +529,8 @@ fn set_series(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, idx: u8) {
     p.rect_stroke(chip, CornerRadius::same(3),
                   Stroke::new(1.0_f32, anim::dim(t.text, 0.22)),
                   egui::StrokeKind::Inside);
-    let tw = (sw.left() - (r.left() + 46.0) - 6.0).max(28.0);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
-         &fit(p, series.label(), 12.5, tw), 12.5, t.text);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
-         &fit(p, series.hint(), 10.5, tw), 10.5, t.text_sub);
+    // 文字左缘与其他设置行同一条线，色块只让出图标槽位。
+    row_text(p, r, series.label(), series.hint(), sw.left() - 6.0, t.text, t);
     if released_r(d, &chip_resp) {
         emit(d, Action::CycleOpChartColor { series: idx });
     }
@@ -570,15 +544,9 @@ fn set_info(d: &mut Draw, p: &Painter, r: Rect, icon: MonoIcon, label: &str, des
     p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
                   egui::StrokeKind::Inside);
-    let ir = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0), egui::vec2(20.0, 20.0));
-    mono_icon(d, p, icon, ir, t.text_sub);
+    row_lead_icon(d, p, r, icon, t.text_sub);
     let vw = (r.width() * 0.36).max(40.0);
-    let tw = (r.width() - 46.0 - vw - 14.0).max(28.0);
-    let _ = tw;
-    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
-         &fit(p, label, 12.5, (r.width() - 46.0 - vw - 14.0).max(28.0)), 12.5, t.text);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
-         &fit(p, desc, 10.5, (r.width() - 46.0 - vw - 14.0).max(28.0)), 10.5, t.text_sub);
+    row_text(p, r, label, desc, r.right() - 16.0 - vw, t.text, t);
     text(p, egui::pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER,
          &fit(p, value, 11.5, vw), 11.5, t.text_sub);
 }
@@ -625,17 +593,12 @@ fn set_plugin_text(
     p.rect_filled(r, CornerRadius::same(7), anim::mix(t.control_bg, t.chrome, 0.35));
     p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, t.control_border),
                   egui::StrokeKind::Inside);
-    let ir = Rect::from_min_size(egui::pos2(r.left() + 14.0, r.center().y - 10.0),
-                                 egui::vec2(20.0, 20.0));
-    mono_icon(d, p, icon, ir, t.text);
+    row_lead_icon(d, p, r, icon, t.text);
     let tw = (r.width() * 0.40).max(60.0);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y - 8.0), Align2::LEFT_CENTER,
-         &fit(p, label, 12.5, tw - 32.0), 12.5, t.text);
-    text(p, egui::pos2(r.left() + 46.0, r.center().y + 9.0), Align2::LEFT_CENTER,
-         &fit(p, desc, 10.5, tw - 32.0), 10.5, t.text_sub);
     let er = Rect::from_min_size(
         egui::pos2(r.left() + tw + 6.0, r.center().y - 13.0),
         egui::vec2((r.right() - 12.0 - r.left() - tw - 6.0).max(40.0), 26.0));
+    row_text(p, r, label, desc, er.left() - 6.0, t.text, t);
     p.rect_filled(er, CornerRadius::same(5), t.control_bg);
     p.rect_stroke(er, CornerRadius::same(5),
                   Stroke::new(1.0_f32, t.control_border), egui::StrokeKind::Inside);
@@ -777,8 +740,7 @@ fn set_material_cards(
     key: &str, title: &str, subtitle: &str, current: u8, for_menu: bool,
 ) {
     let t = d.theme;
-    set_card(d, p, card, title,
-             if for_menu { MonoIcon::Color } else { MonoIcon::Apps });
+    set_card(d, p, card, title, MonoIcon::Spark);
     text(p, egui::pos2(card.right() - 14.0, card.top() + 19.0), Align2::RIGHT_CENTER,
          subtitle, 10.0, t.text_sub);
     // 列数由 MATERIALS 决定，新增材质不需要再改布局算式。
@@ -832,7 +794,7 @@ fn set_plain_button(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect,
 
 fn set_background_card(d: &mut Draw, ui: &mut Ui, p: &Painter, card: Rect) {
     let t = d.theme;
-    set_card(d, p, card, "自定义背景", MonoIcon::View);
+    set_card(d, p, card, "自定义背景", MonoIcon::Image);
     let path = d.backdrop_conf.background.as_ref()
         .map(|q| q.to_string_lossy().into_owned())
         .unwrap_or_else(|| "未设置 · 使用纯色或上方材质".into());
@@ -884,7 +846,7 @@ fn set_background_card(d: &mut Draw, ui: &mut Ui, p: &Painter, card: Rect) {
     set_plain_button(d, ui, p,
         Rect::from_min_size(egui::pos2(card.right() - 14.0 - btn_w * 2.0 - 8.0, by),
                             egui::vec2(btn_w, 30.0)),
-        // 等待中改文案：让「点了没反应」变成「正在等」（重复点击由 App 忽略）。
+        // 等待中显示等待文案，重复点击由 App 忽略。
         if picking { "等待选择…" } else { "选择图片 / 视频…" },
         "set-bg-pick", Action::PickBackground);
     set_plain_button(d, ui, p,
@@ -951,6 +913,27 @@ fn draw_layout_page(
     layout_editor::draw(d, ui, p, cx, cw, cy, avail_h);
 }
 
+/// 菜单标签的左侧图标：按标签名取语义字形，未知标签落到兜底。
+fn menu_tab_icon(name: &str) -> MonoIcon {
+    match name {
+        "文件 / 空白处右键" => MonoIcon::Document,
+        "标签栏右键" => MonoIcon::Grid,
+        "标签页右键" => MonoIcon::Square,
+        // 列头是表格上方的标题行，格形转给标签栏。
+        "列头右键" => MonoIcon::NumberRow,
+        "导航窗格右键" => MonoIcon::PanelLeft,
+        "收藏项右键" => MonoIcon::Star,
+        "回收站右键" => MonoIcon::BinFull,
+        "查看菜单" => MonoIcon::View,
+        "排序方式菜单" => MonoIcon::Sort,
+        "更多下拉" => MonoIcon::ChevronDown,
+        _ => menu_tab_icon_fallback(),
+    }
+}
+
+/// 未登记标签的兜底字形：中性但明确，不与任何已登记标签同形。
+fn menu_tab_icon_fallback() -> MonoIcon { MonoIcon::AppsListDetail }
+
 /// 右键菜单自定义页：**直接渲染真实右键菜单的样子**，在菜单上拖拽排序。
 ///
 /// 每套菜单画一张真菜单卡片（深色圆角底、4×2 快捷格、行图标 + 文字 +
@@ -986,9 +969,13 @@ fn draw_contextmenu_page(
                                     egui::vec2(3.0, 20.0)),
                 CornerRadius::ZERO, anim::dim(t.accent, act));
         }
-        text(p, egui::pos2(rr.left() + 14.0, rr.center().y - 6.0), Align2::LEFT_CENTER,
+        mono_icon(d, p, menu_tab_icon(name),
+                  Rect::from_min_size(egui::pos2(rr.left() + 10.0, rr.center().y - 7.0),
+                                      egui::vec2(14.0, 14.0)),
+                  anim::mix(t.text_faint, t.text, act.max(hv)));
+        text(p, egui::pos2(rr.left() + 34.0, rr.center().y - 6.0), Align2::LEFT_CENTER,
              name, 11.5, anim::mix(t.text_sub, t.text, act.max(hv)));
-        text(p, egui::pos2(rr.left() + 14.0, rr.center().y + 8.0), Align2::LEFT_CENTER,
+        text(p, egui::pos2(rr.left() + 34.0, rr.center().y + 8.0), Align2::LEFT_CENTER,
              &format!("{} 项", reg.len()), 9.0, t.text_faint);
         if released_r(d, &resp) && i != active_idx {
             d.press.menu_editor_tab = i;
@@ -1400,6 +1387,83 @@ fn draw_preview_row_full(d: &mut Draw, p: &Painter, t: Theme, key: &str, row: Re
     } else if !sc.is_empty() {
         text(p, egui::pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER,
              &sc, 11.0, anim::dim(t.text_faint, alpha));
+    }
+}
+
+#[cfg(test)]
+mod set_row_paint_tests {
+    use super::*;
+
+    /// 只取产品代码：断言字面量本身也在本文件里，会在测试体内自证成立。
+    fn prod_src() -> &'static str {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+                                       "/src/ui/inc/ui_06.rs"));
+        &src[..src.find("#[cfg(test)]").expect("缺少测试模块")]
+    }
+
+    /// 设置行必须画出各自的 20px 行首图标；曲线行保留色块但文字回到统一左缘。
+    #[test]
+    fn choice_and_series_rows_draw_row_start_icons() {
+        let src = prod_src();
+        let body = |name: &str| {
+            let start = src.find(name).unwrap_or_else(|| panic!("缺少 {name}"));
+            let rest = &src[start..];
+            let end = rest[1..].find("\nfn ").map(|i| i + 7).unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let dd = body("fn dropdown_row(");
+        assert!(dd.contains("row_lead_icon(d, p, r, icon, t.text)"),
+                "下拉行没有画行首图标");
+        assert!(dd.contains("row_text("), "下拉行未走统一行文字");
+        for name in ["fn set_toggle(", "fn set_info(", "fn set_plugin_text("] {
+            let b = body(name);
+            assert!(b.contains("row_lead_icon("), "{name} 没有画行首图标");
+            assert!(b.contains("row_text("), "{name} 未走统一行文字");
+            assert!(b.contains("icon: MonoIcon"), "{name} 的图标参数被改名丢弃");
+        }
+        for name in ["fn set_choices(", "fn set_plugin_choice("] {
+            let b = body(name);
+            assert!(b.contains("icon: MonoIcon"), "{name} 的图标参数被改名丢弃");
+            assert!(b.contains("icon,"), "{name} 没有把 icon 交给下拉行");
+        }
+        let se = body("fn set_series(");
+        assert!(se.contains("rect_filled(chip"), "曲线行的色块不能删");
+        assert!(se.contains("row_text(p, r,"), "曲线行文字必须回到统一左缘");
+    }
+
+    /// 菜单标签的图标槽位固定 14×14 @ +10，文字右移 20。
+    #[test]
+    fn menu_tabs_draw_fixed_icon_slot() {
+        let src = prod_src();
+        let start = src.find("fn draw_contextmenu_page").expect("缺少菜单编辑页");
+        let rest = &src[start..];
+        let end = rest[1..].find("\nfn ").map(|i| i + 7).unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("rr.left() + 10.0"), "菜单标签图标没有按 10 起排");
+        assert!(body.contains("egui::vec2(14.0, 14.0)"), "菜单标签图标不是 14x14");
+        assert!(body.contains("rr.left() + 34.0"), "菜单标签文字没有右移 20");
+    }
+
+    /// 十个菜单标签各自一个语义字形，不许两个标签共用。
+    #[test]
+    fn menu_tab_icons_are_distinct() {
+        let mut seen: Vec<MonoIcon> = Vec::new();
+        for (name, _) in crate::contextmenu::MENUS {
+            let icon = menu_tab_icon(name);
+            assert!(!seen.contains(&icon), "菜单标签 {name} 与其它标签共用字形");
+            seen.push(icon);
+        }
+        assert_eq!(seen.len(), crate::contextmenu::MENUS.len());
+    }
+
+    /// 每个菜单标签都必须显式登记字形，兜底只服务未登记的新菜单。
+    #[test]
+    fn menu_tab_icons_are_explicitly_registered() {
+        let fallback = menu_tab_icon_fallback();
+        for (name, _) in crate::contextmenu::MENUS {
+            assert_ne!(menu_tab_icon(name), fallback, "菜单标签 {name} 落到了兜底字形");
+        }
+        assert!(!crate::contextmenu::MENUS.is_empty(), "菜单注册表为空");
     }
 }
 

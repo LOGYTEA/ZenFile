@@ -452,7 +452,6 @@ mod live_tests {
         let src = std::env::current_dir().unwrap()
             .join(".workbuddy").join("tmp").join("after_gap.png");
         if !src.is_file() {
-            eprintln!("skipping: {} not present", src.display());
             return;
         }
         let img = image::open(&src).expect("open png").to_rgba8();

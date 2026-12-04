@@ -25,7 +25,7 @@ pub const ENCODINGS: &[(&str, &str)] = &[
 
 pub fn encodings_json() -> String {
     let parts: Vec<String> = ENCODINGS.iter()
-        .map(|(k, n)| format!("{{\"k\":\"{}\",\"n\":\"{}\"}}", esc(k), esc(n)))
+        .map(|(k, n)| format!("{{\"k\":\"{}\",\"n\":\"{}\"}}", crate::json_escape(k), crate::json_escape(n)))
         .collect();
     format!("[{}]", parts.join(","))
 }
@@ -175,22 +175,6 @@ enum Block {
     Math { tex: String },
 }
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// 行内解析：公式、代码、粗体、斜体、链接、图片。
 /// 公式优先，避免 `$` 里的 `*` 被当成强调符号。
 fn inline(src: &str) -> Vec<Span> {
@@ -304,151 +288,141 @@ fn is_table_sep(line: &str) -> bool {
     t.chars().all(|c| c == '-' || c == ':' || c == '|' || c == ' ')
 }
 
+fn list_marker(s: &str) -> Option<(bool, usize)> {
+    let tr = s.trim_start();
+    if let Some(rest) = tr.strip_prefix("- ").or_else(|| tr.strip_prefix("* "))
+        .or_else(|| tr.strip_prefix("+ ")) {
+        return Some((false, rest.len()));
+    }
+    let digits = tr.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &tr[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return Some((true, rest.len()));
+        }
+    }
+    None
+}
+
+fn parse_math(t: &str, lines: &[&str], i: &mut usize) -> String {
+    let mut tex = String::new();
+    if t.len() > 2 && t.ends_with("$$") {
+        tex.push_str(t[2..t.len() - 2].trim());
+        *i += 1;
+        return tex;
+    }
+    tex.push_str(t.trim_start_matches('$'));
+    *i += 1;
+    while *i < lines.len() && !lines[*i].trim().ends_with("$$") {
+        tex.push('\n');
+        tex.push_str(lines[*i].trim());
+        *i += 1;
+    }
+    if *i < lines.len() {
+        let last = lines[*i].trim();
+        let cut = last.trim_end_matches('$').trim_end().to_owned();
+        if !cut.is_empty() { tex.push('\n'); tex.push_str(&cut); }
+        *i += 1;
+    }
+    tex
+}
+
+fn parse_fence(t: &str, lines: &[&str], i: &mut usize) -> Block {
+    let fence = &t[..3];
+    let lang = t[3..].trim().to_owned();
+    *i += 1;
+    let mut body = Vec::new();
+    while *i < lines.len() && !lines[*i].trim().starts_with(fence) {
+        body.push(lines[*i].to_owned());
+        *i += 1;
+    }
+    if *i < lines.len() { *i += 1; }
+    Block::Code { lang, lines: body }
+}
+
+fn parse_table(lines: &[&str], i: &mut usize, head: Vec<String>) -> Block {
+    let head_spans: Vec<Vec<Span>> = head.iter().map(|c| inline(c)).collect();
+    *i += 2;
+    let mut rows = Vec::new();
+    while *i < lines.len() {
+        let Some(cells) = table_cells(lines[*i]) else { break; };
+        rows.push(cells.iter().map(|c| inline(c)).collect());
+        *i += 1;
+    }
+    Block::Table { head: head_spans, rows }
+}
+
+fn parse_quote(lines: &[&str], i: &mut usize) -> Vec<Block> {
+    let mut inner: Vec<&str> = Vec::new();
+    while *i < lines.len() && lines[*i].trim_start().starts_with('>') {
+        let s = lines[*i].trim_start();
+        inner.push(s.strip_prefix('>').unwrap_or(s).trim_start());
+        *i += 1;
+    }
+    parse(&inner, &mut Vec::new())
+}
+
+fn parse_list(lines: &[&str], i: &mut usize, ordered: bool) -> Vec<Vec<Span>> {
+    let mut items: Vec<Vec<Span>> = Vec::new();
+    while *i < lines.len() {
+        let Some((o, _)) = list_marker(lines[*i]) else { break; };
+        if o != ordered { break; }
+        let tr = lines[*i].trim_start();
+        let body = if let Some(r) = tr.strip_prefix("- ")
+            .or_else(|| tr.strip_prefix("* ")).or_else(|| tr.strip_prefix("+ ")) {
+            r.to_owned()
+        } else {
+            let cut = tr.find(". ").or_else(|| tr.find(") ")).unwrap_or(0);
+            tr[cut + 2..].to_owned()
+        };
+        items.push(inline(&body));
+        *i += 1;
+        while *i < lines.len() && lines[*i].starts_with("  ")
+            && !lines[*i].trim().is_empty() && list_marker(lines[*i]).is_none() {
+            items.last_mut().unwrap().push(Span::Text(format!(" {}", lines[*i].trim())));
+            *i += 1;
+        }
+    }
+    items
+}
+
 fn parse(lines: &[&str], starts: &mut Vec<usize>) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
-        // 记录块起始行号，供宿主在排版视图里做原地编辑时精确定位源码。
         let start = i;
         let line = lines[i];
         let t = line.trim();
-
         if t.is_empty() { i += 1; continue; }
 
-        // 块级公式 $$...$$（可跨行）
-        if t.starts_with("$$") {
-            let mut tex = String::new();
-            if t.len() > 2 && t.ends_with("$$") {
-                tex.push_str(t[2..t.len() - 2].trim());
-                i += 1;
-            } else {
-                tex.push_str(t.trim_start_matches('$'));
-                i += 1;
-                while i < lines.len() && !lines[i].trim().ends_with("$$") {
-                    tex.push('\n');
-                    tex.push_str(lines[i].trim());
-                    i += 1;
-                }
-                if i < lines.len() {
-                    let last = lines[i].trim();
-                    let cut = last.trim_end_matches('$').trim_end().to_owned();
-                    if !cut.is_empty() { tex.push('\n'); tex.push_str(&cut); }
-                    i += 1;
-                }
-            }
-            out.push(Block::Math { tex });
-            starts.push(start);
-            continue;
-        }
-
-        // 围栏代码块
-        if t.starts_with("```") || t.starts_with("~~~") {
-            let fence = &t[..3];
-            let lang = t[3..].trim().to_owned();
-            i += 1;
-            let mut body = Vec::new();
-            while i < lines.len() && !lines[i].trim().starts_with(fence) {
-                body.push(lines[i].to_owned());
-                i += 1;
-            }
-            if i < lines.len() { i += 1; }
-            out.push(Block::Code { lang, lines: body });
-            starts.push(start);
-            continue;
-        }
-
-        // 标题
-        if t.starts_with('#') {
+        let block = if t.starts_with("$$") {
+            Some(Block::Math { tex: parse_math(t, lines, &mut i) })
+        } else if t.starts_with("```") || t.starts_with("~~~") {
+            Some(parse_fence(t, lines, &mut i))
+        } else if t.starts_with('#') {
             let level = t.chars().take_while(|&c| c == '#').count().min(6) as u8;
             let body = t.trim_start_matches('#').trim();
-            out.push(Block::Heading { level, spans: inline(body) });
-            starts.push(start);
             i += 1;
-            continue;
-        }
-
-        if is_rule(t) {
-            out.push(Block::Rule);
-            starts.push(start);
+            Some(Block::Heading { level, spans: inline(body) })
+        } else if is_rule(t) {
             i += 1;
-            continue;
-        }
-
-        // 表格
-        if let Some(head) = table_cells(t) {
-            if i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
-                let head_spans: Vec<Vec<Span>> = head.iter().map(|c| inline(c)).collect();
-                i += 2;
-                let mut rows = Vec::new();
-                while i < lines.len() {
-                    let Some(cells) = table_cells(lines[i]) else { break; };
-                    rows.push(cells.iter().map(|c| inline(c)).collect());
-                    i += 1;
-                }
-                out.push(Block::Table { head: head_spans, rows });
-                starts.push(start);
-                continue;
-            }
-        }
-
-        // 引用
-        if t.starts_with('>') {
-            let mut inner: Vec<&str> = Vec::new();
-            while i < lines.len() && lines[i].trim_start().starts_with('>') {
-                let s = lines[i].trim_start();
-                inner.push(s.strip_prefix('>').unwrap_or(s).trim_start());
-                i += 1;
-            }
-            out.push(Block::Quote { blocks: parse(&inner, &mut Vec::new()) });
-            starts.push(start);
-            continue;
-        }
-
-        // 列表（连续同类型项，支持一段缩进的简单嵌套）
-        let list_marker = |s: &str| -> Option<(bool, usize)> {
-            let tr = s.trim_start();
-            if let Some(rest) = tr.strip_prefix("- ").or_else(|| tr.strip_prefix("* "))
-                .or_else(|| tr.strip_prefix("+ ")) {
-                return Some((false, rest.len()));
-            }
-            let digits = tr.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 0 {
-                let rest = &tr[digits..];
-                if rest.starts_with(". ") || rest.starts_with(") ") {
-                    return Some((true, rest.len()));
-                }
-            }
+            Some(Block::Rule)
+        } else if let Some(head) = table_cells(t) {
+            let has_sep = i + 1 < lines.len() && is_table_sep(lines[i + 1]);
+            if has_sep { Some(parse_table(lines, &mut i, head)) } else { None }
+        } else if t.starts_with('>') {
+            Some(Block::Quote { blocks: parse_quote(lines, &mut i) })
+        } else if let Some((ordered, _)) = list_marker(line) {
+            Some(Block::List { ordered, items: parse_list(lines, &mut i, ordered) })
+        } else {
             None
         };
-        if let Some((ordered, _)) = list_marker(line) {
-            let mut items: Vec<Vec<Span>> = Vec::new();
-            while i < lines.len() {
-                let Some((o, _)) = list_marker(lines[i]) else { break; };
-                if o != ordered { break; }
-                let tr = lines[i].trim_start();
-                let body = if let Some(r) = tr.strip_prefix("- ")
-                    .or_else(|| tr.strip_prefix("* ")).or_else(|| tr.strip_prefix("+ ")) {
-                    r.to_owned()
-                } else {
-                    let cut = tr.find(". ").or_else(|| tr.find(") ")).unwrap_or(0);
-                    tr[cut + 2..].to_owned()
-                };
-                items.push(inline(&body));
-                i += 1;
-                // 跳过属于该项的续行
-                while i < lines.len() && lines[i].starts_with("  ")
-                    && !lines[i].trim().is_empty() && list_marker(lines[i]).is_none() {
-                    items.last_mut().unwrap().push(Span::Text(
-                        format!(" {}", lines[i].trim())));
-                    i += 1;
-                }
-            }
-            out.push(Block::List { ordered, items });
+        if let Some(block) = block {
+            out.push(block);
             starts.push(start);
             continue;
         }
 
-        // 普通段落：合并到空行或下一个块起始
         let mut para = t.to_owned();
         i += 1;
         while i < lines.len() {
@@ -470,15 +444,15 @@ fn parse(lines: &[&str], starts: &mut Vec<usize>) -> Vec<Block> {
 
 fn spans_json(v: &[Span]) -> String {
     let parts: Vec<String> = v.iter().map(|s| match s {
-        Span::Text(t) => format!("{{\"t\":\"t\",\"v\":\"{}\"}}", esc(t)),
+        Span::Text(t) => format!("{{\"t\":\"t\",\"v\":\"{}\"}}", crate::json_escape(t)),
         Span::Strong(k) => format!("{{\"t\":\"b\",\"s\":{}}}", spans_json(k)),
         Span::Em(k) => format!("{{\"t\":\"i\",\"s\":{}}}", spans_json(k)),
-        Span::Code(t) => format!("{{\"t\":\"c\",\"v\":\"{}\"}}", esc(t)),
+        Span::Code(t) => format!("{{\"t\":\"c\",\"v\":\"{}\"}}", crate::json_escape(t)),
         Span::Link { text, url } => format!(
-            "{{\"t\":\"l\",\"v\":\"{}\",\"u\":\"{}\"}}", esc(text), esc(url)),
+            "{{\"t\":\"l\",\"v\":\"{}\",\"u\":\"{}\"}}", crate::json_escape(text), crate::json_escape(url)),
         Span::Image { alt, url } => format!(
-            "{{\"t\":\"img\",\"v\":\"{}\",\"u\":\"{}\"}}", esc(alt), esc(url)),
-        Span::Math(t) => format!("{{\"t\":\"m\",\"v\":\"{}\"}}", esc(t)),
+            "{{\"t\":\"img\",\"v\":\"{}\",\"u\":\"{}\"}}", crate::json_escape(alt), crate::json_escape(url)),
+        Span::Math(t) => format!("{{\"t\":\"m\",\"v\":\"{}\"}}", crate::json_escape(t)),
     }).collect();
     format!("[{}]", parts.join(","))
 }
@@ -492,7 +466,7 @@ fn blocks_json(v: &[Block], starts: &[usize]) -> String {
         Block::Para { spans } => format!("{{\"k\":\"p\",\"s\":{}}}", spans_json(spans)),
         Block::Code { lang, lines } => format!(
             "{{\"k\":\"code\",\"lang\":\"{}\",\"v\":\"{}\"}}",
-            esc(lang), esc(&lines.join("\n"))),
+            crate::json_escape(lang), crate::json_escape(&lines.join("\n"))),
         Block::Quote { blocks } => format!(
             "{{\"k\":\"q\",\"b\":{}}}", blocks_json(blocks, &[])),
         Block::List { ordered, items } => {
@@ -509,7 +483,7 @@ fn blocks_json(v: &[Block], starts: &[usize]) -> String {
             }).collect();
             format!("{{\"k\":\"tb\",\"h\":[{}],\"r\":[{}]}}", h.join(","), r.join(","))
         }
-        Block::Math { tex } => format!("{{\"k\":\"math\",\"v\":\"{}\"}}", esc(tex)),
+        Block::Math { tex } => format!("{{\"k\":\"math\",\"v\":\"{}\"}}", crate::json_escape(tex)),
         };
         // 每个块带上源码起始行号，排版视图的原地编辑据此替换原文。
         format!("{{\"ln\":{},{}", ln, &raw[1..])

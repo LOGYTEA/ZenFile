@@ -26,11 +26,16 @@ fn fine_round_fill(rect: egui::Rect, radius: f32, color: Color32) -> egui::Shape
     egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE)
 }
 
-/// 弹层卡片的底色：`list_bg -> popup` 的材质插值，**整体跟着 `a` 变透明**。
-///
-/// 只淡文字和边框时，卡片本体在入场第一帧就是一块不透明色块、退场是一整块
-/// 忽然消失——观感就是「菜单没有打开/关闭动画」，所以透明度必须作用在卡片
-/// 底色本身上。`a == 1.0` 时结果与旧的 `mix` 完全一致（不透明）。
+/// 按内容高度记录菜单高度；无回退高度时跳过无效测量。
+fn remember_menu_content_height(d: &Draw, menu: MenuId, content_h: f32, fallback: Option<f32>) {
+    if content_h > 1.0 {
+        menu_height_remember(d, menu, content_h + POPUP_MARGIN * 2.0);
+    } else if let Some(h) = fallback {
+        menu_height_remember(d, menu, h);
+    }
+}
+
+/// 弹层卡片底色随透明度一同淡入淡出。
 fn menu_card_fill(base: Theme, a: f32) -> Color32 {
     anim::dim(anim::mix(base.list_bg, base.popup, a), a)
 }
@@ -252,8 +257,6 @@ fn draw_radial_new(d: &mut Draw, ctx: &Context) {
     // 每个分组一条弧形框：贴着该组卡片外侧的细弧线 + 两端短径向边。
     const BAND_PAD: f32 = 8.0;
     const BAND_HALF: f32 = 40.0;
-    /// 描边半厚，绘制与窗口区域共用。
-    const BAND_EDGE: f32 = 1.6;
     const BAND_STEPS: usize = 16;
     struct Band { inner: f32, outer: f32, a0: f32, a1: f32 }
     let mut bands: Vec<Band> = Vec::new();
@@ -606,14 +609,12 @@ fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
         if let Some((gm, gp)) = d.menu_exit {
             let a = d.menu_exit_alpha;
             if a > 0.001 {
-                crate::app::menu_trace::paint("ghost", gm, a);
                 draw_menu_exit(d, ctx, tree, t, gm, gp, a, live);
             }
         }
         return;
     }
     let (menu, pos) = d.menu.unwrap();
-    crate::app::menu_trace::paint("live", menu, 1.0);
 
     // 指针离开根菜单与子菜单后收起悬停子菜单；编辑态只认取消、完成和外部点击。
     let keep_sub = d.new_menu_editor.is_some();
@@ -705,13 +706,8 @@ fn draw_menus_integrated(d: &mut Draw, ctx: &Context, tree: &Node,
         egui::LayerId::new(egui::Order::Foreground, Id::new("zf-menu")),
         menu_flip(open, pivot, root_card.size()));
     d.menu_layer = false;
-    // 记「内容高 + 边框」，而不是卡片高：滚动时卡片高被压成 max_h，拿它当
-    // 下一帧的 hint 会让滚动区被误撤、菜单重新占满整屏。
-    if content_h > 1.0 {
-        menu_height_remember(d, menu, content_h + POPUP_MARGIN * 2.0);
-    } else {
-        menu_height_remember(d, menu, area.response.rect.height());
-    }
+    // 记录内容高度而非卡片高度，避免滚动测量被 max_h 覆盖。
+    remember_menu_content_height(d, menu, content_h, Some(area.response.rect.height()));
 
     if d.menu.is_none() {
         d.menu_rect = None;
@@ -990,6 +986,8 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
         let alpha = d.menu_exit_alpha.clamp(0.0, 1.0);
         // 淡出期间窗口要继续可见（`want = true`，否则预热闸门会被清成关闭）；
         // 淡完的下一帧才 want=false：窗口隐藏 + 闸门复位，下次打开重新预热。
+        // 淡完的这一帧不再显示视口：闸门复位，下次打开重新预热。
+        if ghost.is_none() { crate::popup::reset(ctx, "zf-menu-window"); }
         let gate = crate::popup::frame(ctx, "zf-menu-window", ghost.is_some());
         if ghost.is_some() { ctx.request_repaint_after(Duration::from_millis(16)); }
         // 可见性只看预热闸门，**不重跑** `menu_window_vis` 的尺寸标定：
@@ -1085,7 +1083,7 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
     };
     // 入场进度对齐全窗口预热之后（见 `menu_reveal`），菜单开着就一直按
     // 60fps 请求重绘，动画与卡内悬停才不会被空闲掉。
-    let gate = crate::popup::frame(ctx, "zf-menu-window", true);
+    let gate = crate::popup::frame(ctx, "zf-menu-window", d.menu.is_some());
     ctx.request_repaint_after(Duration::from_millis(16));
     let open = menu_reveal(ctx, ("zf-menu-open", menu_token(menu), d.menu_seq),
                            gate.shown_at);
@@ -1210,11 +1208,8 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
         return;
     }
 
-    // 与整合路径同一条规则：记「内容高 + 边框」而不是卡片高，否则滚动时
-    // 卡片被压成 max_h，拿它当下一帧的 hint 会让滚动区被误撤。
-    if content_h > 1.0 {
-        menu_height_remember(d, menu, content_h + POPUP_MARGIN * 2.0);
-    }
+    // 与整合路径共用内容高度记录规则；无有效测量时不覆盖 hint。
+    remember_menu_content_height(d, menu, content_h, None);
 
     // 点菜单项会在绘制过程中 close_menu。整合路径在这里立刻清掉状态并返回；
     // 独立路径也必须如此，否则下面会把已经关掉的那张卡的矩形重新写进
@@ -1261,7 +1256,7 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
             sub_place.x = card_screen.left();
         }
         // 入场进度同样延后到窗口预热之后（见 `menu_reveal`）。
-        let sub_gate = crate::popup::frame(ctx, "zf-submenu-window", true);
+        let sub_gate = crate::popup::frame(ctx, "zf-submenu-window", d.submenu.is_some());
         let sub_open = menu_reveal(ctx,
             ("zf-submenu-open", menu_token(sub), d.sub_seq), sub_gate.shown_at);
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -1305,12 +1300,13 @@ fn draw_menus_windowed(d: &mut Draw, ctx: &Context, tree: &Node,
                 let s = menu_slide(g.pivot, 1.0 - a);
                 g.pos = [g.base_pos[0] + s.x, g.base_pos[1] + s.y];
                 // 退场期间窗口保持可见，计数器已「显示过」，闸门不会再预热。
-                let gate = crate::popup::frame(ctx, "zf-submenu-window", true);
+                let gate = crate::popup::frame(ctx, "zf-submenu-window",
+                                               d.submenu.is_some() || a > 0.0);
                 sub_paint = Some((g, a, gate.visible));
             } else {
                 // 淡完彻底收起：闸门复位，下次展开重新预热、从头播放动画。
                 ctx.data_mut(|m| m.remove::<SubGeom>(sub_rec_id));
-                crate::popup::frame(ctx, "zf-submenu-window", false);
+                crate::popup::reset(ctx, "zf-submenu-window");
             }
         }
     }

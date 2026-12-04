@@ -1196,6 +1196,9 @@ impl App {
                     }
                 }
             }
+            Action::SetCloseScope(scope) => {
+                crate::shellmode::taskbar::barmenus::set_close_scope(scope);
+            }
             Action::SetColumnScope(scope) => {
                 let next = scope.min(1);
                 if self.cfg.column_scope != next {
@@ -1226,11 +1229,7 @@ impl App {
             Action::CopySel { leaf } | Action::CutSel { leaf } => {
                 let cut = is_cut;
                 let sel = self.tree.pane(leaf).map(|p| p.tab().view.selected_entries()).unwrap_or_default();
-                self.clipboard.paths = sel.into_iter().map(|e| e.path).collect();
-                self.clipboard.cut = cut;
-                if !self.clipboard.paths.is_empty() {
-                    crate::native_drag::write_file_clipboard(&self.clipboard.paths, cut);
-                }
+                self.set_file_clipboard(sel.into_iter().map(|e| e.path).collect(), cut);
             }
             Action::ShowPropertiesSelected { leaf } => {
                 let selected = self.selected_paths(leaf);
@@ -1238,10 +1237,7 @@ impl App {
                 self.apply_one(ctx, Action::ShowProperties { path });
             }
             Action::Paste { leaf } => {
-                if let Some((paths, cut)) = crate::native_drag::read_file_clipboard() {
-                    self.clipboard.paths = paths;
-                    self.clipboard.cut = cut;
-                }
+                self.sync_system_clipboard();
                 if self.clipboard.paths.is_empty() { return; }
                 let dest = self.tree.pane(leaf).map(|p| p.tab().path.clone()).unwrap_or_default();
                 if is_virtual(&dest) {
@@ -1294,14 +1290,10 @@ impl App {
                 self.need_refresh_frames = 0;
             }
             Action::CopyPaths(paths) => {
-                self.clipboard.paths = paths;
-                self.clipboard.cut = false;
-                crate::native_drag::write_file_clipboard(&self.clipboard.paths, false);
+                self.set_file_clipboard(paths, false);
             }
             Action::CutPaths(paths) => {
-                self.clipboard.paths = paths;
-                self.clipboard.cut = true;
-                crate::native_drag::write_file_clipboard(&self.clipboard.paths, true);
+                self.set_file_clipboard(paths, true);
             }
             Action::DeletePaths(paths) => {
                 let paths: Vec<PathBuf> = paths

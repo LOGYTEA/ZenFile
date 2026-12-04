@@ -29,9 +29,13 @@ pub struct StoredSession {
 pub enum CloudError {
     AuthExpired,
     Protocol(String),
+    /// HTTP 429 的映射目标；`classify_status` 已产出，服务端限流时才会触发。
+    #[allow(dead_code)]
     RateLimited,
     Network(String),
     Io(String),
+    /// 用户取消的映射目标；取消路径当前直接返回 `Ok`，保留给后续中断点。
+    #[allow(dead_code)]
     Cancelled,
     Unsupported(String),
 }

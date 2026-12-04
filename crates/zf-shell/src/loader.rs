@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 pub const MEDIA_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-// ---------------------------------------------------------------------------
 // Install layout discovery
-// ---------------------------------------------------------------------------
 
 pub struct Paths {
     pub root: PathBuf,
@@ -170,9 +168,7 @@ mod build_path_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
 // C ABI signatures
-// ---------------------------------------------------------------------------
 
 type FnU32 = unsafe extern "C" fn() -> u32;
 type FnFree = unsafe extern "C" fn(*mut u8, usize);
@@ -202,8 +198,6 @@ type FnReaderSave = unsafe extern "C" fn(
 type FnReaderExport = unsafe extern "C" fn(
     *const u8, usize, *const u8, usize, *const u8, usize,
     *const u8, usize, *mut u8, usize) -> i32;
-type FnOwBuf = unsafe extern "C" fn(*mut u8, usize) -> i32;
-type FnOwDescribe = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
 type FnOwLaunch = unsafe extern "C" fn(
     *const u8, usize, *const u8, usize, *mut u8, usize) -> i32;
 
@@ -219,29 +213,37 @@ type FnVideo = unsafe extern "C" fn(
     *const u8, usize, u32, *mut *mut u8, *mut usize, *mut u32, *mut u32,
 ) -> i32;
 
+fn copy_plugin_buffer(ptr: *mut u8, len: usize, free: FnFree) -> Vec<u8> {
+    if ptr.is_null() || len == 0 {
+        return Vec::new();
+    }
+    let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    unsafe { free(ptr, len) };
+    copy
+}
+
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
     let s: Symbol<T> = lib.get(name).map_err(|e| format!("{e}"))?;
     Ok(*s)
 }
 
-// ---------------------------------------------------------------------------
 // zenfile_core.dll - always resident, small
-// ---------------------------------------------------------------------------
 
 pub struct CoreApi {
     _lib: Library,
-    pub copy_file: FnPath2,
     pub create_dir: FnPath,
     pub rename: FnPath2,
     pub remove_file: FnPath,
     pub remove_tree: FnPath,
-    pub trash: FnPath,
     pub dir_stamp: FnStamp,
     pub format_size: FnFmt,
     pub format_time: FnFmtTime,
-    pub classify: FnClassify,
     pub probe: FnProbe,
     pub drive_space: FnDriveSpace,
+    // ABI 门槛：这三个符号由 docs/features.md 承诺，缺失即视为组件版本不符。
+    #[allow(dead_code)] pub copy_file: FnPath2,
+    #[allow(dead_code)] pub trash: FnPath,
+    #[allow(dead_code)] pub classify: FnClassify,
     pub version: FnU32,
 }
 
@@ -340,12 +342,6 @@ pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     if r == 0 && total > 0 { Some((total, free)) } else { None }
 }
 
-pub fn core_copy(src: &Path, dst: &Path) -> Result<(), String> {
-    let (s, d) = (path_bytes(src), path_bytes(dst));
-    let r = unsafe { (core().ok_or("zenfile_core.dll 未加载")?.copy_file)(s.as_ptr(), s.len(), d.as_ptr(), d.len()) };
-    io_result(r, "复制")
-}
-
 pub fn core_rename(src: &Path, dst: &Path) -> Result<(), String> {
     let (s, d) = (path_bytes(src), path_bytes(dst));
     let r = unsafe { (core().ok_or("zenfile_core.dll 未加载")?.rename)(s.as_ptr(), s.len(), d.as_ptr(), d.len()) };
@@ -370,22 +366,15 @@ pub fn core_remove_tree(p: &Path) -> Result<(), String> {
     io_result(r, "删除目录")
 }
 
-pub fn core_trash(p: &Path) -> Result<(), String> {
-    let s = path_bytes(p);
-    let r = unsafe { (core().ok_or("zenfile_core.dll 未加载")?.trash)(s.as_ptr(), s.len()) };
-    io_result(r, "移入回收站")
-}
-
-// ---------------------------------------------------------------------------
 // zenfile_media.dll - loaded on demand, unloaded when idle
-// ---------------------------------------------------------------------------
 
 struct MediaApi {
     _lib: Library,
     icon: FnIcon,
     text: FnText,
     free: FnFree,
-    version: FnU32,
+    // ABI 门槛：缺符号即视为旧版组件，载入失败而不是静默降级。
+    #[allow(dead_code)] version: FnU32,
 }
 
 static MEDIA: Mutex<Option<(MediaApi, Instant)>> = Mutex::new(None);
@@ -447,13 +436,7 @@ pub fn image_preview(path: &Path, max_w: u32, max_h: u32) -> Option<(Vec<u8>, u3
         f(bytes.as_ptr(), bytes.len(), max_w, max_h,
           &mut ptr, &mut len, &mut w, &mut h, &mut ow, &mut oh)
     };
-    let data = if ptr.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { free(ptr, len) };
-        copy
-    };
+    let data = copy_plugin_buffer(ptr, len, free);
     drop(lib);
     if let Ok(mut g) = MEDIA.lock() {
         if let Some((_, t)) = g.as_mut() { *t = Instant::now(); }
@@ -479,13 +462,7 @@ pub fn shell_thumb(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
     let mut w = 0u32;
     let mut h = 0u32;
     let r = unsafe { f(bytes.as_ptr(), bytes.len(), px, &mut ptr, &mut len, &mut w, &mut h) };
-    let data = if ptr.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { free(ptr, len) };
-        copy
-    };
+    let data = copy_plugin_buffer(ptr, len, free);
     drop(lib);
     if let Ok(mut g) = MEDIA.lock() {
         if let Some((_, t)) = g.as_mut() { *t = Instant::now(); }
@@ -544,13 +521,7 @@ pub fn alpha_thumb(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
     let mut w = 0u32;
     let mut h = 0u32;
     let r = unsafe { f(bytes.as_ptr(), bytes.len(), px, &mut ptr, &mut len, &mut w, &mut h) };
-    let data = if ptr.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { free(ptr, len) };
-        copy
-    };
+    let data = copy_plugin_buffer(ptr, len, free);
     drop(lib);
     if let Ok(mut g) = MEDIA.lock() {
         if let Some((_, t)) = g.as_mut() { *t = Instant::now(); }
@@ -579,13 +550,7 @@ pub fn video_preview(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
     let r = unsafe {
         f(bytes.as_ptr(), bytes.len(), px, &mut ptr, &mut len, &mut w, &mut h)
     };
-    let data = if ptr.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { free(ptr, len) };
-        copy
-    };
+    let data = copy_plugin_buffer(ptr, len, free);
     drop(lib);
     if let Ok(mut g) = MEDIA.lock() {
         if let Some((_, t)) = g.as_mut() { *t = Instant::now(); }
@@ -614,13 +579,7 @@ pub fn file_icon(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
     let r = unsafe {
         f(bytes.as_ptr(), bytes.len(), px, &mut ptr, &mut len, &mut w, &mut h)
     };
-    let data = if ptr.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { free(ptr, len) };
-        copy
-    };
+    let data = copy_plugin_buffer(ptr, len, free);
     drop(lib);
     if let Ok(mut g) = MEDIA.lock() {
         if let Some((_, t)) = g.as_mut() { *t = Instant::now(); }
@@ -631,12 +590,10 @@ pub fn file_icon(path: &Path, px: u32) -> Option<(Vec<u8>, u32, u32)> {
     Some((data, w, h))
 }
 
-// ---------------------------------------------------------------------------
 // Sequential video frames for a live window background. The DLL keeps the
 // Media Foundation reader alive between calls, so this module holds its own
 // private Library handle instead of going through the idle-unloading MEDIA
 // singleton. Windows ref-counts the same HMODULE, so there is no second copy.
-// ---------------------------------------------------------------------------
 
 type FnVideoOpen = unsafe extern "C" fn(*const u8, usize, u32, u32) -> i32;
 type FnVideoNext = unsafe extern "C" fn(*mut *mut u8, *mut usize, *mut u32, *mut u32) -> i32;
@@ -722,10 +679,6 @@ pub fn media_tick() -> bool {
     false
 }
 
-pub fn media_loaded() -> bool {
-    MEDIA.lock().map(|g| g.is_some()).unwrap_or(false)
-}
-
 /// Trim the process working set after the shell has been idle. Committed bytes
 /// are unchanged, but idle pages are returned to the OS, which is what the
 /// Task Manager "Memory" column reports for a long-running desktop app.
@@ -742,21 +695,15 @@ pub fn trim_working_set() -> bool {
     ok
 }
 
-pub fn media_version() -> Option<u32> {
-    let guard = MEDIA.lock().ok()?;
-    Some(unsafe { (guard.as_ref()?.0.version)() })
-}
-
-// ---------------------------------------------------------------------------
 // zenfile_plugins.dll - tiny, resident, descriptors only
-// ---------------------------------------------------------------------------
 
 pub struct PluginsApi {
     _lib: Library,
     pub register: unsafe extern "C" fn(*const u8, usize, i32, usize) -> i32,
     pub count: unsafe extern "C" fn() -> u32,
-    pub quota: unsafe extern "C" fn() -> usize,
-    pub unload_idle: unsafe extern "C" fn(u64) -> u32,
+    // ABI 门槛：必选符号，缺失即视为组件版本不符。
+    #[allow(dead_code)] pub quota: unsafe extern "C" fn() -> usize,
+    #[allow(dead_code)] pub unload_idle: unsafe extern "C" fn(u64) -> u32,
     pub probe: FnProbe,
     pub version: FnU32,
     // v3 扩展符号。可选解析：旧版 DLL 缺少这些符号时基础插件 ABI 仍可用。
@@ -764,7 +711,6 @@ pub struct PluginsApi {
     pub contributions: Option<unsafe extern "C" fn(*mut u8, usize) -> i32>,
     pub arc_set_sevenzip: Option<unsafe extern "C" fn(*const u8, usize) -> i32>,
     pub arc_caps: Option<unsafe extern "C" fn(*mut u8, usize) -> i32>,
-    pub arc_formats: Option<unsafe extern "C" fn(*mut u8, usize) -> i32>,
     pub arc_classify: Option<unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32>,
     pub arc_extract: Option<unsafe extern "C" fn(
         *const u8, usize, *const u8, usize, *const u8, usize, *mut u8, usize) -> i32>,
@@ -774,8 +720,6 @@ pub struct PluginsApi {
     pub arc_list: Option<unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32>,
     /// v4：「打开方式」下沉到 DLL 后的可选符号。
     pub ow_choices: Option<FnOwChoices>,
-    pub ow_browse: Option<FnOwBuf>,
-    pub ow_describe: Option<FnOwDescribe>,
     pub ow_launch: Option<FnOwLaunch>,
     /// v6：exe 真实图标（可选符号，旧组件缺失时回退内置彩色图标）。
     pub ow_icon: Option<FnOwIcon>,
@@ -842,14 +786,11 @@ unsafe fn load_plugins() -> Result<PluginsApi, String> {
         contributions: sym(&lib, b"zf_plugins_contributions_json").ok(),
         arc_set_sevenzip: sym(&lib, b"zf_archive_set_sevenzip").ok(),
         arc_caps: sym(&lib, b"zf_archive_capabilities_json").ok(),
-        arc_formats: sym(&lib, b"zf_archive_formats_json").ok(),
         arc_classify: sym(&lib, b"zf_archive_classify").ok(),
         arc_extract: sym(&lib, b"zf_archive_extract").ok(),
         arc_compress: sym(&lib, b"zf_archive_compress").ok(),
         arc_list: sym(&lib, b"zf_archive_list").ok(),
         ow_choices: sym(&lib, b"zf_openwith_choices").ok(),
-        ow_browse: sym(&lib, b"zf_openwith_browse").ok(),
-        ow_describe: sym(&lib, b"zf_openwith_describe").ok(),
         ow_launch: sym(&lib, b"zf_openwith_launch").ok(),
         ow_icon: sym(&lib, b"zf_openwith_icon").ok(),
         shell_status: sym(&lib, b"zf_shellint_status").ok(),
@@ -886,13 +827,7 @@ pub fn plugin_count() -> usize {
     plugins().map(|p| unsafe { (p.count)() } as usize).unwrap_or(0)
 }
 
-pub fn plugin_quota() -> usize {
-    plugins().map(|p| unsafe { (p.quota)() }).unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------------
 // 扩展点 / 压缩包：Rust 侧对 v3 C ABI 的安全封装
-// ---------------------------------------------------------------------------
 
 fn call_buf(f: Option<unsafe extern "C" fn(*mut u8, usize) -> i32>,
             cap: usize) -> Option<String> {
@@ -916,11 +851,9 @@ pub fn plugin_contributions_json() -> Option<String> {
     call_buf(plugins().and_then(|p| p.contributions), 1 << 16)
 }
 
-// ---------------------------------------------------------------------------
 // zenfile.index：全盘文件名索引
 //
 // 变长 JSON 一律走 ow_sized 的「-(所需字节数) 后扩容重试」契约。
-// ---------------------------------------------------------------------------
 
 /// 逐项下发一个索引插件设置；返回是否已被 DLL 接受。
 pub fn index_set(key: &str, value: &str) -> bool {
@@ -1029,9 +962,7 @@ pub fn index_available() -> bool {
     plugins().map(|p| p.idx_query.is_some() && p.idx_status.is_some()).unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------
 // zenfile.recovery：NTFS 已删除文件恢复插件
-// ---------------------------------------------------------------------------
 
 pub fn recovery_available() -> bool {
     plugins().map(|p| p.recovery_scan.is_some() && p.recovery_restore.is_some())
@@ -1080,10 +1011,6 @@ pub fn archive_set_sevenzip(path: &str) {
 
 pub fn archive_capabilities_json() -> Option<String> {
     call_buf(plugins().and_then(|p| p.arc_caps), 1 << 14)
-}
-
-pub fn archive_formats_json() -> Option<String> {
-    call_buf(plugins().and_then(|p| p.arc_formats), 1 << 18)
 }
 
 /// (0=非压缩包, 1=单卷, 2=分卷首卷, 3=分卷非首卷), 格式名
@@ -1152,10 +1079,8 @@ pub fn archive_list(src: &Path) -> Option<String> {
 }
 
 
-// ---------------------------------------------------------------------------
 // 「打开方式」动态调用层。逻辑与 Win32 代码都在 zenfile_plugins.dll 里，
 // 主程序只保留 JSON 解析和数据结构。
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct OpenWithChoice {
@@ -1213,22 +1138,6 @@ pub fn openwith_choices(path: &Path) -> Vec<OpenWithChoice> {
         Some(json) => ow_parse_list(&json),
         None => Vec::new(),
     }
-}
-
-pub fn openwith_browse() -> Option<OpenWithChoice> {
-    let f = plugins()?.ow_browse?;
-    let json = ow_sized(|p, c| unsafe { f(p, c) })?;
-    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
-    ow_parse_one(&v)
-}
-
-pub fn openwith_describe(exe: &Path) -> Option<OpenWithChoice> {
-    let f = plugins()?.ow_describe?;
-    let s = exe.to_string_lossy();
-    let b = s.as_bytes();
-    let json = ow_sized(|p, c| unsafe { f(b.as_ptr(), b.len(), p, c) })?;
-    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
-    ow_parse_one(&v)
 }
 
 /// exe 的真实应用图标，返回 (宽, 高, RGBA)。DLL 缺符号或提取失败时返回 None，
@@ -1321,15 +1230,20 @@ mod openwith_abi_tests {
 }
 
 
-// ---------------------------------------------------------------------------
 // HKCU Shell 接管：开关状态、扩展名与图标范围都经 DLL 落到注册表。
-// ---------------------------------------------------------------------------
 
 pub const SHELL_FOLDER: u32 = 1 << 0;
+// ABI 位布局：与 zf-plugins 的 shell_integration 共用，缺一不可。
 pub const SHELL_THISPC: u32 = 1 << 1;
 pub const SHELL_LIBRARY: u32 = 1 << 2;
 pub const SHELL_ARCHIVE: u32 = 1 << 3;
 pub const SHELL_PICKER: u32 = 1 << 4;
+/// 接管桌面 / 资源管理器回收站的默认打开动作。
+pub const SHELL_RECYCLE: u32 = 1 << 5;
+/// 接管 Win+E：由常驻代理的低级键盘钩子拦截，改为打开 / 唤醒 ZenFile。
+pub const SHELL_WIN_E: u32 = 1 << 6;
+/// 接管「打开文件夹 / 在磁盘中显示」：动词指向 ZenFile，并配合注入生效。
+pub const SHELL_OPEN_FOLDER: u32 = 1 << 7;
 
 /// 「接管文件夹打开」的三条实现路径，与设置页下拉一一对应。
 /// 编码进 mask 的第 8-9 位，插件侧用 `folder_mode()` 解出。
@@ -1337,6 +1251,7 @@ pub const FOLDER_MODE_SHIFT: u32 = 8;
 pub const FOLDER_MODE_MASK: u32 = 0b11 << FOLDER_MODE_SHIFT;
 
 /// 从 mask 解出文件夹接管方式。bit0 未开 = 关闭。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn folder_mode(mask: u32) -> u8 {
     if mask & SHELL_FOLDER == 0 { return 0; }
     match (mask & FOLDER_MODE_MASK) >> FOLDER_MODE_SHIFT {
@@ -1464,11 +1379,9 @@ mod shell_abi_tests {
 }
 
 
-// ---------------------------------------------------------------------------
 // 内置文档阅读器：编码与 Markdown 结构都由 zenfile_plugins.dll 提供。
 // 这些符号全是可选的 —— 插件被禁用/卸载或组件版本旧时，返回空值，
 // 宿主会自动回退到「用系统默认程序打开」。
-// ---------------------------------------------------------------------------
 
 fn reader_buf(f: impl Fn(*mut u8, usize) -> i32) -> Option<String> {
     // 阅读器上限 4 MiB，但 JSON 转义最多可把内容放大约 6 倍（换行/引号/

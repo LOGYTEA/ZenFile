@@ -6,7 +6,7 @@
 //!   directory never produces a frame-time spike.
 //! * `collect::<Vec<_>>()` over a directory is deliberately absent.
 
-use crate::model::{drive_entry, Entry, MAX_ENTRIES};
+use crate::model::{Entry, MAX_ENTRIES};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -238,10 +238,6 @@ pub fn dir_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((m.len(), t))
 }
 
-/// Drive letter convenience for the "This PC" virtual folder icon.
-#[allow(dead_code)]
-pub fn drive_letter_entry(letter: char) -> Entry { drive_entry(letter) }
-
 #[cfg(test)]
 mod hidden_filter_tests {
     use super::keep_entry;
@@ -269,7 +265,6 @@ mod hidden_filter_tests {
         assert!(!keep_entry(false, false, HIDDEN | SYSTEM | ARCHIVE));
         assert!(!keep_entry(true, false, HIDDEN | SYSTEM | ARCHIVE));
         assert!(keep_entry(false, true, HIDDEN | SYSTEM | ARCHIVE));
-        // 只带 SYSTEM 不带 HIDDEN 的条目同样归「受保护」开关。
         assert!(!keep_entry(false, false, SYSTEM | ARCHIVE));
         assert!(keep_entry(false, true, SYSTEM | ARCHIVE));
     }

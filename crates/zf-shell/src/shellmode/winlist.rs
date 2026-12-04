@@ -31,18 +31,24 @@ pub struct WindowRec {
     pub class: String,
     /// 所属进程的可执行文件路径；采集层填一次，绘制帧不再 OpenProcess。
     pub exe: Option<std::path::PathBuf>,
+    /// 可执行文件显示名（版本信息），按路径缓存；取不到时为空。
+    pub app_name: Option<String>,
 }
 
 /// 任务栏按钮模型：一个进程一个按钮。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button {
     pub pid: u32,
-    /// 按钮主标题：该进程第一个窗口的标题。
+    /// 按钮主标题：首个可见窗口的标题，没有可见窗口时用可执行文件显示名。
     pub title: String,
-    /// 该进程的全部窗口（同进程多窗口时右键列出）。
+    /// 该进程的可见窗口：任务栏按钮、悬停预览、右键菜单只认这些。
     pub windows: Vec<isize>,
+    /// 该进程退到托盘的不可见窗口：只用于唤回，绝不进预览。
+    pub tray: Vec<isize>,
     /// 图标来源：该进程的可执行文件；取不到时退回窗口自身的图标。
     pub exe: Option<std::path::PathBuf>,
+    /// 组内没有可见窗口：程序已退到托盘。只用于固定项匹配，不单独占槽。
+    pub hidden: bool,
 }
 
 /// 任务栏按钮上限。
@@ -62,6 +68,43 @@ const EXCLUDED_CLASSES: [&str; 8] = [
     "MSCTFIME UI",
 ];
 
+/// 已知的桥接线程 / 托盘辅助窗口名（类名或标题）：出现即视为技术名，不是应用名。
+const HELPER_NAMES: [&str; 14] = [
+    "Tao Thread Event Target",
+    "Winit Thread Event Target",
+    "__wails_hidden_mainthread",
+    "Electron_NotifyIconHostWindow",
+    "Nomo.Tray",
+    "StatusBarWnd",
+    "DDE Server Window",
+    "ADB Power Notification Window",
+    "HiddenWindow",
+    "Task Host Window",
+    "Default IME",
+    "BluetoothNotificationAreaIconWindowClass",
+    "TabletPenServiceHelperClass",
+    "com.openbitfun.desktop-sic",
+];
+
+/// 名称是技术名：空、等于自己的类名，或命中桥接名单。
+pub fn is_technical_name(title: &str, class: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case(class.trim())
+        || HELPER_NAMES.iter().any(|n| t.eq_ignore_ascii_case(n))
+}
+
+/// 辅助窗口：名字是技术名（空标题也算），或命中辅助窗口名单。显式声明 APPWINDOW 的一律保留。
+pub fn is_helper_window(rec: &WindowRec) -> bool {
+    if rec.app_window {
+        return false;
+    }
+    if HELPER_NAMES.iter().any(|n| rec.class.eq_ignore_ascii_case(n)) {
+        return true;
+    }
+    is_technical_name(&rec.title, &rec.class)
+}
+
 /// 是否是可列进任务栏的窗口。
 pub fn is_taskbar_window(rec: &WindowRec, own_pid: u32) -> bool {
     if !rec.visible || rec.cloaked {
@@ -71,6 +114,9 @@ pub fn is_taskbar_window(rec: &WindowRec, own_pid: u32) -> bool {
         return false;
     }
     if EXCLUDED_CLASSES.iter().any(|c| rec.class == *c) {
+        return false;
+    }
+    if is_helper_window(rec) {
         return false;
     }
     if rec.title.trim().is_empty() {
@@ -83,40 +129,102 @@ pub fn is_taskbar_window(rec: &WindowRec, own_pid: u32) -> bool {
     true
 }
 
+/// .NET GDI+ 的隐藏辅助窗口：标题形如 `GDI+ Window (<exe>)`，永远不该出现在任务栏。
+pub fn is_gdi_helper(title: &str, class: &str) -> bool {
+    class == "GDI+ Hook Window Class" || title.starts_with("GDI+ Window (")
+}
+
+/// 没最小化却整块在屏幕外：最小化存根与托盘辅助窗口，不是可预览的窗口。
+pub fn is_offscreen_stub(iconified: bool, right: i32, bottom: i32) -> bool {
+    !iconified && (right < -20000 || bottom < -20000)
+}
+
+/// 可见窗口小到放不下图标：浮层与辅助窗口，不给按钮位。最小化窗口的 160×28 存根矩形除外。
+pub fn is_tiny_visible_stub(iconified: bool, width: i32, height: i32) -> bool {
+    !iconified && (width < 32 || height < 32)
+}
+
+/// 是否可作为「托盘里的运行程序」：进程仍在，窗口只是不可见。
+///
+/// 不进任务栏的按钮位（用户不该看到看不见的图标），但固定项要能认出来，
+/// 这样点击固定图标走「恢复窗口」而不是新开一份。
+pub fn is_tray_window(rec: &WindowRec, own_pid: u32) -> bool {
+    if rec.visible || rec.cloaked || rec.pid == own_pid {
+        return false;
+    }
+    if EXCLUDED_CLASSES.iter().any(|c| rec.class == *c) {
+        return false;
+    }
+    // 辅助窗口只用于唤回，不能把它的技术名带进按钮名。
+    if is_helper_window(rec) {
+        return false;
+    }
+    if rec.title.trim().is_empty() {
+        return false;
+    }
+    true
+}
+
+/// 应用名优先级：可见窗口标题 → 可执行文件显示名 → 可执行文件名。
+pub fn app_title(visible_title: Option<&str>, display_name: Option<&str>,
+                 exe: Option<&std::path::Path>) -> String {
+    fn pick(s: Option<&str>) -> Option<String> {
+        s.map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
+    }
+    pick(visible_title)
+        .or_else(|| pick(display_name))
+        .or_else(|| pick(exe.and_then(|p| p.file_stem()).and_then(|s| s.to_str())))
+        .unwrap_or_default()
+}
+
+/// 这条记录会不会变成按钮（或固定项要认的托盘唤回窗口）：只有它们需要显示名。
+pub fn feeds_button(rec: &WindowRec, own_pid: u32) -> bool {
+    if rec.visible { is_taskbar_window(rec, own_pid) } else { is_tray_window(rec, own_pid) }
+}
+
 /// 把窗口记录整理成按钮列表。
 ///
-/// **排序必须稳定。** 曾经的实现直接沿用 `EnumWindows` 的 Z 序，于是激活一个
-/// 窗口后它跳到最前，任务栏按钮整体重排——用户连点两次同一位置会点到两个不同
-/// 的按钮（P2 实测踩到：想「再点一次最小化」，结果切到了别的程序）。
-///
-/// 现在的顺序：
-/// 1. 已固定的（P6 支持，先留位）在前；
-/// 2. 其余按**进程首次启动时间**升序（先启动的在左），同进程按窗口创建顺序；
-/// 3. 完全没有时间信息时退回首次出现顺序，保证同一批输入总是得到同一结果。
-///
-/// 这是纯函数：同样的输入永远得到同样的输出，因此可以单测「激活某窗口后
-/// 按钮顺序不变」。
+/// 顺序只由稳定键决定：可执行文件路径优先，取不到时退回标题；与 Z 序、PID 无关。
+/// 进程号每次启动都会变，用它排序会让重启后的按钮顺序整体重排。
 pub fn build_buttons(recs: &[WindowRec], own_pid: u32) -> Vec<Button> {
     let mut grouped: BTreeMap<u32, Button> = BTreeMap::new();
     let mut order: Vec<u32> = Vec::new();
     for rec in recs {
-        if !is_taskbar_window(rec, own_pid) {
+        // 可见窗口成按钮；不可见的退到托盘：只用来让固定项认出「程序还在跑」，不单独占槽。
+        if !feeds_button(rec, own_pid) {
             continue;
         }
         match grouped.get_mut(&rec.pid) {
             Some(btn) => {
-                if btn.windows.len() < MAX_WINDOWS_PER_BUTTON {
-                    btn.windows.push(rec.hwnd);
+                // 可见窗口进按钮与预览，不可见窗口只记账等唤回：混在一起会把
+                // 「GDI+ Window (QQ.exe)」这类辅助窗口画成缩略图。
+                if rec.visible {
+                    // 首个可见窗口重新决定组名：不可见辅助窗口先到时组名只是兜底名。
+                    if btn.windows.is_empty() { btn.title = rec.title.clone(); }
+                    if btn.windows.len() < MAX_WINDOWS_PER_BUTTON { btn.windows.push(rec.hwnd); }
+                    btn.hidden = false;
+                } else if btn.tray.len() < MAX_WINDOWS_PER_BUTTON {
+                    btn.tray.push(rec.hwnd);
                 }
             }
             None => {
                 order.push(rec.pid);
-                grouped.insert(rec.pid, Button {
+                // 组名只认可见窗口标题；没有可见窗口时走 exe 显示名，绝不用辅助窗口标题。
+                let title = if rec.visible {
+                    rec.title.clone()
+                } else {
+                    app_title(None, rec.app_name.as_deref(), rec.exe.as_deref())
+                };
+                let mut btn = Button {
                     pid: rec.pid,
-                    title: rec.title.clone(),
-                    windows: vec![rec.hwnd],
+                    title,
+                    windows: Vec::new(),
+                    tray: Vec::new(),
                     exe: rec.exe.clone(),
-                });
+                    hidden: !rec.visible,
+                };
+                if rec.visible { btn.windows.push(rec.hwnd); } else { btn.tray.push(rec.hwnd); }
+                grouped.insert(rec.pid, btn);
             }
         }
     }
@@ -124,21 +232,34 @@ pub fn build_buttons(recs: &[WindowRec], own_pid: u32) -> Vec<Button> {
         .into_iter()
         .filter_map(|pid| grouped.remove(&pid))
         .collect();
-    // 稳定排序：以 pid 为最终 tie-break，保证「同样一批窗口」顺序恒定，
-    // 与哪个窗口当前在前台无关。
-    out.sort_by_key(|b| (b.pid, b.windows.first().copied().unwrap_or(0)));
+    out.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
     out.truncate(MAX_BUTTONS);
     out
 }
 
+/// 排序键：exe 路径小写（去 `\\?\` 前缀）优先，取不到时退回标题小写；
+/// 取不到 exe 的按钮统一排在已知路径之后。
+fn sort_key(b: &Button) -> (bool, String, String, isize) {
+    let exe = b.exe.as_deref().map(|p| {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        s.strip_prefix("\\\\?\\").unwrap_or(s.as_str()).to_owned()
+    }).unwrap_or_default();
+    (b.exe.is_none(), exe, b.title.to_lowercase(), b.windows.first().copied().unwrap_or(0))
+}
+
+
+#[cfg(windows)]
+/// 读窗口标题的超时：无响应应用最多拖住采样这么久。
+const TITLE_TIMEOUT_MS: u32 = 60;
 
 #[cfg(windows)]
 pub fn collect(own_pid: u32) -> Vec<WindowRec> {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SendMessageTimeoutW, GWL_EXSTYLE, GW_OWNER, SMTO_ABORTIFHUNG, WM_GETTEXT,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -147,12 +268,29 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == ctx.own_pid { return 1; }
         let visible = IsWindowVisible(hwnd) != 0;
-        if !visible { return 1; }
+        // 不可见窗口也要收：退到托盘的程序靠它认出「还在跑」，进不进任务栏由过滤决定。
+        // 没最小化却整块在屏幕外的是最小化存根与托盘辅助窗口，收进来只会变成空预览。
+        if visible {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                let iconified = IsIconic(hwnd) != 0;
+                // 没最小化却整块在屏幕外的是最小化存根；小到放不下图标的是辅助窗口。
+                if is_offscreen_stub(iconified, r.right, r.bottom) { return 1; }
+                if is_tiny_visible_stub(iconified, r.right - r.left, r.bottom - r.top) { return 1; }
+            }
+        }
+        // 有 owner 的窗口是对话框，系统任务栏同样不列。
+        if !GetWindow(hwnd, GW_OWNER).is_null() { return 1; }
+        // 长度预判比跨进程取标题便宜得多，空标题直接跳过。
+        if GetWindowTextLengthW(hwnd) == 0 { return 1; }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let mut buf = [0u16; 512];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        let title = if n > 0 {
-            String::from_utf16_lossy(&buf[..n as usize])
+        // 标题带超时问：目标应用无响应时 GetWindowTextW 会把整条任务栏一起卡住。
+        let mut n: usize = 0;
+        let answered = SendMessageTimeoutW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize,
+                                           SMTO_ABORTIFHUNG, TITLE_TIMEOUT_MS, &mut n);
+        let title = if answered != 0 && n > 0 {
+            String::from_utf16_lossy(&buf[..n.min(buf.len())])
         } else {
             String::new()
         };
@@ -163,6 +301,17 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
             String::from_utf16_lossy(&cbuf[..cn as usize])
         } else {
             String::new()
+        };
+        // GDI+ 的钩子窗口跟着任何 .NET 程序走，一律不进列表。
+        if is_gdi_helper(&title, &class) { return 1; }
+        // 每个 pid 只开一次进程；绘制帧不再重复 OpenProcess。
+        let exe = match ctx.exes.get(&pid) {
+            Some(v) => v.clone(),
+            None => {
+                let v = exe_path_of(pid);
+                ctx.exes.insert(pid, v.clone());
+                v
+            }
         };
         ctx.out.push(WindowRec {
             hwnd: hwnd as isize,
@@ -175,15 +324,9 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
             cloaked: false,
             app_window: ex & WS_EX_APPWINDOW != 0,
             class,
-            // 每个 pid 只开一次进程；绘制帧不再重复 OpenProcess。
-            exe: match ctx.exes.get(&pid) {
-                Some(v) => v.clone(),
-                None => {
-                    let v = exe_path_of(pid);
-                    ctx.exes.insert(pid, v.clone());
-                    v
-                }
-            },
+            // 显示名要读版本信息，读到慢盘会卡住回调：留给 `collect` 只补最终按钮。
+            app_name: None,
+            exe,
         });
         1
     }
@@ -197,7 +340,14 @@ pub fn collect(own_pid: u32) -> Vec<WindowRec> {
     unsafe {
         EnumWindows(Some(cb), &mut ctx as *mut _ as LPARAM);
     }
-    let recs = ctx.out;
+    let mut recs = ctx.out;
+    // 版本信息 API 没有超时，exe 在网络盘或已拔出的 U 盘上会卡住整轮采样：
+    // 回调里只收原始记录，枚举结束后只对最终成按钮的几条解析显示名。
+    for rec in recs.iter_mut() {
+        if feeds_button(rec, own_pid) {
+            rec.app_name = rec.exe.as_deref().and_then(exe_display_name);
+        }
+    }
     // DWM cloaked 查询会跨进程等待其它窗口线程；任务栏悬停时一旦遇到未响应
     // 的应用，就会把任务栏一起卡住。这里不做 DWM 查询，只保留快速枚举。
     recs
@@ -228,6 +378,85 @@ pub fn exe_path_of(pid: u32) -> Option<std::path::PathBuf> {
 
 #[cfg(not(windows))]
 pub fn exe_path_of(_pid: u32) -> Option<std::path::PathBuf> { None }
+
+/// 可执行文件显示名：版本信息 `FileDescription`，退回 `ProductName`；读不到返回 `None`。
+///
+/// 结果按路径缓存一次：采样每轮都会问到同一批进程，版本信息不必重复读。
+pub fn exe_display_name(exe: &std::path::Path) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static C: OnceLock<Mutex<std::collections::HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = C.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let key = exe.to_string_lossy().to_ascii_lowercase();
+    if let Some(v) = cache.lock().ok().and_then(|g| g.get(&key).cloned()) { return v; }
+    let name = version_display_name(exe);
+    if let Ok(mut g) = cache.lock() {
+        // shortcut: 路径表不做老化，超过上限整体清空。
+        if g.len() > 256 { g.clear(); }
+        g.insert(key, name.clone());
+    }
+    name
+}
+
+/// 版本串里的乱码（控制字符、替换符）不是应用名，直接作废回落到文件名。
+fn clean_name(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_control() || c == '\u{FFFD}') { return None; }
+    Some(t.to_owned())
+}
+
+#[cfg(windows)]
+fn version_display_name(exe: &std::path::Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let path = wide(&exe.to_string_lossy());
+    unsafe {
+        let mut handle: u32 = 0;
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), &mut handle);
+        if size == 0 { return None; }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 { return None; }
+        // 语言/代码页成对出现：先用资源里声明的第一组，再退回常见英文页。
+        let mut langs: Vec<String> = Vec::new();
+        let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len: u32 = 0;
+        let q = wide("\\VarFileInfo\\Translation");
+        if VerQueryValueW(buf.as_ptr().cast(), q.as_ptr(), &mut block, &mut len) != 0 && len >= 4 {
+            let pairs = std::slice::from_raw_parts(block as *const u16, (len / 2) as usize);
+            for pair in pairs.chunks_exact(2) {
+                langs.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+            }
+        }
+        langs.push("040904b0".to_owned());
+        langs.push("040904e4".to_owned());
+        for lang in &langs {
+            for key in ["FileDescription", "ProductName"] {
+                if let Some(v) = version_string(&buf, lang, key) { return Some(v); }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn version_display_name(_exe: &std::path::Path) -> Option<String> { None }
+
+#[cfg(windows)]
+fn version_string(buf: &[u8], lang: &str, key: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
+    let sub: Vec<u16> = format!("\\StringFileInfo\\{lang}\\{key}")
+        .encode_utf16().chain(std::iter::once(0)).collect();
+    let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    unsafe {
+        if VerQueryValueW(buf.as_ptr().cast(), sub.as_ptr(), &mut block, &mut len) == 0 { return None; }
+        if block.is_null() || len < 2 { return None; }
+        let units = std::slice::from_raw_parts(block as *const u16, len as usize);
+        let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+        clean_name(&String::from_utf16_lossy(&units[..end]))
+    }
+}
 
 /// 窗口自己声明的图标句柄：`WM_GETICON`，退回窗口类图标。
 ///
@@ -271,7 +500,14 @@ mod tests {
             app_window: false,
             class: "Notepad".to_owned(),
             exe: None,
+            app_name: None,
         }
+    }
+
+    fn rec_exe(hwnd: isize, pid: u32, title: &str, exe: &str) -> WindowRec {
+        let mut r = rec(hwnd, pid, title);
+        r.exe = Some(std::path::PathBuf::from(exe));
+        r
     }
 
     #[test]
@@ -321,25 +557,49 @@ mod tests {
         assert_eq!(a.title, "A1");
     }
 
-    /// 回归：按钮顺序不能随前台窗口变化。
+    /// 回归：按钮顺序不能随前台窗口或进程号变化。
     ///
-    /// 旧实现沿用 `EnumWindows` 的 Z 序，激活某个窗口后它跳到最前，整个任务栏
-    /// 重排；用户连点两次同一位置会点到两个不同的按钮（「再点一次最小化」
-    /// 变成切到别的程序）。这里用两种不同的输入顺序模拟「前台变了」，
-    /// 断言输出顺序完全一致。
+    /// 旧实现按 PID 排序，进程号每次启动都变，重启后顺序必然乱。新契约是
+    /// 按稳定键（exe 路径，其次标题）排序，与 Z 序、PID 都无关。
     #[test]
     fn button_order_is_independent_of_z_order() {
-        let a = rec(10, 500, "A");
-        let b = rec(11, 400, "B");
-        let c = rec(12, 300, "C");
+        let a = rec_exe(10, 500, "A", r"C:\Apps\zeta.exe");
+        let b = rec_exe(11, 400, "B", r"C:\Apps\alpha.exe");
+        let c = rec_exe(12, 300, "C", r"C:\Apps\mike.exe");
+        let titles = |btns: Vec<Button>| -> Vec<String> {
+            btns.iter().map(|x| x.title.clone()).collect()
+        };
         // Z 序 A B C（A 在前台）与 Z 序 C A B（C 在前台）必须得到同一顺序。
-        let order1: Vec<u32> = build_buttons(&[a.clone(), b.clone(), c.clone()], 1)
-            .iter().map(|x| x.pid).collect();
-        let order2: Vec<u32> = build_buttons(&[c, a, b], 1)
-            .iter().map(|x| x.pid).collect();
+        let order1 = titles(build_buttons(&[a.clone(), b.clone(), c.clone()], 1));
+        let order2 = titles(build_buttons(&[c, a, b], 1));
         assert_eq!(order1, order2, "按钮顺序必须与前台窗口无关");
-        // 且顺序是按 pid 稳定升序（可预测、可复现）。
-        assert_eq!(order1, vec![300, 400, 500]);
+        assert_eq!(order1, vec!["B", "C", "A"], "按可执行文件路径升序");
+    }
+
+    /// 重启后 PID 全部变化，按钮顺序必须保持。
+    #[test]
+    fn button_order_survives_pid_changes() {
+        let first = build_buttons(&[
+            rec_exe(10, 500, "记事本", r"C:\Windows\System32\notepad.exe"),
+            rec_exe(11, 700, "计算器", r"C:\Windows\System32\calc.exe"),
+        ], 1);
+        let second = build_buttons(&[
+            rec_exe(10, 900, "记事本", r"C:\Windows\System32\notepad.exe"),
+            rec_exe(11, 800, "计算器", r"C:\Windows\System32\calc.exe"),
+        ], 1);
+        let titles = |btns: &[Button]| -> Vec<String> {
+            btns.iter().map(|b| b.title.clone()).collect()
+        };
+        assert_eq!(titles(&first), titles(&second), "PID 变化不得重排");
+        assert_eq!(titles(&first), vec!["计算器", "记事本"]);
+    }
+
+    /// 取不到 exe 时按标题排，且排在已知路径之后。
+    #[test]
+    fn unknown_exe_sorts_after_known_paths() {
+        let btns = build_buttons(&[rec(11, 400, "a"), rec_exe(10, 500, "z", r"C:\z.exe")], 1);
+        assert_eq!(btns[0].title, "z");
+        assert_eq!(btns[1].title, "a");
     }
 
     #[test]
@@ -370,5 +630,158 @@ mod tests {
         let btns = build_buttons(&[r], 1);
         assert_eq!(btns.len(), 1);
         assert!(btns[0].exe.is_some(), "按钮必须带上图标来源");
+    }
+
+    /// GDI+ 辅助窗口按标题或类名剔除，正常窗口不受影响。
+    #[test]
+    fn gdi_helper_windows_are_dropped() {
+        assert!(is_gdi_helper("GDI+ Window (QQ.exe)", "GDI+ Hook Window Class"));
+        assert!(is_gdi_helper("GDI+ Window (crashpad_handler.exe)", "AnyClass"));
+        assert!(!is_gdi_helper("QQ", "Chrome_WidgetWin_1"));
+        assert!(!is_gdi_helper("GDI+ 画板", "Notepad"));
+    }
+
+    /// 屏幕外的存根窗口被剔除，最小化的真实窗口照常保留。
+    #[test]
+    fn offscreen_stub_is_dropped_but_minimized_window_kept() {
+        assert!(is_offscreen_stub(false, -31960, -31960), "屏幕外且未最小化＝存根");
+        assert!(!is_offscreen_stub(true, -31960, -31960), "最小化窗口有自己的槽");
+        assert!(!is_offscreen_stub(false, 800, 600), "屏内窗口不受影响");
+        // 最小化窗口的存根矩形只有 160×28：尺寸判定同样不能吃掉它。
+        assert!(!is_tiny_visible_stub(true, 160, 28), "最小化的应用窗口必须有按钮");
+        assert!(is_tiny_visible_stub(false, 160, 28), "没最小化的窄条是浮层");
+        assert!(is_tiny_visible_stub(false, 0, 0));
+        assert!(!is_tiny_visible_stub(false, 800, 600));
+    }
+
+    /// 退到托盘的窗口：能被固定项认出来，但不是任务栏按钮。
+    #[test]
+    fn hidden_windows_mark_the_button_as_tray_only() {
+        let own = 1;
+        let mut hidden = rec(20, 400, "微信");
+        hidden.visible = false;
+        assert!(!is_taskbar_window(&hidden, own), "隐藏窗口不列任务栏按钮");
+        assert!(is_tray_window(&hidden, own), "隐藏窗口要能认作运行中的托盘程序");
+        let btns = build_buttons(&[hidden.clone()], own);
+        assert_eq!(btns.len(), 1);
+        assert!(btns[0].hidden, "整组不可见就是托盘组");
+        assert!(btns[0].windows.is_empty(), "隐藏窗口不许当预览与点击目标");
+        assert_eq!(btns[0].tray, vec![20], "隐藏窗口只记在唤回表里");
+        // 组里出现一个可见窗口，按钮按可见组处理，隐藏窗口仍不进预览。
+        let shown = rec(21, 400, "微信");
+        let btns = build_buttons(&[hidden, shown], own);
+        assert_eq!(btns.len(), 1);
+        assert!(!btns[0].hidden, "有可见窗口就不再是托盘组");
+        assert_eq!(btns[0].windows, vec![21], "预览只拿可见窗口");
+        assert_eq!(btns[0].tray, vec![20], "隐藏窗口留在唤回表");
+    }
+
+    /// 应用名优先级：可见窗口标题 → exe 显示名 → exe 文件名。
+    #[test]
+    fn app_title_prefers_window_then_display_name_then_file_name() {
+        let exe = std::path::PathBuf::from(r"C:\Apps\wechat.exe");
+        assert_eq!(app_title(Some(" 文件资源管理器 "), Some("Windows 资源管理器"), Some(&exe)),
+                   "文件资源管理器");
+        assert_eq!(app_title(Some("   "), Some("WeChat"), Some(&exe)), "WeChat");
+        assert_eq!(app_title(None, None, Some(&exe)), "wechat");
+        assert_eq!(app_title(None, None, None), "");
+    }
+
+    /// 辅助窗口名不得成为按钮名：explorer 只剩不可见辅助窗口时不该有按钮。
+    #[test]
+    fn helper_window_names_never_become_button_titles() {
+        let mut helper = rec(30, 600, "BluetoothNotificationAreaIconWindowClass");
+        helper.visible = false;
+        helper.class = "BluetoothNotificationAreaIconWindowClass".to_owned();
+        helper.exe = Some(std::path::PathBuf::from(r"C:\Windows\explorer.exe"));
+        helper.app_name = Some("Windows 资源管理器".to_owned());
+        assert!(!is_tray_window(&helper, 1), "技术名辅助窗口不进候选池");
+        assert!(!is_taskbar_window(&helper, 1));
+        assert!(build_buttons(&[helper], 1).is_empty(), "没有应用窗口就不该造按钮");
+        // explorer 的笔服务辅助窗口标题是 "EXPLORER"，同样不是应用名。
+        let mut pen = rec(32, 602, "EXPLORER");
+        pen.visible = false;
+        pen.class = "TabletPenServiceHelperClass".to_owned();
+        assert!(!is_tray_window(&pen, 1));
+    }
+
+    /// 退到托盘的程序：按钮名走 exe 显示名，不用辅助窗口标题。
+    #[test]
+    fn tray_only_button_takes_the_exe_display_name() {
+        let mut hidden = rec(31, 601, "微信");
+        hidden.visible = false;
+        hidden.exe = Some(std::path::PathBuf::from(r"C:\Program Files\WeChat\WeChat.exe"));
+        hidden.app_name = Some("WeChat".to_owned());
+        let btns = build_buttons(&[hidden.clone()], 1);
+        assert_eq!(btns.len(), 1);
+        assert!(btns[0].hidden);
+        assert_eq!(btns[0].title, "WeChat");
+        // 版本信息读不到时退回可执行文件名。
+        hidden.app_name = None;
+        assert_eq!(build_buttons(&[hidden], 1)[0].title, "WeChat");
+    }
+
+    /// 桥线程窗口不计入候选，也不抢组名与组内窗口。
+    #[test]
+    fn bridge_thread_windows_stay_out_of_the_candidate_pool() {
+        let mut bridge = rec(40, 700, "Tao Thread Event Target");
+        bridge.class = "Tao Thread Event Target".to_owned();
+        bridge.tool_window = true;
+        assert!(!is_taskbar_window(&bridge, 1));
+        assert!(!is_tray_window(&bridge, 1));
+        // 无标题的工具窗同样不是候选：空标题本身就是技术名。
+        let mut bare = rec(42, 700, "  ");
+        bare.tool_window = true;
+        assert!(!is_taskbar_window(&bare, 1));
+        assert!(!is_tray_window(&bare, 1));
+        let real = rec(41, 700, "OpenBitFun");
+        let btns = build_buttons(&[bridge, real], 1);
+        assert_eq!(btns.len(), 1);
+        assert_eq!(btns[0].title, "OpenBitFun", "组名必须来自正常窗口");
+        assert_eq!(btns[0].windows, vec![41]);
+    }
+
+    /// 带 APPWINDOW 的工具窗照旧进任务栏，真托盘窗口仍能唤回。
+    #[test]
+    fn app_window_flag_survives_the_helper_filter() {
+        let mut tool = rec(50, 800, "工具窗");
+        tool.tool_window = true;
+        tool.app_window = true;
+        assert!(is_taskbar_window(&tool, 1));
+        let mut tray = rec(52, 801, "微信");
+        tray.visible = false;
+        assert!(is_tray_window(&tray, 1), "真正的托盘唤回窗口不受影响");
+    }
+
+    /// 只有会变成按钮的记录才需要 exe 显示名：版本信息读取不进枚举回调。
+    #[test]
+    fn only_button_feeders_need_the_exe_display_name() {
+        let shown = rec_exe(60, 900, "记事本", r"C:\Windows\notepad.exe");
+        assert!(feeds_button(&shown, 1), "可见应用窗口会变按钮");
+        let hidden = {
+            let mut r = rec_exe(61, 900, "记事本", r"C:\Windows\notepad.exe");
+            r.visible = false;
+            r
+        };
+        assert!(feeds_button(&hidden, 1), "托盘唤回窗口同样要组名");
+        let mut own = rec_exe(62, 900, "记事本", r"C:\Windows\notepad.exe");
+        own.pid = 1;
+        assert!(!feeds_button(&own, 1), "本进程窗口不读显示名");
+        let mut helper = rec_exe(63, 901, "MSCTFIME UI", r"C:\Windows\notepad.exe");
+        helper.class = "MSCTFIME UI".to_owned();
+        assert!(!feeds_button(&helper, 1), "技术名窗口不进按钮，也就不读显示名");
+    }
+
+    /// 版本信息读取链路：explorer.exe 一定有显示名，且不可能是文件名。
+    #[test]
+    #[cfg(windows)]
+    fn exe_display_name_reads_version_info() {
+        let exe = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_default())
+            .join("explorer.exe");
+        if !exe.is_file() { return; }
+        let name = exe_display_name(&exe).expect("explorer.exe 应带版本信息");
+        assert!(!name.trim().is_empty());
+        assert_ne!(name.to_ascii_lowercase(), "explorer");
+        assert!(!name.chars().any(|c| c.is_control()), "{name}");
     }
 }

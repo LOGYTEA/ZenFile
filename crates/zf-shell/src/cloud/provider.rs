@@ -26,11 +26,20 @@ pub struct RemoteDir {
     pub path: String,
 }
 
+/// 登录输入。真实 provider 尚未接入，字段当前只由 mock 实现读取。
 #[derive(Clone)]
 pub enum AuthInput {
-    Password { account: String, password: String },
-    Sms { account: String, code: String },
-    Cookie { cookie: String },
+    Password {
+        #[allow(dead_code)] account: String,
+        #[allow(dead_code)] password: String,
+    },
+    Sms {
+        #[allow(dead_code)] account: String,
+        #[allow(dead_code)] code: String,
+    },
+    Cookie {
+        #[allow(dead_code)] cookie: String,
+    },
 }
 
 #[derive(Clone)]
@@ -51,6 +60,9 @@ pub struct DownloadTarget {
 }
 
 pub trait Provider: Send + Sync {
+    /// Provider key as registered in `CloudManager::providers`; part of the
+    /// provider contract, consumed by diagnostics rather than the list path.
+    #[allow(dead_code)]
     fn id(&self) -> &str;
     fn login(&self, method: AuthMethod, input: &AuthInput) -> Result<Session, CloudError>;
     fn list(&self, session: &Session, dir: &RemoteDir) -> Result<Vec<RemoteEntry>, CloudError>;
@@ -117,6 +129,7 @@ impl CloudManager {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn descriptor(&self, id: &str) -> Option<&'static ProviderDescriptor> {
         PROVIDERS.iter().find(|descriptor| descriptor.id == id)
     }

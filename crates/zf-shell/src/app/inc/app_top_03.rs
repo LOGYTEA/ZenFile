@@ -291,7 +291,9 @@ pub struct IndexPaneStats {
     pub children: std::sync::Arc<HashMap<String, IndexChild>>,
     /// 表里没有这个名字时的状态：1 = 索引中（扫光），2 = 未收录。
     pub missing_state: u8,
-    /// 该目录的条目被插件截断（只影响提示，不影响画法）。
+    /// 该目录的条目被插件截断（只影响提示，不影响画法）。状态栏说明由
+    /// `IndexDirStats::truncated` 直接读，这一份按栏位的副本暂无消费方。
+    #[allow(dead_code)]
     pub truncated: bool,
 }
 

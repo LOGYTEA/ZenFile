@@ -88,12 +88,12 @@ mod platform {
         IsWindowVisible,
         PostMessageW, RegisterWindowMessageW,
         SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, IsWindow, GetClientRect, SetWindowTextW,
+        ShowWindow, IsWindow, GetClientRect,
         BringWindowToTop, IsIconic,
-        GWL_EXSTYLE, GWLP_HWNDPARENT, GW_OWNER,
-        LWA_ALPHA, LWA_COLORKEY,
+        GWL_EXSTYLE, GW_OWNER,
+        LWA_ALPHA,
         SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_ASYNCWINDOWPOS, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
         WM_NCDESTROY, WM_SHOWWINDOW, WM_STYLECHANGED,
         WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
@@ -140,8 +140,11 @@ mod platform {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
-    /// 使用主题化的自绘弹层时，系统菜单不参与配色，这里保留空实现只为兼容调用方。
-    pub fn set_menu_theme(_dark: bool) {}
+    unsafe fn is_own_window(hwnd: HWND, title: &str) -> bool {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == GetCurrentProcessId() && window_text_nonblocking(hwnd) == title
+    }
 
     pub fn is_elevated() -> bool {
         unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
@@ -231,18 +234,6 @@ mod platform {
         let msg = show_all_msg();
         if msg == 0 { return false; }
         unsafe { PostMessageW(hwnd, msg, 0, 0) != 0 }
-    }
-
-    /// 同 `activate_existing`，但返回是否真的找到了主窗口。
-    /// Win+E 接管用它区分「唤醒已有窗口」和「启动新进程」。
-    pub fn try_activate_existing() -> bool {
-        let hwnd = find_shell_hwnd();
-        if hwnd.is_null() { return false; }
-        unsafe {
-            ShowWindow(hwnd, 9);
-            SetForegroundWindow(hwnd);
-        }
-        true
     }
 
     /// `collect_zenfile_windows` 的跨 FFI 状态。只统计「用户看得见」的窗口，
@@ -384,26 +375,6 @@ mod platform {
         }
     }
 
-    pub fn focus_root() {
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return; }
-            SetForegroundWindow(hwnd);
-        }
-    }
-
-    /// Physical outer rectangle [x, y, w, h] of the shell window. Used as the
-    /// immutable origin of a self-driven move/resize gesture.
-    pub fn window_rect() -> Option<[i32; 4]> {
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return None; }
-            let mut r: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut r) == 0 { return None; }
-            Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
-        }
-    }
-
     /// Is the root window maximised right now (Win32 truth, not egui state)?
     pub fn is_zoomed() -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
@@ -438,60 +409,6 @@ mod platform {
         cx >= l && cx < r && cy >= t && cy < b
     }
 
-    /// Apply a new outer rectangle during a self-driven move/resize gesture.
-    /// All values are PHYSICAL pixels, matching `GetCursorPos`.
-    ///
-    /// 值没变就直接返回：手势驱动每帧都调它，如果指针这一帧没动（或已到
-    /// 最小尺寸夹住），无条件 `SetWindowPos` 会让系统每帧重排窗口 + 重合成
-    /// DWM，观感就是拖动时「咔咔咔」地抖。`SWP_ASYNCWINDOWPOS` 让系统把
-    /// 移动放到自己的队列里异步执行，不阻塞绘制线程。
-    pub fn set_window_rect(x: i32, y: i32, w: i32, h: i32) {
-        let w = w.max(1);
-        let h = h.max(1);
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return; }
-            let mut r: RECT = std::mem::zeroed();
-            let known = GetWindowRect(hwnd, &mut r) != 0;
-            let same_size = known
-                && (r.right - r.left) == w && (r.bottom - r.top) == h;
-            // 值完全没变：这一帧无事可做。
-            if known && r.left == x && r.top == y && same_size { return; }
-            if same_size {
-                // 纯移动：加 SWP_NOSIZE。系统不会再走一次尺寸变更 / 客户区
-                // 重排，拖动标题栏时画面不再重排 framebuffer——这正是「拖动
-                // 咔咔」的主要来源。位置变化本身只挪窗口，代价极低。
-                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            } else {
-                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
-    }
-
-    /// 缩放专用：异步改外框，调用方（后台线程）因此不会阻塞 UI 线程。
-    ///
-    /// 与 `set_window_rect` 的区别是**不回读** `GetWindowRect`、并带
-    /// `SWP_ASYNCWINDOWPOS`：
-    ///
-    /// - 同步 `SetWindowPos` 要 SendMessage 到 UI 线程并等它把手上这一帧跑完
-    ///   才返回。UI 在满帧绘制时单次能阻塞几十毫秒，后台线程的节拍就被拉长，
-    ///   窗口于是落后光标一截——之前靠把 UI 压到 20fps 硬顶上，代价是画面卡。
-    /// - 异步只把请求投进 UI 线程的队列就返回。`WM_WINDOWPOSCHANGED` 与
-    ///   `WM_SIZE` 仍在下一帧开始前被处理，所以「先 Resize 表面再绘制」的
-    ///   顺序不变，黑边依旧不会出现。
-    ///
-    /// 外框由 `winresize` 自己维护，所以这里可以完全不读窗口状态。
-    pub fn set_window_rect_async(x: i32, y: i32, w: i32, h: i32) {
-        unsafe {
-            let hwnd = root_hwnd();
-            if hwnd.is_null() { return; }
-            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w.max(1), h.max(1),
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_NOCOPYBITS);
-        }
-    }
-
     /// 跨进程「把所有 ZenFile 窗口拿出来」广播。状态只属于一个进程，
     /// 但窗口可能分布在多个进程（分离标签、热备接管后的窗口），所以用系统
     /// 注册消息让每个窗口所属进程自己取消停泊并显示自己。
@@ -519,44 +436,6 @@ mod platform {
     /// dismiss it on the same gesture.
     static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 
-    /// Separate rising-edge latch for the themed popup's row clicks. An
-    /// immediate viewport that is hidden and re-shown can stop delivering
-    /// pointer events to egui, so the menu also maps real Win32 left clicks
-    /// to rows; keeping its own latch avoids disturbing `left_click_outside`.
-    static POPUP_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
-
-    pub fn reset_click_state() {
-        LEFT_DOWN.store(false, Ordering::Relaxed);
-        POPUP_LEFT_DOWN.store(false, Ordering::Relaxed);
-        // Drain the key state once so the first poll after the menu opens
-        // starts from a clean slate. The call is harmless: we only ever read
-        // bit 15 (current state), never the process-global bit-0 latch.
-        let _ = unsafe { GetAsyncKeyState(0x01) };
-    }
-
-    /// Return the tray-menu row (0..3) under a fresh physical left click.
-    /// `rect` is the popup window in PHYSICAL pixels; `ppp` converts the
-    /// egui-point row geometry used by `draw_tray_items` to those pixels.
-    pub fn popup_click_row(rect: [i32; 4], ppp: f32) -> Option<usize> {
-        let down = pointer_down_now();
-        let was = POPUP_LEFT_DOWN.swap(down, Ordering::Relaxed);
-        if !(down && !was) { return None; }
-        let mut pt: POINT = unsafe { std::mem::zeroed() };
-        if unsafe { GetCursorPos(&mut pt) } == 0 { return None; }
-        let l = rect[0] as f32;
-        let t = rect[1] as f32;
-        let w = (rect[2] - rect[0]) as f32;
-        let h = (rect[3] - rect[1]) as f32;
-        let x = pt.x as f32 - l;
-        let y = pt.y as f32 - t;
-        if x < 6.0 * ppp || x > w - 6.0 * ppp || y < 0.0 || y > h { return None; }
-        for i in 0..4usize {
-            let y0 = (6.0 + i as f32 * 30.0 + if i > 2 { 9.0 } else { 0.0 }) * ppp;
-            if y >= y0 && y < y0 + 30.0 * ppp { return Some(i); }
-        }
-        None
-    }
-
     /// Raw physical "is the left button down right now" state. Bit 15 is the
     /// only reliable field: bit 0 is a process-global "pressed since last
     /// call" latch that any other caller can consume or set, which made the
@@ -574,82 +453,6 @@ mod platform {
         Some((pt.x, pt.y))
     }
 
-    /// True on the rising edge of a left click that landed outside `rect`
-    /// (physical screen pixels: left, top, right, bottom). A global key-state
-    /// poll is required because a borderless always-on-top viewport never
-    /// receives pointer events that happen over another window.
-    pub fn left_click_outside(rect: [i32; 4]) -> bool {
-        let down = pointer_down_now();
-        let was_down = LEFT_DOWN.swap(down, Ordering::Relaxed);
-        let rising = down && !was_down;
-        if !rising { return false; }
-        let mut pt: POINT = unsafe { std::mem::zeroed() };
-        if unsafe { GetCursorPos(&mut pt) } == 0 { return false; }
-        pt.x < rect[0] || pt.x > rect[2] || pt.y < rect[1] || pt.y > rect[3]
-    }
-
-    /// Clip an undecorated egui popup viewport to a rounded rectangle so its
-    /// four corners are actually transparent instead of showing a hard square
-    /// OS-window background. `radius` is in PHYSICAL pixels; `w`/`h` are only
-    /// hints — the region is built from each window's REAL client size, so a
-    /// one-pixel rounding difference between the requested and the applied
-    /// size can never leave an uncut sliver in a corner.
-    /// `title` must match the viewport's `with_title` exactly.
-    ///
-    /// eframe/glow cannot reliably give this child viewport an alpha channel
-    /// on the root GL config, so a Win32 window region is the only robust way
-    /// to get real rounded corners here. After a successful `SetWindowRgn`
-    /// the SYSTEM owns `rgn`, so it must NOT be deleted on the success path.
-    pub fn round_viewport(title: &str, radius: i32) -> bool {
-        struct Find {
-            title: String,
-            radius: i32,
-            hit: bool,
-        }
-        unsafe extern "system" fn apply(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let st = &mut *(lparam as *mut Find);
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() {
-                return 1;
-            }
-            if window_text_nonblocking(hwnd) != st.title {
-                return 1;
-            }
-            let mut rc: RECT = std::mem::zeroed();
-            if GetClientRect(hwnd, &mut rc) == 0 {
-                return 1;
-            }
-            let cw = rc.right - rc.left;
-            let ch = rc.bottom - rc.top;
-            if cw <= 2 || ch <= 2 {
-                return 1;
-            }
-            let r = st.radius.min(cw / 2).min(ch / 2).max(1);
-            let rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, r, r);
-            if rgn.is_null() {
-                return 1;
-            }
-            // redraw = TRUE (1). On success ownership of `rgn` transfers to
-            // the system; on failure it does not, so release it to avoid a
-            // GDI handle leak.
-            if SetWindowRgn(hwnd, rgn, 1) != 0 {
-                st.hit = true;
-            } else {
-                DeleteObject(rgn);
-            }
-            1
-        }
-        let mut st = Find { title: title.to_string(), radius, hit: false };
-        unsafe {
-            // 不能只走 FindWindowW：同名窗口可能不止一个（隐藏的预热窗 +
-            // 当前可见窗），FindWindowW 只返回 Z 序第一个，区域就装到了
-            // 用户看不见的那个上，圆角外露的黑角照旧。
-            EnumWindows(Some(apply), &mut st as *mut Find as LPARAM);
-        }
-        st.hit
-    }
-
     /// 本进程内标题为 `title` 的顶层窗口的真实客户区尺寸（物理像素），
     /// 优先取可见的那个。菜单窗口会在显示过程中被 eframe 改尺寸，区域必须
     /// 跟着真实尺寸走，否则比区域高的那几行会露出未裁的方形底色。
@@ -660,12 +463,7 @@ mod platform {
         }
         unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
             let st = &mut *(lparam as *mut Dump);
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() {
-                return 1;
-            }
-            if window_text_nonblocking(hwnd) != st.title {
+            if !is_own_window(hwnd, &st.title) {
                 return 1;
             }
             let mut rc: RECT = std::mem::zeroed();
@@ -706,12 +504,7 @@ mod platform {
         }
         unsafe extern "system" fn pick(hwnd: HWND, lparam: LPARAM) -> i32 {
             let st = &mut *(lparam as *mut Grab);
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() {
-                return 1;
-            }
-            if window_text_nonblocking(hwnd) != st.title {
+            if !is_own_window(hwnd, &st.title) {
                 return 1;
             }
             let mut rc: RECT = std::mem::zeroed();
@@ -737,7 +530,7 @@ mod platform {
         }
         let mut st = Grab { title: title.to_string(), best: None };
         unsafe {
-            // 与 `round_viewport` 同理：同名窗口可能不止一个（隐藏预热窗 +
+            // 与 `region_viewport` 同理：同名窗口可能不止一个（隐藏预热窗 +
             // 显示中的窗），优先取可见的那个。
             EnumWindows(Some(pick), &mut st as *mut Grab as LPARAM);
         }
@@ -840,173 +633,6 @@ mod platform {
         }
     }
 
-    /// Whole-window opacity via `WS_EX_LAYERED` + `LWA_ALPHA`.
-    ///
-    /// Menus fade with this instead of transparency: the glow swapchain has no
-    /// per-pixel alpha, and a colour key is filtered per pixel (GPU dithering
-    /// turns a "transparent" background into ants). `LWA_ALPHA` composites the
-    /// already-painted card as a whole - exactly how a native menu fades.
-    /// Safe on a visible window (unlike `SetWindowRgn`).
-    pub fn set_window_alpha(hwnd: isize, alpha: f32) -> bool {
-        if hwnd == 0 { return false; }
-        unsafe {
-            let hwnd = hwnd as HWND;
-            if IsWindow(hwnd) == 0 { return false; }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let want = ex | WS_EX_LAYERED as isize;
-            if want != ex {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
-                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
-            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA) != 0
-        }
-    }
-
-    /// Give a menu-card window its rounded shape. `w`/`h`/`radius` are PHYSICAL
-    /// pixels of the client area.
-    ///
-    /// **Must be called while the window is still hidden** - see
-    /// `region_viewport`. Applying it to a visible GL window makes DWM re-enter
-    /// the window procedure mid-paint and kills the process silently.
-    pub fn shape_window(hwnd: isize, w: i32, h: i32, radius: i32) -> bool {
-        region_viewport(hwnd, &[[0, 0, w, h]], radius, &[])
-    }
-
-    /// 让系统按抗锯齿圆角裁剪窗口（`DWMWA_WINDOW_CORNER_PREFERENCE`）。
-    ///
-    /// `SetWindowRgn` 是逐像素硬裁剪，圆角边缘必然出锯齿——这正是用户
-    /// 在 AI 面板四个角上看到的台阶。Win11 起 DWM 自己画抗锯齿圆角，
-    /// 这里优先用它；Win10 没有这个属性，返回 false 由调用方退回区域裁剪。
-    pub fn round_corners_dwm(hwnd: isize) -> bool {
-        use windows_sys::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        };
-        if hwnd == 0 { return false; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return false; }
-            let pref: i32 = DWMWCP_ROUND;
-            DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                                  &pref as *const i32 as *const _, 4) == 0
-        }
-    }
-
-    /// Make `hwnd` an OWNED window of `owner`.
-    ///
-    /// Owned windows stay above their owner, are hidden with it and never show
-    /// up in Alt-Tab - exactly the semantics of a native menu. This is also why
-    /// the cards do not need `always_on_top` (which would have floated them
-    /// above unrelated applications).
-    pub fn set_owner(hwnd: isize, owner: isize) -> bool {
-        if hwnd == 0 || owner == 0 { return false; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return false; }
-            SetWindowLongPtrW(hwnd as HWND, GWLP_HWNDPARENT, owner);
-            true
-        }
-    }
-
-    /// Screen position (physical px) of a RISING left-button edge, if any.
-    /// Menus poll this because a click outside every card lands in another
-    /// window (or another app) and never reaches egui.
-    pub fn left_click_pos() -> Option<(i32, i32)> {
-        let down = pointer_down_now();
-        let was = LEFT_DOWN.swap(down, Ordering::Relaxed);
-        if !(down && !was) { return None; }
-        cursor_screen()
-    }
-
-    /// Show or hide a window by HWND, bypassing egui.
-    ///
-    /// eframe only emits `ViewportCommand::Visible` when the builder value
-    /// CHANGES, so a window shown or hidden from Win32 would otherwise stick.
-    /// SW_SHOWNOACTIVATE never steals focus: the menu must not interrupt the
-    /// gesture that opened it, nor make the shell lose pointer capture.
-    pub fn show_window(hwnd: isize, shown: bool) -> bool {
-        if hwnd == 0 { return false; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return false; }
-            ShowWindow(hwnd as HWND, if shown { 4 } else { 0 });
-            true
-        }
-    }
-
-    pub fn set_window_title(hwnd: isize, title: &str) {
-        if hwnd == 0 { return; }
-        unsafe {
-            let hwnd = hwnd as HWND;
-            if IsWindow(hwnd) == 0 { return; }
-            let wide = wide(title);
-            SetWindowTextW(hwnd, wide.as_ptr());
-        }
-    }
-
-    /// 窗口是否仍然存在。缓存的 HWND 可能已被销毁并被别的窗口复用，
-    /// 所以每次使用前都要问一次。
-    pub fn window_alive(hwnd: isize) -> bool {
-        if hwnd == 0 { return false; }
-        unsafe { IsWindow(hwnd as HWND) != 0 }
-    }
-
-    /// 任意窗口的外框 [x, y, w, h]（物理像素）。
-    ///
-    /// 与 `window_rect()` 不同：后者每次都按 PID 枚举全部顶层窗口找「根窗口」，
-    /// 每帧调用是纯浪费。已经有了 HWND 的地方一律用这个。
-    pub fn rect_of(hwnd: isize) -> Option<[i32; 4]> {
-        if hwnd == 0 { return None; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return None; }
-            let mut r: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd as HWND, &mut r) == 0 { return None; }
-            Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
-        }
-    }
-
-    /// 任意窗口当前是否最大化（`IsZoomed` 不需要枚举）。
-    pub fn is_window_zoomed(hwnd: isize) -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
-        if hwnd == 0 { return false; }
-        unsafe { IsWindow(hwnd as HWND) != 0 && IsZoomed(hwnd as HWND) != 0 }
-    }
-
-    /// 只搬窗口、不改尺寸/层级/焦点；位置没变时直接返回，不发消息。
-    pub fn move_window_if_changed(hwnd: isize, x: i32, y: i32) -> bool {
-        if hwnd == 0 { return false; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return false; }
-            let mut r: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd as HWND, &mut r) == 0 { return false; }
-            if r.left == x && r.top == y { return false; }
-            SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0
-        }
-    }
-
-    /// 直接搬动窗口左上角（物理像素），不动尺寸、不抢焦点、不改 Z 序。
-    /// 贴边浮窗靠 8ms 线程调用它跟随主窗口。
-    pub fn move_window(hwnd: isize, x: i32, y: i32) {
-        if hwnd == 0 { return; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return; }
-            SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-
-    /// Client origin (physical screen pixels) of a window. Menus anchor to
-    /// main-window client points, so every geometry conversion starts here.
-    pub fn client_origin(hwnd: isize) -> Option<(i32, i32)> {
-        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-        if hwnd == 0 { return None; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return None; }
-            let mut pt = POINT { x: 0, y: 0 };
-            if ClientToScreen(hwnd as HWND, &mut pt) == 0 { return None; }
-            Some((pt.x, pt.y))
-        }
-    }
-
     /// Work area (desktop minus taskbar) of the monitor holding `hwnd`, in
     /// physical screen pixels as `[left, top, right, bottom]`. Passing 0 means
     /// "the root shell window".
@@ -1037,33 +663,6 @@ mod platform {
         down && !was
     }
 
-    /// 用色键让窗口背景透明（`WS_EX_LAYERED` + `LWA_COLORKEY`）。
-    ///
-    /// 这是 `SetWindowRgn` 的替代：改窗口形状会让 DWM 在绘制过程中同步
-    /// 重入窗口过程，实测直接把 GL 上下文搞崩（进程静默退出，无 panic、
-    /// 无转储）；色键只影响合成时的像素过滤，窗口形状不变，因此安全。
-    /// 色键像素同时也是鼠标穿透的。
-    ///
-    /// `key` 是 RGB，调用方必须把窗口背景**精确**画成这个颜色。选接近
-    /// 纯黑的颜色，卡片圆角的抗锯齿边缘会和它混合，看起来像一圈细阴影。
-    pub fn colorkey_viewport(hwnd: isize, key: (u8, u8, u8)) -> bool {
-        if hwnd == 0 { return false; }
-        unsafe {
-            if IsWindow(hwnd as HWND) == 0 { return false; }
-            let ex = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
-            let want = ex | WS_EX_LAYERED as isize;
-            if want != ex {
-                SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, want);
-                // 扩展样式必须配 SWP_FRAMECHANGED 才会真正生效。
-                SetWindowPos(hwnd as HWND, std::ptr::null_mut(), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
-            // COLORREF 是 0x00BBGGRR，不是 0x00RRGGBB。
-            let cref = (key.2 as u32) << 16 | (key.1 as u32) << 8 | key.0 as u32;
-            SetLayeredWindowAttributes(hwnd as HWND, cref, 0, LWA_COLORKEY) != 0
-        }
-    }
-
     /// 多窗口时 FindWindowW("ZenFile") 会随机拿到另一个进程的窗口，
     /// 导致 detached 窗口的拖动/缩放全作用到主窗口上。
     ///
@@ -1090,7 +689,7 @@ unsafe extern "system" fn find_own_root(hwnd: HWND, lparam: LPARAM) -> i32 {
     /// 给窗口类设一个实色背景刷（`WM_ERASEBKGND` 的兜底颜色）。
     ///
     /// 注意这**不是**缩放黑条的解法：winit 的窗口过程没有 `WM_ERASEBKGND`
-    /// 分支，系统走不到类刷上。缩放走 `crate::winresize`（帧外改尺寸）。
+    /// 分支，系统走不到类刷上。
     pub fn set_root_background(rgb: (u8, u8, u8)) {
         unsafe {
             let hwnd = root_hwnd();
@@ -1381,11 +980,10 @@ const HIDDEN_WINDOW_SUBCLASS_ID: usize = 1;
     pub fn hide_shell_hwnd(hwnd: isize) -> bool {
         unsafe {
             if hwnd == 0 || IsWindow(hwnd as HWND) == 0 { return false; }
-            let previous = ShowWindow(hwnd as HWND, SW_HIDE);
+            let _previous = ShowWindow(hwnd as HWND, SW_HIDE);
             if IsWindowVisible(hwnd as HWND) == 0 {
                 true
             } else {
-                eprintln!("ZenFile: failed to hide prewarm window (previous={previous})");
                 false
             }
         }
@@ -1757,7 +1355,6 @@ mod platform {
     }
 
     pub fn activate_existing() {}
-    pub fn try_activate_existing() -> bool { false }
     pub fn wake_existing() -> bool { false }
     pub fn activate_hwnd(_: isize) -> bool { false }
     pub fn cascade_pos() -> Option<(f32, f32)> { None }
@@ -1785,19 +1382,7 @@ mod platform {
         pub fn restore(&mut self) {}
     }
 
-    pub fn set_menu_theme(_dark: bool) {}
-
     pub fn is_elevated() -> bool { false }
-
-    pub fn reset_click_state() {}
-
-    pub fn left_click_outside(_rect: [i32; 4]) -> bool {
-        false
-    }
-
-    pub fn popup_click_row(_rect: [i32; 4], _ppp: f32) -> Option<usize> {
-        None
-    }
 
     pub fn pointer_down_now() -> bool {
         false
@@ -1805,10 +1390,6 @@ mod platform {
 
     pub fn cursor_screen() -> Option<(i32, i32)> {
         None
-    }
-
-    pub fn round_viewport(_: &str, _: i32) -> bool {
-        false
     }
 
     pub fn viewport_client_size(_: &str) -> Option<[i32; 2]> {
@@ -1819,10 +1400,6 @@ mod platform {
         None
     }
 
-    pub fn colorkey_viewport(_: isize, _: (u8, u8, u8)) -> bool {
-        false
-    }
-
     pub fn region_viewport(_: isize, _: &[[i32; 4]], _: i32, _: &[Vec<[i32; 2]>]) -> bool {
         false
     }
@@ -1830,62 +1407,33 @@ mod platform {
     /// 左键是否刚刚按下（上升沿）。桩实现恒 false。
     pub fn click_rising() -> bool { false }
 
-    pub fn set_window_alpha(_: isize, _: f32) -> bool { false }
-    pub fn shape_window(_: isize, _: i32, _: i32, _: i32) -> bool { false }
-    pub fn set_owner(_: isize, _: isize) -> bool { false }
-    pub fn left_click_pos() -> Option<(i32, i32)> { None }
-    pub fn show_window(_: isize, _: bool) -> bool { false }
-
-    pub fn set_window_title(_: isize, _: &str) {}
-    pub fn window_alive(_: isize) -> bool { false }
-    pub fn round_corners_dwm(_: isize) -> bool { false }
-    pub fn rect_of(_: isize) -> Option<[i32; 4]> { None }
-    pub fn is_window_zoomed(_: isize) -> bool { false }
-    pub fn move_window_if_changed(_: isize, _: i32, _: i32) -> bool { false }
-    pub fn move_window(_: isize, _: i32, _: i32) {}
-    pub fn client_origin(_: isize) -> Option<(i32, i32)> { None }
     pub fn work_area(_: isize) -> Option<[i32; 4]> { None }
 
     pub fn is_foreground() -> bool { true }
 
-    pub fn focus_root() {}
-
-    pub fn window_rect() -> Option<[i32; 4]> {
-        None
-    }
-
     pub fn pointer_over_root() -> bool { false }
     pub fn root_client_rect() -> Option<[i32; 4]> { None }
-
-    pub fn set_window_rect(_: i32, _: i32, _: i32, _: i32) {}
 }
 
-// Public tray facade consumed by ui.rs / app.rs / main.rs. Some entries (e.g.
-// `pointer_down_now`, `round_viewport`) are only called from the themed popup
-// code, so a `cargo check` of this crate in isolation may not see them used.
+// Public tray facade consumed by ui.rs / app.rs / main.rs.
 #[allow(unused_imports)]
 pub use platform::{
-    activate_existing, try_activate_existing, wake_existing, activate_hwnd, autostart_enabled, cascade_pos,
+    activate_existing, wake_existing, activate_hwnd, autostart_enabled, cascade_pos,
     capture_client_rgba,
-    claim_single_instance, try_claim_single_instance, client_origin,
-    click_rising, colorkey_viewport,
+    claim_single_instance, try_claim_single_instance,
+    click_rising,
     cursor_screen,
-    left_click_outside,
     send_path_to_existing,
-    pointer_down_now, popup_click_row, region_viewport, reset_click_state,
-    round_viewport,
+    pointer_down_now, region_viewport,
     viewport_client_size,
-    set_autostart, set_menu_theme, set_owner, set_window_alpha, set_window_rect, shape_window,
+    set_autostart,
     is_elevated,
-    show_window, set_window_title, left_click_pos, move_window, move_window_if_changed,
     set_root_background,
-    set_window_rect_async,
-    window_alive, rect_of, is_window_zoomed, round_corners_dwm,
     enforce_transparent_hwnd,
     show_transparent_hwnd, hide_shell_hwnd, hide_shell_popups, HiddenWindowGuard,
     show_all_msg, request_show_all, take_show_all_request,
-    focus_root, is_foreground, is_zoomed, pointer_over_root,
-    window_rect, work_area,
+    is_foreground, is_zoomed, pointer_over_root,
+    work_area,
 };
 
 

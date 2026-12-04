@@ -135,7 +135,6 @@ pub struct Progress {
     pub finished: bool,
     pub done: usize,
     pub total: usize,
-    pub before: u64,
     pub after: u64,
     pub last: String,
     pub error: Option<String>,
@@ -335,6 +334,16 @@ fn set(p: &Arc<Mutex<Progress>>, f: impl FnOnce(&mut Progress)) {
     if let Ok(mut g) = p.lock() { f(&mut g); }
 }
 
+fn set_progress_done(progress: &Arc<Mutex<Progress>>, done: usize, after: u64, path: &Path) {
+    set(progress, |p| {
+        p.done = done;
+        p.after = after;
+        p.last = path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    });
+}
+
 /// Compress every eligible file in `snap`. When `auto` is set, the worker then
 /// keeps polling modification times and recompresses changed / newly added
 /// files until `stop` is raised (the "自动压缩" option).
@@ -358,7 +367,6 @@ pub fn start_compress(
         *p = Progress {
             running: true,
             total: targets.len(),
-            before: snap.total_disk,
             after: snap.total_disk,
             ..Default::default()
         };
@@ -372,13 +380,7 @@ pub fn start_compress(
                 match compress_file(&e.path, fmt) {
                     Ok(new_disk) => {
                         after = after.saturating_sub(e.disk).saturating_add(new_disk);
-                        set(&progress, |p| {
-                            p.done = i + 1;
-                            p.after = after;
-                            p.last = e.path.file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                        });
+                        set_progress_done(&progress, i + 1, after, &e.path);
                     }
                     Err(msg) => {
                         set(&progress, |p| {
@@ -490,7 +492,6 @@ pub fn start_decompress(
         *p = Progress {
             running: true,
             total: targets.len(),
-            before: snap.total_disk,
             after: snap.total_disk,
             ..Default::default()
         };
@@ -504,13 +505,7 @@ pub fn start_decompress(
                 match decompress_file(&e.path) {
                     Ok(new_disk) => {
                         after = after.saturating_sub(e.disk).saturating_add(new_disk);
-                        set(&progress, |p| {
-                            p.done = i + 1;
-                            p.after = after;
-                            p.last = e.path.file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                        });
+                        set_progress_done(&progress, i + 1, after, &e.path);
                     }
                     Err(msg) => set(&progress, |p| { p.done = i + 1; p.error = Some(msg); }),
                 }

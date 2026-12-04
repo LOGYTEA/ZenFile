@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! ZenFile plugin host component (zenfile_plugins.dll).
 //!
 //! Narrow C ABI for the M4 Extism/WASM lane. The host keeps descriptors only -
@@ -23,9 +22,7 @@ pub const PLUGINS_API_VERSION: u32 = 3;
 
 struct Descriptor {
     id: String,
-    kind: i32,
     last_used: Instant,
-    memory_limit: usize,
 }
 
 static REGISTRY: Mutex<Vec<Descriptor>> = Mutex::new(Vec::new());
@@ -34,22 +31,16 @@ static MEMORY_QUOTA: usize = 64 * 1024 * 1024;
 #[no_mangle]
 pub extern "C" fn zf_plugins_api_version() -> u32 { PLUGINS_API_VERSION }
 
-/// # Safety
-///
-/// `id` 必须指向连续、已初始化且可读的 `id_len` 个字节；这些字节应为
-/// UTF-8 插件 ID，不需要以 NUL 结尾，并且必须在本次调用期间保持有效且不被修改。
-/// 输入缓冲区只读，不得与同一调用的其他输入/输出缓冲区重叠。函数会复制 ID，
-/// 不保存指针，也不接受插件句柄或回调；注册表由内部互斥锁保护，可并发调用。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_plugins_register(
-    id: *const u8, id_len: usize, kind: i32, memory_limit: usize,
+    id: *const u8, id_len: usize, _kind: i32, _memory_limit: usize,
 ) -> i32 {
     if id.is_null() || id_len == 0 || id_len > 256 { return -1; }
     let Ok(s) = std::str::from_utf8(std::slice::from_raw_parts(id, id_len)) else { return -1; };
     let Ok(mut g) = REGISTRY.lock() else { return -2; };
     if g.iter().any(|d| d.id == s) { return -3; }
-    let quota = memory_limit.min(MEMORY_QUOTA);
-    g.push(Descriptor { id: s.to_owned(), kind, last_used: Instant::now(), memory_limit: quota });
+    g.push(Descriptor { id: s.to_owned(), last_used: Instant::now() });
     0
 }
 
@@ -71,11 +62,7 @@ pub extern "C" fn zf_plugins_unload_idle(timeout_ms: u64) -> u32 {
     (before - g.len()) as u32
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为输出，
-/// 函数不读取其中的旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_plugins_probe(out: *mut u8, cap: usize) -> i32 {
     let text = format!(
@@ -88,11 +75,6 @@ pub unsafe extern "C" fn zf_plugins_probe(out: *mut u8, cap: usize) -> i32 {
     if out.is_null() || b.len() > cap { return -1; }
     std::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len());
     b.len() as i32
-}
-
-#[allow(dead_code)]
-fn descriptor_kind_names() -> [&'static str; 3] {
-    ["preview", "context_menu", "command"]
 }
 
 // 扩展点与内置插件（数据面）
@@ -234,21 +216,44 @@ unsafe fn write_err(err: *mut u8, cap: usize, msg: &str) {
     }
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+fn push_json_escaped(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    if !s.as_bytes().iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            c => out.push(c),
+        }
+    }
+}
+
+pub(crate) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    push_json_escaped(&mut out, s);
+    out
+}
+
+pub(crate) fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    push_json_escaped(out, s);
+    out.push('"');
+}
+
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_plugins_manifests_json(out: *mut u8, cap: usize) -> i32 {
     write_out(out, cap, MANIFESTS_JSON.as_bytes())
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_plugins_contributions_json(out: *mut u8, cap: usize) -> i32 {
     write_out(out, cap, CONTRIBUTIONS_JSON.as_bytes())
@@ -281,12 +286,7 @@ fn parse_options(json: &str) -> archive::Options {
 
 /// 插件提供的预览文本（Office 预览插件）：成功返回写入字节数，不支持返回 -2。
 ///
-/// # Safety
-///
-/// `path` 必须指向连续、已初始化且可读的 `path_len` 个字节，内容应为 UTF-8
-/// 路径且无需 NUL 结尾；`path_len` 不得超过实际可读范围。`out` 必须指向至少
-/// `cap` 个可写字节且不与 `path` 重叠，`cap` 不得超过其分配大小。`path` 是
-/// 只读输入，`out` 是纯输出；两者都必须在调用期间保持有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_plugins_preview_text(
     path: *const u8, path_len: usize, out: *mut u8, cap: usize,
@@ -300,12 +300,7 @@ pub unsafe extern "C" fn zf_plugins_preview_text(
 
 /// 设置自定义 7z.exe 路径（空字符串表示恢复自动探测）。
 ///
-/// # Safety
-///
-/// 当 `path` 非空时，它必须指向连续、已初始化且可读的 `len` 个字节，内容应为
-/// UTF-8 路径且无需 NUL 结尾，`len` 不得超过实际可读范围。`path` 是只读输入，
-/// 必须在调用期间保持有效且不被并发修改；允许传入空指针且 `len == 0` 来恢复
-/// 自动探测。函数会复制路径，不保存指针；内部配置由互斥锁保护。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_set_sevenzip(path: *const u8, len: usize) -> i32 {
     let s = str_arg(path, len).unwrap_or_default();
@@ -317,21 +312,13 @@ pub unsafe extern "C" fn zf_archive_set_sevenzip(path: *const u8, len: usize) ->
     0
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_capabilities_json(out: *mut u8, cap: usize) -> i32 {
     write_out(out, cap, archive::capabilities_json().as_bytes())
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_formats_json(out: *mut u8, cap: usize) -> i32 {
     write_out(out, cap, archive::formats_json().as_bytes())
@@ -339,12 +326,7 @@ pub unsafe extern "C" fn zf_archive_formats_json(out: *mut u8, cap: usize) -> i3
 
 /// 返回 0=非压缩包 / 1=单卷 / 2=分卷首卷 / 3=分卷非首卷；格式名写入 out。
 ///
-/// # Safety
-///
-/// `path` 必须指向连续、已初始化且可读的 `path_len` 个字节，内容应为 UTF-8
-/// 路径且无需 NUL 结尾，`path_len` 不得超过实际可读范围。`out` 必须指向至少
-/// `cap` 个可写字节且不与 `path` 重叠，`cap` 不得超过其分配大小。`path` 是
-/// 只读输入，`out` 仅输出格式名且不追加 NUL；两者在调用期间都必须有效且不被修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_classify(
     path: *const u8, path_len: usize, out: *mut u8, cap: usize,
@@ -365,14 +347,7 @@ pub unsafe extern "C" fn zf_archive_classify(
 
 /// 返回解压出的条目数；失败返回 -1，错误消息写入 err。
 ///
-/// # Safety
-///
-/// `src`、`dst` 和 `opts` 分别指向连续、已初始化且可读的 `sl`、`dl`、`ol`
-/// 个字节，内容应为 UTF-8 路径/JSON 且无需 NUL 结尾，长度不得超过各自可读范围；
-/// 可选的 `opts` 允许为空指针且 `ol == 0`。`err` 若非空，必须另外指向至少
-/// `ec` 个不与任何输入重叠的可写字节，`ec` 不得超过实际分配大小；`err` 是
-/// 纯输出，允许空指针搭配零容量。所有缓冲区在调用期间必须有效且不被并发修改，
-/// 调用方还须同步对源文件和目标路径的其他文件操作。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_extract(
     src: *const u8, sl: usize, dst: *const u8, dl: usize,
@@ -391,14 +366,7 @@ pub unsafe extern "C" fn zf_archive_extract(
 
 /// items 为 UTF-8 JSON 数组（路径字符串）。返回加入的条目数；失败 -1。
 ///
-/// # Safety
-///
-/// `items`、`dst`、`fmt` 和 `opts` 分别指向连续、已初始化且可读的 `il`、`dl`、
-/// `fl`、`ol` 个字节，内容应为 UTF-8 JSON/路径/格式名且无需 NUL 结尾，长度不得
-/// 超过各自可读范围；可选的 `opts` 允许为空指针且 `ol == 0`。`err` 若非空，
-/// 必须另外指向至少 `ec` 个不与任何输入重叠的可写字节，`ec` 不得超过实际分配
-/// 大小；它是纯输出，允许空指针搭配零容量。所有缓冲区在调用期间必须有效且不被
-/// 并发修改，调用方还须同步对源条目和目标路径的其他文件操作。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_compress(
     items: *const u8, il: usize, dst: *const u8, dl: usize,
@@ -441,12 +409,7 @@ pub unsafe extern "C" fn zf_archive_compress(
 
 /// 把压缩包内条目列表以 JSON 数组写入 out；失败返回 -1。
 ///
-/// # Safety
-///
-/// `src` 必须指向连续、已初始化且可读的 `sl` 个字节，内容应为 UTF-8 路径且
-/// 无需 NUL 结尾，`sl` 不得超过实际可读范围。`out` 必须指向至少 `cap` 个可写
-/// 字节且不与 `src` 重叠，`cap` 不得超过实际分配大小。`src` 是只读输入，
-/// `out` 仅输出 JSON 且不追加 NUL；两者在调用期间都必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_archive_list(
     src: *const u8, sl: usize, out: *mut u8, cap: usize,
@@ -483,12 +446,7 @@ unsafe fn put_bytes_sized(out: *mut u8, cap: usize, b: &[u8]) -> i32 {
     write_out(out, cap, b)
 }
 
-/// # Safety
-///
-/// `path` 必须指向连续、已初始化且可读的 `pl` 个字节，内容应为 UTF-8 路径且
-/// 无需 NUL 结尾，`pl` 不得超过实际可读范围。`out` 必须指向至少 `cap` 个可写
-/// 字节且不与 `path` 重叠，`cap` 不得超过实际分配大小。`path` 是只读输入，
-/// `out` 仅输出 JSON；两者在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_openwith_choices(
     path: *const u8, pl: usize, out: *mut u8, cap: usize,
@@ -497,24 +455,13 @@ pub unsafe extern "C" fn zf_openwith_choices(
     put_sized(out, cap, &openwith::choices_json(std::path::Path::new(&s)))
 }
 
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL。Windows 上函数会使用调用线程的
-/// 前台窗口并打开系统对话框，调用方须从具备相应 GUI/COM 初始化和消息循环的
-/// UI 线程调用，且不得在对话框关闭前释放或修改输出缓冲区。
+/// # Safety: 输出缓冲区必须有效且容量足够；须在已初始化 GUI/COM 的 UI 线程调用。
 #[no_mangle]
 pub unsafe extern "C" fn zf_openwith_browse(out: *mut u8, cap: usize) -> i32 {
     put_sized(out, cap, &openwith::browse_json())
 }
 
-/// # Safety
-///
-/// `exe` 必须指向连续、已初始化且可读的 `el` 个字节，内容应为 UTF-8 可执行
-/// 文件路径且无需 NUL 结尾，`el` 不得超过实际可读范围。`out` 必须指向至少
-/// `cap` 个可写字节且不与 `exe` 重叠，`cap` 不得超过实际分配大小。`exe` 是
-/// 只读输入，`out` 仅输出 JSON；两者在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_openwith_describe(
     exe: *const u8, el: usize, out: *mut u8, cap: usize,
@@ -523,14 +470,7 @@ pub unsafe extern "C" fn zf_openwith_describe(
     put_sized(out, cap, &openwith::describe_json(&s))
 }
 
-/// # Safety
-///
-/// `exe` 和 `file` 必须分别指向连续、已初始化且可读的 `el`、`fl` 个字节，
-/// 内容应为 UTF-8 可执行文件路径和目标文件路径且无需 NUL 结尾，长度不得超过
-/// 各自可读范围。`err` 若非空，必须另外指向至少 `err_cap` 个不与输入重叠的
-/// 可写字节，`err_cap` 不得超过实际分配大小；它是纯输出，允许空指针搭配零容量。
-/// 输入在调用期间必须有效且不被修改；函数会复制路径并启动进程，不保存调用方
-/// 指针、回调或句柄，进程句柄由 Rust 内部管理。调用方须只启动可信程序。
+/// # Safety: 缓冲区必须有效且容量足够；目标程序须可信，相关文件操作须同步。
 #[no_mangle]
 pub unsafe extern "C" fn zf_openwith_launch(
     exe: *const u8, el: usize, file: *const u8, fl: usize,
@@ -545,12 +485,7 @@ pub unsafe extern "C" fn zf_openwith_launch(
 
 /// 取出 exe 的真实应用图标：u32 宽 + u32 高 + RGBA 像素。失败返回 -1。
 ///
-/// # Safety
-///
-/// `exe` 必须指向连续、已初始化且可读的 `el` 个字节，内容应为 UTF-8 可执行
-/// 文件路径且无需 NUL 结尾，`el` 不得超过实际可读范围。`out` 必须指向至少
-/// `cap` 个可写字节且不与 `exe` 重叠，`cap` 不得超过实际分配大小。`exe` 是
-/// 只读输入，`out` 仅输出二进制图标载荷；两者在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_openwith_icon(
     exe: *const u8, el: usize, out: *mut u8, cap: usize,
@@ -567,11 +502,7 @@ pub unsafe extern "C" fn zf_openwith_icon(
 
 /// 可选编码列表 [{"k":key,"n":显示名}]。
 ///
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_encodings(out: *mut u8, cap: usize) -> i32 {
     put_sized(out, cap, &reader::encodings_json())
@@ -579,12 +510,7 @@ pub unsafe extern "C" fn zf_reader_encodings(out: *mut u8, cap: usize) -> i32 {
 
 /// 该文件是否被阅读器接管，返回 "markdown" / "text" / ""。
 ///
-/// # Safety
-///
-/// `path` 必须指向连续、已初始化且可读的 `len` 个字节，内容应为 UTF-8 路径且
-/// 无需 NUL 结尾，`len` 不得超过实际可读范围。`out` 必须指向至少 `cap` 个可写
-/// 字节且不与 `path` 重叠，`cap` 不得超过实际分配大小。`path` 是只读输入，
-/// `out` 仅输出字符串且不追加 NUL；两者在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_kind(
     path: *const u8, len: usize, out: *mut u8, cap: usize,
@@ -615,13 +541,7 @@ fn read_bounded(path: &str, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
 
 /// 读取并解码文件，返回 {"text":"...","enc":"..."}。
 ///
-/// # Safety
-///
-/// `path` 必须指向连续、已初始化且可读的 `plen` 个字节，内容应为 UTF-8 路径；
-/// 可选的 `enc` 若非空，也必须指向可读的 `elen` 个已初始化 UTF-8 字节，允许
-/// 空指针搭配零长度。两者均无需 NUL 结尾，长度不得超过各自可读范围。`out`
-/// 必须指向至少 `cap` 个可写字节且不与输入重叠，`cap` 不得超过实际分配大小。
-/// 输入只读，`out` 仅输出 JSON；所有缓冲区在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_decode(
     path: *const u8, plen: usize, enc: *const u8, elen: usize,
@@ -633,8 +553,7 @@ pub unsafe extern "C" fn zf_reader_decode(
         Ok(v) => v,
         Err(err) => {
             return put_sized(out, cap,
-                &format!("{{\"error\":\"{}\"}}", err.to_string().replace('\\', "\\\\")
-                    .replace('"', "\\\"")));
+                &format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string())));
         }
     };
     let (mut text, used) = reader::decode(&bytes, &e);
@@ -644,17 +563,7 @@ pub unsafe extern "C" fn zf_reader_decode(
     }
     let mut q = String::with_capacity(text.len() + 64);
     q.push_str("{\"text\":\"");
-    for c in text.chars() {
-        match c {
-            '"' => q.push_str("\\\""),
-            '\\' => q.push_str("\\\\"),
-            '\n' => q.push_str("\\n"),
-            '\r' => q.push_str("\\r"),
-            '\t' => q.push_str("\\t"),
-            c if (c as u32) < 0x20 => q.push_str(&format!("\\u{:04x}", c as u32)),
-            c => q.push(c),
-        }
-    }
+    q.push_str(&json_escape(&text));
     q.push_str("\",\"enc\":\"");
     q.push_str(&used);
     q.push_str("\"}");
@@ -664,14 +573,7 @@ pub unsafe extern "C" fn zf_reader_decode(
 /// 导出阅读器文档：pdf / html / md / txt。
 /// 返回 {"ok":true,"bytes":N} 或 {"error":"..."}。
 ///
-/// # Safety
-///
-/// `text`、`fmt`、`out_path` 和 `doc_dir` 必须分别指向连续、已初始化且可读的
-/// `tlen`、`flen`、`olen`、`dlen` 个字节，内容应为 UTF-8 文本/格式/路径且无需
-/// NUL 结尾，长度不得超过各自可读范围；可选的 `doc_dir` 允许为空指针搭配零长度。
-/// `out` 必须指向至少 `cap` 个可写字节且不与输入重叠，`cap` 不得超过实际分配
-/// 大小。输入只读，`out` 仅输出 JSON；所有缓冲区在调用期间必须有效且不被并发
-/// 修改，调用方还须同步对导出路径的其他文件操作。
+/// # Safety: 输入缓冲区有效且容量足够；导出路径的其他操作须同步。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_export(
     text: *const u8, tlen: usize,
@@ -687,20 +589,14 @@ pub unsafe extern "C" fn zf_reader_export(
     let json = match export::write_export(&t, &f, std::path::Path::new(&o),
                                           std::path::Path::new(&d)) {
         Ok(n) => format!("{{\"ok\":true,\"bytes\":{n}}}"),
-        Err(e) => format!("{{\"error\":\"{}\"}}",
-                          e.replace('\\', "\\\\").replace('"', "\\\"")),
+        Err(e) => format!("{{\"error\":\"{}\"}}", json_escape(&e)),
     };
     put_sized(out, cap, &json)
 }
 
 /// UTF-8 Markdown 文本 -> 块结构 JSON。
 ///
-/// # Safety
-///
-/// `text` 必须指向连续、已初始化且可读的 `len` 个字节，内容应为 UTF-8 且无需
-/// NUL 结尾，`len` 不得超过实际可读范围。`out` 必须指向至少 `cap` 个可写字节
-/// 且不与 `text` 重叠，`cap` 不得超过实际分配大小。`text` 是只读输入，`out`
-/// 仅输出 JSON；两者在调用期间必须有效且不被并发修改。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_markdown(
     text: *const u8, len: usize, out: *mut u8, cap: usize,
@@ -712,14 +608,7 @@ pub unsafe extern "C" fn zf_reader_markdown(
 /// 实时保存：把编辑后的 UTF-8 文本按原编码写回。
 /// 返回 {"ok":true,"enc":"实际编码"} 或 {"error":"..."}。
 ///
-/// # Safety
-///
-/// `path` 和 `text` 必须分别指向连续、已初始化且可读的 `plen`、`tlen` 个字节，
-/// 内容应为 UTF-8 路径/文本且无需 NUL 结尾；可选的 `enc` 若非空，也必须指向
-/// 可读的 `elen` 个已初始化 UTF-8 字节，允许空指针搭配零长度。所有长度都不得
-/// 超过实际可读范围。`out` 必须指向至少 `cap` 个可写字节且不与输入重叠，
-/// `cap` 不得超过实际分配大小。输入只读，`out` 仅输出 JSON；所有缓冲区在调用
-/// 期间必须有效且不被并发修改，调用方还须同步对目标文件的其他读写操作。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_reader_save(
     path: *const u8, plen: usize,
@@ -731,10 +620,8 @@ pub unsafe extern "C" fn zf_reader_save(
     let Some(t) = str_arg(text, tlen) else { return -1 };
     let e = str_arg(enc, elen).unwrap_or_else(|| "utf-8".to_owned());
     let json = match reader::save(std::path::Path::new(&p), &t, &e) {
-        Ok(used) => format!("{{\"ok\":true,\"enc\":\"{}\"}}",
-                            used.replace('\\', "\\\\").replace('"', "\\\"")),
-        Err(err) => format!("{{\"error\":\"{}\"}}",
-                            err.replace('\\', "\\\\").replace('"', "\\\"")),
+        Ok(used) => format!("{{\"ok\":true,\"enc\":\"{}\"}}", json_escape(&used)),
+        Err(err) => format!("{{\"error\":\"{}\"}}", json_escape(&err)),
     };
     put_sized(out, cap, &json)
 }
@@ -747,16 +634,7 @@ pub extern "C" fn zf_shellint_status() -> u32 {
     shell_integration::status()
 }
 
-/// # Safety
-///
-/// `exts`、`exe` 和 `icon` 分别指向连续、已初始化且可读的 `exts_len`、`exe_len`、
-/// `icon_len` 个字节，内容应为 UTF-8 扩展名列表/可执行文件路径/图标路径且无需
-/// NUL 结尾；`exts` 允许为空指针搭配零长度，其余长度不得超过各自可读范围。
-/// `err` 若非空，必须另外指向至少 `err_cap` 个不与输入重叠的可写字节，
-/// `err_cap` 不得超过实际分配大小；它是纯输出，允许空指针搭配零容量。所有缓冲
-/// 区在调用期间必须有效且不被并发修改。调用方须授权修改当前用户的 HKCU 注册表，
-/// 并将本调用与 `zf_shellint_restore` 及其他 ZenFile Shell 接管变更串行化；
-/// 注册表句柄仅由实现内部打开和关闭，本 API 不接收调用方句柄或回调。
+/// # Safety: 缓冲区必须有效且容量足够；HKCU 变更须获授权并与其他接管变更串行化。
 #[cfg(windows)]
 #[no_mangle]
 pub unsafe extern "C" fn zf_shellint_apply(
@@ -781,13 +659,7 @@ pub unsafe extern "C" fn zf_shellint_apply(
     }
 }
 
-/// # Safety
-///
-/// `err` 若非空，必须指向至少 `err_cap` 个可写字节且不与任何其他活跃分配重叠，
-/// `err_cap` 不得超过实际分配大小，并且缓冲区必须在调用期间保持有效；`err`
-/// 是纯输出，允许空指针搭配零容量。调用方须授权删除/恢复当前用户 HKCU 中的
-/// ZenFile Shell 接管配置，并将本调用与 `zf_shellint_apply` 及其他 ZenFile Shell
-/// 接管变更串行化。注册表句柄仅由实现内部管理，本 API 不接收调用方句柄或回调。
+/// # Safety: 缓冲区必须有效且容量足够；HKCU 变更须获授权并与其他接管变更串行化。
 #[cfg(windows)]
 #[no_mangle]
 pub unsafe extern "C" fn zf_shellint_restore(err: *mut u8, err_cap: usize) -> i32 {
@@ -801,35 +673,32 @@ pub unsafe extern "C" fn zf_shellint_restore(err: *mut u8, err_cap: usize) -> i3
 mod ext_tests {
     use super::*;
 
-    /// JSON string literals must not contain raw newlines: multi-line lists are
-    /// written with an escape sequence. One stray newline makes the whole
-    /// manifest fail to parse, which silently removes every plugin button in
-    /// the UI, so it is worth a dedicated guard. (Written with byte codes so
-    /// the test itself contains no escapes.)
-    #[test]
-    fn manifest_strings_have_no_raw_newlines() {
+    /// JSON 字符串不得含裸换行，否则清单解析失败会隐藏全部插件入口。
+    /// 使用字节码避免注释本身出现转义序列。
+    fn assert_json_has_no_raw_newline(name: &str, doc: &str) {
         const QUOTE: u32 = 0x22;
         const BACKSLASH: u32 = 0x5C;
         const LF: u32 = 0x0A;
         const CR: u32 = 0x0D;
-        for (name, doc) in [("MANIFESTS_JSON", MANIFESTS_JSON),
-                            ("CONTRIBUTIONS_JSON", CONTRIBUTIONS_JSON)] {
-            let mut in_str = false;
-            let mut esc = false;
-            for (i, ch) in doc.char_indices() {
-                let c = ch as u32;
-                if in_str {
-                    if esc { esc = false; continue; }
-                    if c == BACKSLASH { esc = true; }
-                    else if c == QUOTE { in_str = false; }
-                    else if c == LF || c == CR {
-                        panic!("{name} has a raw newline at byte {i}");
-                    }
-                } else if c == QUOTE {
-                    in_str = true;
-                }
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, ch) in doc.char_indices() {
+            let c = ch as u32;
+            if !in_str {
+                if c == QUOTE { in_str = true; }
+                continue;
             }
+            if esc { esc = false; continue; }
+            if c == BACKSLASH { esc = true; }
+            else if c == QUOTE { in_str = false; }
+            else if c == LF || c == CR { panic!("{name} has a raw newline at byte {i}"); }
         }
+    }
+
+    #[test]
+    fn manifest_strings_have_no_raw_newlines() {
+        assert_json_has_no_raw_newline("MANIFESTS_JSON", MANIFESTS_JSON);
+        assert_json_has_no_raw_newline("CONTRIBUTIONS_JSON", CONTRIBUTIONS_JSON);
     }
 
     #[test]
@@ -1022,13 +891,7 @@ mod index_dir_stats_abi_tests {
 
 /// 逐项下发插件设置。0=已接受，-1=未知 key。
 ///
-/// # Safety
-///
-/// `key` 和 `val` 若非空，必须分别指向连续、已初始化且可读的 `kl`、`vl` 个
-/// UTF-8 字节，无需 NUL 结尾，长度不得超过各自可读范围；允许空指针搭配零长度
-/// 表示空字符串。输入只读且必须在调用期间保持有效、不被并发修改。本函数不接收
-/// 句柄或回调；配置由内部互斥锁保护，但调用方若需要重建使用固定配置，须将设置
-/// 变更与 `zf_index_rebuild` 协调执行。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_set(
     key: *const u8, kl: usize, val: *const u8, vl: usize,
@@ -1040,57 +903,31 @@ pub unsafe extern "C" fn zf_index_set(
 
 /// 载入磁盘快照；返回条目数，无快照 / 损坏返回 -1。
 ///
-/// # Safety
-///
-/// 本函数没有原始指针参数，也不接收调用方句柄或回调。调用方须保证配置的数据
-/// 目录可访问，并避免在读取期间由其他进程替换或修改快照；若要求确定的内存索引
-/// 状态，须与 `zf_index_rebuild`、`zf_index_clear` 和 `zf_index_release` 串行执行。
-/// 内部索引和进度状态由锁保护，但外部文件写入不受这些锁约束。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_load() -> i32 { index::load() }
 
 /// 清空内存索引与磁盘快照。
 ///
-/// # Safety
-///
-/// 本函数没有原始指针参数，也不接收调用方句柄或回调。调用方须授权删除配置
-/// 数据目录中的索引快照，并避免其他进程同时读写该快照。内部状态由锁保护，
-/// 但若要求返回后索引保持为空，须先调用 `zf_index_cancel`，等待当前重建结束，
-/// 且期间不得再次调用 `zf_index_rebuild`、`zf_index_load` 或 `zf_index_release`。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_clear() -> i32 { index::clear(); 0 }
 
 /// 停用插件时只释放内存索引，保留磁盘快照。
 ///
-/// # Safety
-///
-/// 本函数没有原始指针参数，也不接收调用方句柄或回调。内部索引和进度状态由锁
-/// 保护；若要求返回后内存索引保持释放状态，须先调用 `zf_index_cancel`，等待
-/// 当前重建结束，且期间不得再次调用 `zf_index_rebuild` 或 `zf_index_load`。
-/// 调用方还须确保停用期间没有代码继续使用此前查询返回的索引结果副本。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_release() -> i32 { index::release_memory(); 0 }
 
 /// 启动后台重建。0=已启动，1=正在运行，-1=已禁用 / 启动失败。
 ///
-/// # Safety
-///
-/// 本函数没有原始指针参数，也不接收调用方句柄或回调。调用方须确保配置的数据
-/// 目录可写，并在启动前通过 `zf_index_set` 完成本次重建所需的根目录等设置；
-/// 扫描期间应维持这些配置稳定。内部运行状态和索引由锁及原子量保护，重复启动
-/// 会被拒绝；若调用方需要独占修改索引生命周期，须与查询、载入、清空和释放操作
-/// 自行协调，外部文件操作不受内部锁保护。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_rebuild() -> i32 { index::rebuild() }
 
 /// 请求取消当前扫描。
 ///
-/// # Safety
-///
-/// 本函数没有原始指针参数，也不接收调用方句柄或回调。内部取消标志和运行状态
-/// 使用原子量及锁保护，可与重建、查询及状态读取并发调用；但取消只是异步请求，
-/// 若调用方需要确定扫描已结束，必须继续检查 `zf_index_status` 的 `running`
-/// 状态并等待其变为 false。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_cancel() -> i32 { index::cancel(); 0 }
 
@@ -1098,12 +935,7 @@ pub unsafe extern "C" fn zf_index_cancel() -> i32 { index::cancel(); 0 }
 /// error / dirty / running / enabled / interval_min / auto_rebuild /
 /// default_global / max_results / db_path。
 ///
-/// # Safety
-///
-/// `out` 必须指向至少 `cap` 个字节、可写且不与任何其他活跃分配重叠的缓冲区，
-/// 并在调用期间保持有效；`cap` 不得超过实际分配大小。该缓冲区仅作为 JSON
-/// 输出，函数不读取旧内容，也不追加 NUL；成功返回值才是有效 UTF-8 字节数。
-/// 内部索引状态由锁保护，可与重建及查询并发调用。
+/// # Safety: `out` 必须有效、可写、容量足够，且在调用期间保持独占。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_status(out: *mut u8, cap: usize) -> i32 {
     put_sized(out, cap, &index::status_json())
@@ -1112,13 +944,7 @@ pub unsafe extern "C" fn zf_index_status(out: *mut u8, cap: usize) -> i32 {
 /// 查询。q 为 UTF-8 关键词，limit <= 0 时使用设置里的 max_results。
 /// 输出 `[{p,n,d,s,m}, ...]`：路径 / 文件名 / 是否目录 / 字节数 / 修改时间。
 ///
-/// # Safety
-///
-/// `q` 若非空，必须指向连续、已初始化且可读的 `ql` 个 UTF-8 字节，无需 NUL
-/// 结尾，`ql` 不得超过实际可读范围；允许空指针搭配零长度表示空查询。`out`
-/// 必须指向至少 `cap` 个可写字节且不与 `q` 重叠，`cap` 不得超过实际分配大小。
-/// `q` 是只读输入，`out` 仅输出 JSON；两者在调用期间必须有效且不被并发修改。
-/// 内部索引由锁保护，可与重建及状态读取并发调用。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_query(
     q: *const u8, ql: usize, limit: i32, out: *mut u8, cap: usize,
@@ -1163,13 +989,7 @@ pub unsafe extern "C" fn zf_index_query(
 /// `{"state":…,"complete":…,"truncated":false,"items":{}}`，绝不 panic。
 /// 变长结果沿用 `put_sized` 的约定：缓冲不足返回 `-(所需字节数)`，宿主扩容重试。
 ///
-/// # Safety
-///
-/// `path` 若非空，必须指向连续、已初始化且可读的 `plen` 个 UTF-8 字节，无需
-/// NUL 结尾，`plen` 不得超过实际可读范围；允许空指针搭配零长度表示空路径。
-/// `out` 必须指向至少 `cap` 个可写字节且不与 `path` 重叠，`cap` 不得超过实际
-/// 分配大小。`path` 是只读输入，`out` 仅输出 JSON；两者在调用期间必须有效且
-/// 不被并发修改。内部索引由锁保护，可与重建及查询并发调用。
+/// # Safety: 输入缓冲区有效且容量匹配，输出缓冲区不重叠且容量足够；调用期间不得修改或并发变更相关状态。
 #[no_mangle]
 pub unsafe extern "C" fn zf_index_dir_stats(
     path: *const u8, plen: usize, out: *mut u8, cap: usize,

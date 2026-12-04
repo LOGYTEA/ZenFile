@@ -62,7 +62,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-// 物理分片（include! 文本拼接，顺序与原单文件一致，语义零变化）。
 include!("index/inc/index_body_01.rs");
 include!("index/inc/index_body_02.rs");
 // 纯函数单测（不需要真实磁盘扫描）

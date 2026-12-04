@@ -65,7 +65,9 @@ impl MenuExit {
 
     /// True while App must keep requesting repaints (fade + clean flush).
     pub fn active(&self) -> bool { self.fade.is_some() || self.clear_frames > 0 }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn epoch(&self) -> u64 { self.epoch }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refused(&self) -> u64 { self.refused }
 
     /// 1 -> 0，**必须是入场曲线的倒放**：入场是 `ease(p)=1-(1-p)^3`，所以

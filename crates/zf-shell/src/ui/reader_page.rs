@@ -73,9 +73,7 @@ fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '"' | '\'' | '`' | '*' | '$')
 }
 
-// ---------------------------------------------------------------------------
 // 图片：纹理缓存在 App 中，避免 egui temp 数据被清理造成逐帧重解码闪烁
-// ---------------------------------------------------------------------------
 
 fn resolve_image(doc: &Path, url: &str) -> Option<PathBuf> {
     let u = url.trim();
@@ -154,9 +152,7 @@ fn paint_image(ui: &mut Ui, d: &mut Draw<'_>, doc: &Path, url: &str, alt: &str,
     }
 }
 
-// ---------------------------------------------------------------------------
 // 排版渲染
-// ---------------------------------------------------------------------------
 
 fn paint_spans(ui: &mut Ui, spans: &[Value], size: f32, d: &mut Draw<'_>,
                f: Flags) {
@@ -483,9 +479,7 @@ fn source_text(text: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
 // Office 风格功能区
-// ---------------------------------------------------------------------------
 
 fn rbtn(d: &Draw, ui: &mut Ui, p: &egui::Painter, x: &mut f32, y: f32,
         w: f32, label: &str, active: bool, action: Action,
@@ -510,15 +504,6 @@ fn rsep(p: &egui::Painter, x: &mut f32, y: f32, t: Theme) {
     p.line_segment([egui::pos2(*x + 5.0, y + 5.0), egui::pos2(*x + 5.0, y + 38.0)],
         Stroke::new(1.0_f32, t.control_border));
     *x += 14.0;
-}
-
-/// 兼容保留：功能区已不再绘制分组标题。
-#[allow(dead_code)]
-fn group_caption(p: &egui::Painter, x0: f32, x1: f32, y: f32, label: &str, t: Theme) {
-    if x1 > x0 + 12.0 {
-        text(p, egui::pos2(x0 + 2.0, y), Align2::LEFT_CENTER,
-             label, 9.0, t.text_faint);
-    }
 }
 
 fn ribbon_checkbox(d: &Draw, ui: &mut Ui, x: &mut f32, y: f32, label: &str,
@@ -696,9 +681,7 @@ fn draw_ribbon(d: &Draw, ui: &mut Ui, rect: Rect, markdown: bool,
     }
 }
 
-// ---------------------------------------------------------------------------
 // 源码视图（直接可编辑）
-// ---------------------------------------------------------------------------
 
 fn draw_editor(d: &mut Draw, ui: &mut Ui, body: Rect, src: &Path,
                syn: Syntax, f: Flags, font: f32) {
@@ -873,9 +856,7 @@ fn draw_editor(d: &mut Draw, ui: &mut Ui, body: Rect, src: &Path,
     }
 }
 
-// ---------------------------------------------------------------------------
 // 本地图片选择器
-// ---------------------------------------------------------------------------
 
 fn draw_image_picker(d: &Draw, doc: &Path, actions: &mut Vec<Action>) {
     let t = d.theme;
@@ -946,9 +927,7 @@ fn save_label(d: &Draw) -> (String, Color32) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 页面入口
-// ---------------------------------------------------------------------------
 
 pub(super) fn draw(d: &mut Draw, ui: &mut Ui, rect: Rect, src: &Path) {
     let t = d.theme;
@@ -1063,4 +1042,41 @@ pub(super) fn draw(d: &mut Draw, ui: &mut Ui, rect: Rect, src: &Path) {
     }
 
     for a in actions { emit(d, a); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_at_maps_char_index_to_byte_offset() {
+        assert_eq!(byte_at("abc", 0), 0);
+        assert_eq!(byte_at("abc", 3), 3);
+        assert_eq!(byte_at("你好", 1), 3);
+        assert_eq!(byte_at("a界", 2), 4);
+    }
+
+    #[test]
+    fn pair_and_closer_cover_supported_marks() {
+        assert_eq!(pair_for('('), Some(')'));
+        assert_eq!(pair_for('['), Some(']'));
+        assert_eq!(pair_for('{'), Some('}'));
+        assert_eq!(pair_for('"'), Some('"'));
+        assert_eq!(pair_for('*'), Some('*'));
+        assert_eq!(pair_for('x'), None);
+        assert!(is_closer(')'));
+        assert!(is_closer('$'));
+        assert!(!is_closer('('));
+        assert!(!is_closer('x'));
+    }
+
+    #[test]
+    fn source_text_keeps_first_four_thousand_lines() {
+        assert_eq!(source_text(""), "");
+        assert_eq!(source_text("a\nb\nc"), "a\nb\nc");
+        let all: Vec<String> = (0..4001).map(|i| i.to_string()).collect();
+        let expected = format!("{}\n（仅显示前 4000 行）",
+                               (0..4000).map(|i| i.to_string()).collect::<Vec<_>>().join("\n"));
+        assert_eq!(source_text(&all.join("\n")), expected);
+    }
 }

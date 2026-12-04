@@ -2,8 +2,8 @@
 //!
 //! 三种模糊效果全部由本引擎产出，不调用任何系统背板：没有 DWM Mica /
 //! Acrylic、没有 SetWindowCompositionAttribute、也不再探测 DWM 合成状态。
-//! 每种材质有独立的 BlurSpec（半径 / 迭代 / 小图半径 / 颗粒），从同一份
-//! 壁纸源像素各自算出一套大图 + 小图纹理，按 (材质, 分级) 懒生成并缓存。
+//! 每种材质有独立的 BlurSpec（半径 / 迭代 / 颗粒），从同一份
+//! 壁纸源像素各自算出一套大图纹理，按 (材质, 分级) 懒生成并缓存。
 //! 背板源是引擎自己生成的程序化渐变（不读壁纸文件、不抓屏、不回读
 //! framebuffer），三种材质各按 BlurSpec 独立模糊，只在启动 / 屏幕几何
 //! 变化时预计算一次并常驻为 GPU 纹理。渲染帧只做一次 O(1) 的 `p.image`。
@@ -66,6 +66,7 @@ impl Material {
     }
     /// 文案只描述可见效果，不再提「壁纸」—— 背板源是实时下层画面或
     /// 引擎自己的程序化渐变，读桌面壁纸那条输入链已经移除。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn hint(self) -> &'static str {
         match self {
             Self::None => "纯色不透明，性能最佳",
@@ -108,9 +109,6 @@ pub fn tier_for(build: u32, wallpaper: bool) -> QualityTier {
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialCaps {
     pub build: u32,
-    pub win11: bool,
-    /// 是否成功抓到实时下层画面（false = 用程序化渐变）。
-    pub live_capture: bool,
     pub tier: QualityTier,
 }
 
@@ -128,7 +126,6 @@ impl MaterialCaps {
 pub struct BlurSpec {
     pub radius: usize,
     pub passes: u32,
-    pub small_radius: usize,
     pub grain: u8,
 }
 
@@ -153,7 +150,7 @@ pub fn menu_inner_radius() -> u8 { 9 }
 /// 叠在薄雾上的语义色着色强度；高斯模糊保持无色调。
 /// 菜单已不再叠 wall_tint（会把蓝紫材质带进菜单），保留此函数供回归
 /// 断言材质分档本身仍然成立。
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn menu_tint_strength(m: Material) -> f32 {
     match m {
         Material::Blur => 0.0,
@@ -170,25 +167,21 @@ pub fn blur_spec(m: Material, tier: QualityTier) -> BlurSpec {
         // 高斯模糊：纯扩散、不加 tint 也不加颗粒，下层色彩保真度最高。
         // 半径略低于亚克力（亚克力还要再叠一层色调薄雾）。
         Material::Blur => BlurSpec {
-            radius: r + 1, passes: p,
-            small_radius: (r + 1).clamp(1, 3), grain: 0,
+            radius: r + 1, passes: p, grain: 0,
         },
         // 亚克力：最重的模糊 + 细颗粒，磨砂玻璃感最强。
         Material::Acrylic => BlurSpec {
-            radius: r + 2, passes: p + 1,
-            small_radius: (r + 2).min(4), grain: 18,
+            radius: r + 2, passes: p + 1, grain: 18,
         },
         // 云母：最轻的模糊，保留壁纸的大块形状。
         Material::Mica => BlurSpec {
-            radius: r.saturating_sub(1).max(1), passes: 1,
-            small_radius: r.clamp(1, 2), grain: 0,
+            radius: r.saturating_sub(1).max(1), passes: 1, grain: 0,
         },
         // 云母 Alt：中等模糊 + 极轻颗粒。
         Material::MicaAlt => BlurSpec {
-            radius: r, passes: p,
-            small_radius: (r + 1).min(4), grain: 6,
+            radius: r, passes: p, grain: 6,
         },
-        Material::None => BlurSpec { radius: 0, passes: 0, small_radius: 0, grain: 0 },
+        Material::None => BlurSpec { radius: 0, passes: 0, grain: 0 },
     }
 }
 
@@ -271,7 +264,6 @@ impl BackdropConf {
 /// 一种材质独立的大图 / 小图模糊纹理。三种材质互不共用贴图。
 struct MaterialTex {
     large: TextureHandle,
-    small: TextureHandle,
 }
 
 struct Frame {
@@ -333,7 +325,7 @@ impl Backdrop {
         Self {
             ready: false,
             caps: MaterialCaps {
-                build: 0, win11: false, live_capture: false,
+                build: 0,
                 tier: QualityTier::Minimal,
             },
             wall: None,
@@ -356,7 +348,6 @@ impl Backdrop {
 
     pub fn error(&self) -> Option<&str> { self.custom_error.as_deref() }
     pub fn has_custom(&self) -> bool { self.custom.is_some() }
-    pub fn is_video(&self) -> bool { self.video.is_some() }
     pub fn caps(&self) -> MaterialCaps { self.caps }
 
     /// 由 App 在 DWM 背板启用成功/失败时写入，供设置页核对实际来源。
@@ -426,16 +417,55 @@ impl Backdrop {
             format!("zf-bg-mat{}-large", m.as_u8()),
             ColorImage::from_rgba_unmultiplied([w, h], &blurred),
             TextureOptions::LINEAR);
-        let (sw, sh) = fit_small(w as u32, h as u32, 192, 108);
-        let small_src = downscale(&blurred, w as u32, h as u32, sw, sh);
-        let small_px = box_blur(&small_src, sw as usize, sh as usize,
-                                s.small_radius, 1);
-        let small = ctx.load_texture(
-            format!("zf-bg-mat{}-small", m.as_u8()),
-            ColorImage::from_rgba_unmultiplied([sw as usize, sh as usize], &small_px),
-            TextureOptions::LINEAR);
-        self.texture_bytes += w * h * 4 + (sw as usize) * (sh as usize) * 4;
-        self.material_tex.insert(key, MaterialTex { large, small });
+        self.texture_bytes += w * h * 4;
+        self.material_tex.insert(key, MaterialTex { large });
+    }
+
+    fn refresh_probe(&mut self, ctx: &Context, now: Instant) {
+        self.last_probe = now;
+        let build = os_build();
+        let tier = tier_for(build, true);
+        let screen = virtual_screen();
+        let key = cache_key(0, screen, ctx.pixels_per_point(), tier);
+        if !self.ready || key != self.wall_key || self.caps.tier != tier {
+            self.caps = MaterialCaps { build, tier };
+            self.wall_key = key;
+            let src = wallpaper_textures(ctx, tier);
+            self.wall_screen = src.screen;
+            self.wall = Some(src.large);
+            self.wall_small = Some(src.small);
+            self.wall_src = Some((src.rgba, src.w, src.h));
+            self.wall_tint = src.tint;
+            self.texture_bytes = src.bytes;
+            self.material_tex.clear();
+            self.rebuilds = self.rebuilds.wrapping_add(1);
+        }
+        self.ready = true;
+        if self.noise.is_none() { self.noise = Some(noise_texture(ctx)); }
+    }
+
+    fn apply_video_frame(&mut self, ctx: &Context, f: Frame) {
+        self.video_gen = self.video_gen.wrapping_add(1);
+        let img = ColorImage::from_rgba_unmultiplied(
+            [f.w as usize, f.h as usize], &f.rgba);
+        if let Some(tex) = &mut self.custom {
+            tex.set(img.clone(), TextureOptions::LINEAR);
+        } else {
+            self.custom = Some(ctx.load_texture("zf-bg-video", img,
+                                                TextureOptions::LINEAR));
+        }
+        let (_, _, radius, passes, (vw, vh)) = self.caps.tier.blur_params();
+        let (bw, bh) = fit_small(f.w, f.h, vw, vh);
+        let small = downscale(&f.rgba, f.w, f.h, bw, bh);
+        let blurred = darken(box_blur(&small, bw as usize, bh as usize,
+                                     radius.min(3), passes.min(2)));
+        let bimg = ColorImage::from_rgba_unmultiplied([bw as usize, bh as usize], &blurred);
+        if let Some(tex) = &mut self.custom_blur {
+            tex.set(bimg, TextureOptions::LINEAR);
+        } else {
+            self.custom_blur = Some(ctx.load_texture("zf-bg-video-blur", bimg,
+                                                     TextureOptions::LINEAR));
+        }
     }
 
     /// 每帧唯一的材质入口。主窗口与菜单共用引擎自己生成的程序化渐变，
@@ -458,27 +488,7 @@ impl Backdrop {
         }
         let now = Instant::now();
         if !self.ready || now.duration_since(self.last_probe) >= Duration::from_secs(30) {
-            self.last_probe = now;
-            let build = os_build();
-            let win11 = build >= 22000;
-            let tier = tier_for(build, true);
-            let screen = virtual_screen();
-            let key = cache_key(0, screen, ctx.pixels_per_point(), tier);
-            if !self.ready || key != self.wall_key || self.caps.tier != tier {
-                self.caps = MaterialCaps { build, win11, live_capture: false, tier };
-                self.wall_key = key;
-                let src = wallpaper_textures(ctx, tier);
-                self.wall_screen = src.screen;
-                self.wall = Some(src.large);
-                self.wall_small = Some(src.small);
-                self.wall_src = Some((src.rgba, src.w, src.h));
-                self.wall_tint = src.tint;
-                self.texture_bytes = src.bytes;
-                self.material_tex.clear();
-                self.rebuilds = self.rebuilds.wrapping_add(1);
-            }
-            self.ready = true;
-            if self.noise.is_none() { self.noise = Some(noise_texture(ctx)); }
+            self.refresh_probe(ctx, now);
         }
         // 只为设置里真正选中的材质出图：三种材质各算各的模糊纹理。
         let tier = self.caps.tier;
@@ -492,29 +502,7 @@ impl Backdrop {
         }
         if let Some(feed) = &self.video {
             let frame = feed.frames.lock().ok().and_then(|mut g| g.take());
-            if let Some(f) = frame {
-                self.video_gen = self.video_gen.wrapping_add(1);
-                let img = ColorImage::from_rgba_unmultiplied(
-                    [f.w as usize, f.h as usize], &f.rgba);
-                if let Some(tex) = &mut self.custom {
-                    tex.set(img.clone(), TextureOptions::LINEAR);
-                } else {
-                    self.custom = Some(ctx.load_texture("zf-bg-video", img,
-                                                        TextureOptions::LINEAR));
-                }
-                let (_, _, radius, passes, (vw, vh)) = self.caps.tier.blur_params();
-                let (bw, bh) = fit_small(f.w, f.h, vw, vh);
-                let small = downscale(&f.rgba, f.w, f.h, bw, bh);
-                let blurred = darken(box_blur(&small, bw as usize, bh as usize,
-                                             radius.min(3), passes.min(2)));
-                let bimg = ColorImage::from_rgba_unmultiplied([bw as usize, bh as usize], &blurred);
-                if let Some(tex) = &mut self.custom_blur {
-                    tex.set(bimg, TextureOptions::LINEAR);
-                } else {
-                    self.custom_blur = Some(ctx.load_texture("zf-bg-video-blur", bimg,
-                                                             TextureOptions::LINEAR));
-                }
-            }
+            if let Some(f) = frame { self.apply_video_frame(ctx, f); }
         }
         if self.video.is_some() {
             ctx.request_repaint_after(Duration::from_millis(66));
@@ -1075,30 +1063,6 @@ fn wallpaper_textures(ctx: &Context, tier: QualityTier) -> WallSource {
     WallSource { screen, rgba, w, h, tint, large, small, bytes }
 }
 
-/// Native file picker for a custom background (image or video).
-#[cfg(windows)]
-pub fn pick_file() -> Option<PathBuf> {
-    use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    };
-    let filter: Vec<u16> = "图片和视频\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.webm\0所有文件\0*.*\0\0"
-        .encode_utf16().collect();
-    let mut file = [0u16; 1024];
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.lpstrFile = file.as_mut_ptr();
-    ofn.nMaxFile = file.len() as u32;
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST;
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 { return None; }
-    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
-}
-
-#[cfg(not(windows))]
-pub fn pick_file() -> Option<PathBuf> { None }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,8 +1254,6 @@ mod tests {
         assert!(bd.texture_bytes > 0 && bd.texture_bytes <= 2 << 20);
         assert_eq!(bd.rebuilds, 1);
         let caps = bd.caps();
-        eprintln!("[material] build={} win11={} live_capture={} tier={:?} (无 DWM 探测)",
-                  caps.build, caps.win11, caps.live_capture, caps.tier);
         assert!(caps.build == 0 || caps.build >= 7600, "版本解析异常");
         bd.sync(&ctx, &conf);
         assert_eq!(bd.rebuilds, 1, "环境未变化时不得重算模糊");

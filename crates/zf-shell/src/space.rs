@@ -49,7 +49,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct ScanProgress {
     pub entries: u64,
-    pub dirs: u64,
     pub bytes: u64,
     pub current: String,
     pub done: bool,
@@ -347,9 +346,7 @@ pub fn sort_owned(node: &mut SpaceNode) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Squarified treemap
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct Tile {

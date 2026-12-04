@@ -74,9 +74,7 @@ fn paint_palette_item(
          &fit(p, kind.label(), f, r.width() - ic - 14.0), f, t.text);
 }
 
-// ---------------------------------------------------------------------------
 // editor
-// ---------------------------------------------------------------------------
 
 
 /// A blank frame: the dark box the user drops into. Its four edges are the
@@ -130,8 +128,7 @@ fn paint_blueprint_brick(
 ) {
     let r = b.rect;
     if b.kind.is_pane() {
-        // 窗格铺「资源管理器真实截图」的对应区域；边框与落点高亮叠在像素
-        // 之上，空白框的深色底/文字只在拿不到截图时兜底。
+        // 窗格铺参考图对应区域；无贴图时显示深色底与文字。
         match (tex, pane_uv(b.kind)) {
             (Some(tx), Some(uv)) if r.width() > 12.0 && r.height() > 12.0 => {
                 p.image(tx.id(), r, uv, Color32::WHITE);
@@ -160,7 +157,7 @@ fn paint_blueprint_brick(
         paint_brick_real(d, p, b, t, hover, pulse, 0.0, skip_chip, pointer,
                          tex, window, scale);
     } else if let Some(tx) = tex {
-        // 竖排栏：同样用真实按钮像素裁剪，不再画手绘 chip。
+        // 竖排栏使用参考图像素裁剪。
         if let Some(tx) = Some(tx) {
             paint_ref(p, b, tx, window, scale);
         }
@@ -180,9 +177,7 @@ fn paint_blueprint_brick(
     p.rect_stroke(r, CornerRadius::same(2),
                   Stroke::new(if live { 1.8_f32 } else { 1.0_f32 }, c),
                   egui::StrokeKind::Inside);
-    // 名字标签已删除：预览现在是真实窗口截图，再叠「标题栏 / 地址栏 /
-    // 文件操作栏」这类徽标只会盖住真实界面。栏位名在左侧列表和按钮清单页
-    // 里都能看到，这里不再重复。
+    // 栏位名由左侧列表与按钮清单显示，预览只保留简短徽标。
     if live && r.width() > 26.0 && r.height() > 16.0 {
         let tw = 46.0_f32.min(r.width() - 4.0);
         let tag = Rect::from_min_size(
@@ -341,18 +336,18 @@ fn draw_bar_list_page(
     let a = enter;
 
     // 收集所有「栏」：先外部栏（按 dock 顺序），再内嵌栏。
-    struct BarEntry { id: u8, kind: LayoutKind, dock_label: &'static str, inner: bool }
+    struct BarEntry { id: u8, kind: LayoutKind, dock_label: &'static str }
     let mut bars: Vec<BarEntry> = Vec::new();
     for dk in LayoutDock::ALL {
         for b in cfg.blocks(dk) {
             if b.kind.is_bar() {
-                bars.push(BarEntry { id: b.id, kind: b.kind, dock_label: dk.label(), inner: false });
+                bars.push(BarEntry { id: b.id, kind: b.kind, dock_label: dk.label() });
             }
         }
     }
     for x in cfg.all_inners() {
         if x.kind.is_bar() {
-            bars.push(BarEntry { id: x.id, kind: x.kind, dock_label: "内嵌栏", inner: true });
+            bars.push(BarEntry { id: x.id, kind: x.kind, dock_label: "内嵌栏" });
         }
     }
 
@@ -519,26 +514,18 @@ fn draw_bar_list_page(
     }
 }
 
-/// 原来的整图拖拽编辑器（保持不变，只是从页签分流进入）。
+/// 整图拖拽编辑器，由页签分流进入。
 fn draw_free_drag_page(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
     cx: f32, cw: f32, cy: f32, avail_h: f32,
 ) {
     let t = d.theme;
     let cfg = d.cfg.layout;
-    // The preview is always built from the real captured window pixels. A
-    // light app theme still shows the real (dark) window thumbnail rather
-    // than a hand-drawn approximation.
-    // The blueprint is drawn structurally, so a live drop can be
-    // rendered in place. A fixed screenshot cannot represent a
-    // layout that is still being assembled.
-    // 真实窗口截图：布局预览必须是「资源管理器界面」本身，而不是手绘示意图。
+    // 预览使用参考图像素；蓝图按结构绘制，支持实时放置反馈。
     let tex: Option<TextureHandle> = ref_texture(d.ctx);
     let icons = icon_texture(d.ctx);
 
-    // 吸附总开关：像游戏键位设置一样，先给用户一个明确的「吸附 开/关」。
-    // 开 = 靠近空位轻微磁吸到最近落点；关 = 完全按松手点精确落（落在哪个
-    // 砖/区域就放哪，不做就近吸附）。放右侧，点击切换。
+    // 吸附开关：开启时靠近空位磁吸，关闭时按松手点精确落位。
     let snap_on = cfg.snap;
     let hint = if snap_on {
         "拖动任意积木或条内按钮重排 · 吸附开：靠近空位磁吸 · 拖出预览图即移除 · 单击可快速添加"
@@ -1010,13 +997,12 @@ mod tests {
     fn brick(kind: LayoutKind, r: Rect, chips: Vec<ChipGeom>) -> BrickGeom {
         BrickGeom {
             id: 6, dock: LayoutDock::Center, index: 0, kind, rect: r,
-            chip_band: r, chip_gaps: vec![r.left()], chip_cw: 0.0,
+            chip_band: r, chip_gaps: vec![r.left()],
             context_x: r.right(), inner: None, chips, title_role: 0,
         }
     }
 
-    /// 布局预览必须用真实窗口截图，而不是手绘示意图：三个窗格的 UV 必须
-    /// 落在截图里各自的固定竖带 + 正文高度段上，且都在 0..1 内。
+    /// 三个窗格的 UV 必须落在参考图的固定区域且保持在 0..1 内。
     #[test]
     fn panes_crop_real_screenshot_regions() {
         for (k, x0, x1) in [
@@ -1036,7 +1022,7 @@ mod tests {
         assert!(pane_uv(LayoutKind::CommandBar).is_none());
     }
 
-    /// 真实截图资产必须够 1320×840 的 RGB 长度，否则会被静默跳过退化成手绘。
+    /// 参考图资产必须够 1320×840 的 RGB 长度，否则跳过预览。
     #[test]
     fn real_screenshot_asset_is_complete() {
         let img = decode_ref().expect("window.png 必须能解码");

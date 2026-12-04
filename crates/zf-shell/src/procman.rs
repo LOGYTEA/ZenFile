@@ -6,8 +6,6 @@
 //! two `GetProcessTimes` samples normalised against system busy time and the
 //! logical processor count (a single core fully busy reads as 100%).
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,10 +25,8 @@ pub struct ProcInfo {
     pub mem: u64,
     /// Private commit in bytes.
     pub private_bytes: u64,
-    pub read_bytes: u64,
-    pub write_bytes: u64,
     /// Bytes per second, derived from two IO counter samples. Cumulative
-    /// `read_bytes`/`write_bytes` are kept for sorting; this is what the UI shows.
+    /// read/write counters stay worker-local; this is what the UI shows.
     pub io_rate: u64,
     pub priority: String,
     pub efficiency: bool,
@@ -50,6 +46,8 @@ pub struct Snapshot {
     /// Ring buffers, oldest first, one sample per refresh.
     pub cpu_hist: Vec<f32>,
     pub mem_hist: Vec<f32>,
+    /// 采样失败原因；进程页当前不显示它，保留供失败态提示接入。
+    #[allow(dead_code)]
     pub error: Option<String>,
     pub sampled_at: Option<Instant>,
 }
@@ -148,10 +146,6 @@ fn proc_icon(path: &str) -> Option<Arc<(Vec<u8>, u32, u32)>> {
         g.insert(path.to_owned(), got.clone());
     }
     got
-}
-
-pub fn generation() -> u64 {
-    state().lock().map(|s| s.gen).unwrap_or(0)
 }
 
 pub fn snapshot() -> Option<Snapshot> {
@@ -368,6 +362,88 @@ pub fn set_suspended(_pid: u32, _suspended: bool) -> Result<String, String> {
 }
 
 #[cfg(windows)]
+fn filetime_ticks(f: &windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+}
+
+#[cfg(windows)]
+fn process_sample(
+    pid: u32,
+    users: &mut HashMap<u32, String>,
+) -> ((u64, u64), String, u64, u64, u64, u64, String, bool, u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetPriorityClass, GetProcessHandleCount, GetProcessInformation, GetProcessIoCounters,
+        GetProcessTimes, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+        IO_COUNTERS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut cur = (0u64, 0u64);
+    let mut path = String::new();
+    let mut mem = 0u64;
+    let mut private = 0u64;
+    let mut read = 0u64;
+    let mut written = 0u64;
+    let mut priority = String::from("未知");
+    let mut efficiency = false;
+    let mut handles = 0u32;
+    let h: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !h.is_null() {
+        let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe {
+            (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed())
+        };
+        if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0 {
+            cur = (filetime_ticks(&k), filetime_ticks(&u));
+        }
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if unsafe {
+            GetProcessMemoryInfo(
+                h,
+                &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+                pmc.cb,
+            )
+        } != 0
+        {
+            mem = pmc.WorkingSetSize as u64;
+            private = pmc.PrivateUsage as u64;
+        }
+        let mut io: IO_COUNTERS = unsafe { std::mem::zeroed() };
+        if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
+            read = io.ReadTransferCount;
+            written = io.WriteTransferCount;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0 {
+            path = from_wide(&buf[..(len as usize).min(buf.len())]);
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = users.entry(pid) {
+            if let Some(u) = user_name(h) { e.insert(u); }
+        }
+        unsafe { GetProcessHandleCount(h, &mut handles); }
+        priority = priority_name(unsafe { GetPriorityClass(h) });
+        let mut power = PROCESS_POWER_THROTTLING_STATE {
+            Version: 1,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        efficiency = unsafe { GetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &mut power as *mut _ as *mut _,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) } != 0 && power.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0;
+        unsafe { CloseHandle(h) };
+    }
+    (cur, path, mem, private, read, written, priority, efficiency, handles)
+}
+
+#[cfg(windows)]
 fn collect(
     prev_proc: &HashMap<u32, (u64, u64)>,
     prev_io: &HashMap<u32, (u64, u64)>,
@@ -375,21 +451,13 @@ fn collect(
     prev_sys: (u64, u64, u64),
     mut users: HashMap<u32, String>,
 ) -> Collected {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess,
-        QueryFullProcessImageNameW, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let ticks = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
 
     // Real elapsed seconds between IO samples; guards against a zero/short gap.
     let io_secs = prev_io_at.map(|t| t.elapsed().as_secs_f64())
@@ -413,7 +481,7 @@ fn collect(
         (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed())
     };
     let sys_delta = if unsafe { GetSystemTimes(&mut idle, &mut kern, &mut usr) } != 0 {
-        let (i, k, u) = (ticks(&idle), ticks(&kern), ticks(&usr));
+        let (i, k, u) = (filetime_ticks(&idle), filetime_ticks(&kern), filetime_ticks(&usr));
         out.sys = (i, k, u);
         let d = (k + u).saturating_sub(prev_sys.1 + prev_sys.2);
         let idle_d = i.saturating_sub(prev_sys.0);
@@ -444,72 +512,8 @@ fn collect(
     while ok != 0 {
         let pid = pe.th32ProcessID;
         let name = from_wide(&pe.szExeFile);
-        let mut cur = (0u64, 0u64);
-        let mut path = String::new();
-        let mut mem = 0u64;
-        let mut private = 0u64;
-        let mut read = 0u64;
-        let mut written = 0u64;
-        let mut priority = String::from("未知");
-        let mut efficiency = false;
-        let mut handles = 0u32;
-        let h: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !h.is_null() {
-            let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe {
-                (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed())
-            };
-            if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0 {
-                cur = (ticks(&k), ticks(&u));
-            }
-            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
-            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-            if unsafe {
-                GetProcessMemoryInfo(
-                    h,
-                    &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX
-                        as *mut windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS,
-                    pmc.cb,
-                )
-            } != 0
-            {
-                mem = pmc.WorkingSetSize as u64;
-                private = pmc.PrivateUsage as u64;
-            }
-            let mut io: IO_COUNTERS = unsafe { std::mem::zeroed() };
-            if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
-                read = io.ReadTransferCount;
-                written = io.WriteTransferCount;
-            }
-            let mut buf = vec![0u16; 1024];
-            let mut len = buf.len() as u32;
-            if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0 {
-                path = from_wide(&buf[..(len as usize).min(buf.len())]);
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = users.entry(pid) {
-                if let Some(u) = user_name(h) { e.insert(u); }
-            }
-            unsafe {
-                use windows_sys::Win32::System::Threading::GetProcessHandleCount;
-                GetProcessHandleCount(h, &mut handles);
-            }
-            unsafe {
-                use windows_sys::Win32::System::Threading::{
-                    GetPriorityClass, GetProcessInformation, ProcessPowerThrottling,
-                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-                };
-                priority = priority_name(GetPriorityClass(h));
-                let mut power = PROCESS_POWER_THROTTLING_STATE {
-                    Version: 1,
-                    ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                    StateMask: 0,
-                };
-                efficiency = GetProcessInformation(
-                    h, ProcessPowerThrottling, &mut power as *mut _ as *mut _,
-                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-                ) != 0 && power.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0;
-            }
-            unsafe { CloseHandle(h) };
-        }
+        let (cur, path, mem, private, read, written, priority, efficiency, handles) =
+            process_sample(pid, &mut users);
         let total = cur.0 + cur.1;
         let delta = total.saturating_sub(prev_proc.get(&pid).copied().map(|(k, u)| k + u).unwrap_or(total));
         let cpu = if sys_delta.0 > 0 {
@@ -543,8 +547,6 @@ fn collect(
             cpu,
             mem,
             private_bytes: private,
-            read_bytes: read,
-            write_bytes: written,
             io_rate,
             priority,
             efficiency,

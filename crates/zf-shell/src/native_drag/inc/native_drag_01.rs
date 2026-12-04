@@ -64,10 +64,8 @@ mod win {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Shell::{
-        CIDLData_CreateFromIDArray, ILFree, SHGetFileInfoW, SHParseDisplayName,
-        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
-    use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, DrawIconEx,
         EnumWindows, GetCursorPos, GetParent, GetWindowRect, GetWindowTextW,
@@ -152,9 +150,7 @@ mod win {
         unsafe { (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0 }
     }
 
-    /// CF_HDROP payload, kept as a documented reference and covered by unit
-    /// tests. The live drag uses the Shell's own data object instead.
-    #[allow(dead_code)]
+    /// CF_HDROP payload, shared by the clipboard writer and the data object.
     fn build_hdrop(paths: &[PathBuf]) -> Vec<u8> {
         let mut words: Vec<u16> = Vec::new();
         for p in paths { words.extend_from_slice(&wide(p.as_os_str())); }
@@ -212,6 +208,10 @@ mod win {
         b'f' as u16, b'f' as u16, b'e' as u16, b'c' as u16, b't' as u16, 0,
     ];
 
+    /// OpenClipboard 的重试次数：别的进程持有剪贴板是常态，一次失败就放弃会
+    /// 让「复制」静默落空。
+    const CLIPBOARD_TRIES: usize = 6;
+
     pub(super) fn write_clipboard(paths: &[PathBuf], cut: bool) -> bool {
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
@@ -222,7 +222,14 @@ mod win {
         let hdrop = build_hdrop(paths);
         let effect = clipboard_effect(cut);
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+            // 剪贴板被别的进程占着时 OpenClipboard 会瞬时失败；复制必须落到
+            // 系统剪贴板，否则粘贴会拿到上一个程序的旧内容。
+            let mut opened = false;
+            for _ in 0..CLIPBOARD_TRIES {
+                if OpenClipboard(std::ptr::null_mut()) != 0 { opened = true; break; }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !opened { return false; }
             let _ = EmptyClipboard();
             let mem = GlobalAlloc(GMEM_FLAGS, hdrop.len());
             if mem.is_null() { CloseClipboard(); return false; }
@@ -237,6 +244,10 @@ mod win {
             CloseClipboard();
         }
         true
+    }
+
+    pub(super) fn clipboard_sequence() -> u32 {
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
     }
 
     pub(super) fn read_clipboard() -> Option<(Vec<PathBuf>, bool)> {
@@ -571,34 +582,6 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
         *slot = Some((hwnd as isize, owner_pid, obj as usize));
         drop_diag("register_ok", || format!("hwnd={:#x} pid={owner_pid}", hwnd as isize));
         Ok(())
-    }
-
-    /// Reference implementation kept for diagnostics. The live drag uses
-    /// `hdrop_data_object` below, which serves CF_HDROP directly.
-    #[allow(dead_code)]
-    fn shell_data_object(paths: &[PathBuf]) -> Option<*mut c_void> {
-        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
-        for p in paths {
-            let w = wide(p.as_os_str());
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            let hr = unsafe {
-                SHParseDisplayName(w.as_ptr(), std::ptr::null_mut(), &mut pidl, 0,
-                                   std::ptr::null_mut())
-            };
-            if hr != S_OK || pidl.is_null() {
-                for q in &pidls { unsafe { ILFree(*q); } }
-                return None;
-            }
-            pidls.push(pidl);
-        }
-        let mut obj: *mut c_void = std::ptr::null_mut();
-        let hr = unsafe {
-            CIDLData_CreateFromIDArray(
-                std::ptr::null(), pidls.len() as u32,
-                pidls.as_ptr() as *const *const ITEMIDLIST, &mut obj)
-        };
-        for q in &pidls { unsafe { ILFree(*q); } }
-        if hr == S_OK && !obj.is_null() { Some(obj) } else { None }
     }
 
     const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);

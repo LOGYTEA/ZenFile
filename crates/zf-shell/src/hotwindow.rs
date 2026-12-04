@@ -8,11 +8,6 @@ pub enum OpenCommand {
     Path(PathBuf),
 }
 
-pub fn command_path(raw: &str) -> OpenCommand {
-    if raw.is_empty() { return OpenCommand::ThisPc; }
-    OpenCommand::Path(PathBuf::from(raw))
-}
-
 pub fn command_bytes(command: &OpenCommand) -> Vec<u8> {
     match command {
         OpenCommand::ThisPc => Vec::new(),
@@ -316,6 +311,7 @@ impl CommandWatcher {
         Self { dir, pid, ctx: ctx.clone(), stop }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
     }
@@ -558,7 +554,6 @@ mod tests {
         // 「机器上有个正在运行的实例」，必须跳过，否则每次开着软件跑
         // 测试都会假失败。
         if !claim_hot_instance() {
-            eprintln!("skip: another live ZenFile holds the hot slot");
             return;
         }
         assert!(!claim_hot_instance(), "a second hot window must be rejected");

@@ -112,20 +112,13 @@ pub struct SpeedCache {
 }
 
 impl SpeedCache {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get(&self, key: &str) -> Option<u32> {
         self.entries.get(key).copied()
     }
 
     pub fn insert(&mut self, key: String, value: u32) {
         self.entries.insert(key, value);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -151,22 +144,12 @@ pub fn speed_cache_key(_root: &Path) -> Option<String> {
     None
 }
 
-/// 采集除速度外的全部字段。供后台线程调用：允许几百 ms，绝不 panic，
-/// 任何一项取不到就降级（字段留空 / `None` / evidence 里写明）。
-pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
-    let bus = bus_and_removable(root);
-    let (capacity, cap_src) = drive_capacity(root);
-    if bus.is_none() && capacity.is_none() {
-        return None; // 既问不到总线也问不到容量：不是可识别的本地卷
-    }
-    let capacity = capacity.unwrap_or(0);
-
-    let mut evidence: Vec<(&'static str, String)> = Vec::new();
-
-    // ---- 总线 ----
-    let bus_type = bus.map(|(b, _)| b);
-    let removable = bus.map(|(_, r)| r).unwrap_or(false);
-    let channel = match bus_type {
+fn probe_channel(
+    root: &Path,
+    bus_type: Option<u32>,
+    evidence: &mut Vec<(&'static str, String)>,
+) -> String {
+    match bus_type {
         Some(17) => match pcie_link_for_drive(root) {
             Some((gen, lanes)) => {
                 evidence.push((
@@ -189,10 +172,7 @@ pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
         Some(bt) => {
             evidence.push((
                 "通道·协议",
-                format!(
-                    "STORAGE_DEVICE_DESCRIPTOR.BusType={bt} → {}",
-                    bus_label(bt)
-                ),
+                format!("STORAGE_DEVICE_DESCRIPTOR.BusType={bt} → {}", bus_label(bt)),
             ));
             bus_label(bt).to_owned()
         }
@@ -203,12 +183,16 @@ pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
             ));
             "未知总线".to_owned()
         }
-    };
+    }
+}
 
-    // ---- 介质 ----
-    // seek penalty 是「该设备是否有寻道代价」：机械盘 true，闪存盘 false。
-    // USB 可移动设备（U 盘）不是 SSD 也不是 HDD，按 spec §4 单列「U 盘」。
-    let media = match (bus_type, incurs_seek_penalty(root)) {
+fn probe_media(
+    root: &Path,
+    bus_type: Option<u32>,
+    removable: bool,
+    evidence: &mut Vec<(&'static str, String)>,
+) -> &'static str {
+    match (bus_type, incurs_seek_penalty(root)) {
         (Some(7), _) if removable => {
             evidence.push((
                 "介质",
@@ -237,41 +221,58 @@ pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
             ));
             media_label(0)
         }
-    };
+    }
+}
 
-    // ---- 连接方式 ----
-    let link = if bus_type == Some(7) {
-        if usb_has_intermediate_hub(root) {
-            let hub = usb_chain_has_usb2(root)
-                .map(|d| format!("（父链设备：{d}）"))
-                .unwrap_or_default();
-            evidence.push((
-                "连接方式",
-                format!("BusType=USB，父链含中间 USB HUB{hub} → 经 USB HUB"),
-            ));
-            "经 USB HUB".to_owned()
-        } else {
-            evidence.push((
-                "连接方式",
-                "BusType=USB，父链直达 USB 根控制器，无中间 HUB → 直连".to_owned(),
-            ));
-            "直连".to_owned()
-        }
-    } else {
+fn probe_link(
+    root: &Path,
+    bus_type: Option<u32>,
+    evidence: &mut Vec<(&'static str, String)>,
+) -> String {
+    if bus_type != Some(7) {
         evidence.push((
             "连接方式",
             "非 USB 总线，控制器即直连通道 → 直连".to_owned(),
         ));
+        return "直连".to_owned();
+    }
+    if usb_has_intermediate_hub(root) {
+        let hub = usb_chain_has_usb2(root)
+            .map(|d| format!("（父链设备：{d}）"))
+            .unwrap_or_default();
+        evidence.push((
+            "连接方式",
+            format!("BusType=USB，父链含中间 USB HUB{hub} → 经 USB HUB"),
+        ));
+        "经 USB HUB".to_owned()
+    } else {
+        evidence.push((
+            "连接方式",
+            "BusType=USB，父链直达 USB 根控制器，无中间 HUB → 直连".to_owned(),
+        ));
         "直连".to_owned()
-    };
+    }
+}
 
-    // ---- 形态 ----
+/// 采集除速度外的全部字段。供后台线程调用：允许几百 ms，绝不 panic，
+/// 任何一项取不到就降级（字段留空 / `None` / evidence 里写明）。
+pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
+    let bus = bus_and_removable(root);
+    let (capacity, cap_src) = drive_capacity(root);
+    if bus.is_none() && capacity.is_none() {
+        return None; // 既问不到总线也问不到容量：不是可识别的本地卷
+    }
+    let capacity = capacity.unwrap_or(0);
+    let mut evidence: Vec<(&'static str, String)> = Vec::new();
+    let bus_type = bus.map(|(b, _)| b);
+    let removable = bus.map(|(_, r)| r).unwrap_or(false);
+    let channel = probe_channel(root, bus_type, &mut evidence);
+    let media = probe_media(root, bus_type, removable, &mut evidence);
+    let link = probe_link(root, bus_type, &mut evidence);
     evidence.push((
         "形态",
         "Windows 不向应用暴露硬盘物理形态（M.2/2.5″/3.5″），无法自动识别".to_owned(),
     ));
-
-    // ---- 容量 ----
     evidence.push((
         "容量",
         if capacity > 0 {
@@ -280,15 +281,10 @@ pub fn probe_drive(root: &Path) -> Option<DiskInfo> {
             format!("{cap_src}（取不到）")
         },
     ));
-
-    // ---- 顺序读（Task 3 填）----
-    // `probe_drive` 本身不测速：测速要读 2 GiB，必须由调用方决定什么时候付这笔
-    // 开销（`fill_seq_read` / `probe_drive_full`）。
     evidence.push((
         "顺序读取",
         "未测（需调用 fill_seq_read 才会实测顺序读）".to_owned(),
     ));
-
     Some(DiskInfo {
         media,
         channel,
@@ -310,11 +306,6 @@ pub struct SeqReadSample {
     pub file: PathBuf,
     /// 是否退化成带系统缓存的普通读（正常应恒为 false）
     pub buffered: bool,
-}
-
-/// 只读测量已有大文件，不创建临时文件。
-pub fn measure_seq_read(root: &Path) -> Option<u32> {
-    measure_seq_read_detail(root).map(|s| s.mbps)
 }
 
 /// 同 `measure_seq_read`，额外返回每轮读数与所用文件。
@@ -380,16 +371,7 @@ pub fn fill_seq_read(info: &mut DiskInfo, root: &Path) {
     }
 }
 
-/// `probe_drive` + `fill_seq_read`。后台线程用这个；会多花几秒读 2 GiB。
-pub fn probe_drive_full(root: &Path) -> Option<DiskInfo> {
-    let mut info = probe_drive(root)?;
-    fill_seq_read(&mut info, root);
-    Some(info)
-}
-
-// ---------------------------------------------------------------------------
 // 缓存 + 后台采集（Task 4）
-// ---------------------------------------------------------------------------
 
 /// 已采集完成的结果。键 = `cache_key()`。
 ///
@@ -554,9 +536,7 @@ pub fn usb_chain_has_usb2(root: &Path) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Windows 采集实现
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -680,18 +660,18 @@ fn split_multi(buf: &[u16]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur: Vec<u16> = Vec::new();
     for &c in buf {
-        if c == 0 {
-            if cur.is_empty() {
-                if out.is_empty() {
-                    continue;
-                }
-                break; // 双 NUL：列表结束
-            }
-            out.push(String::from_utf16_lossy(&cur));
-            cur.clear();
-        } else {
+        if c != 0 {
             cur.push(c);
+            continue;
         }
+        if cur.is_empty() {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        out.push(String::from_utf16_lossy(&cur));
+        cur.clear();
     }
     if !cur.is_empty() {
         out.push(String::from_utf16_lossy(&cur));
@@ -1154,9 +1134,7 @@ fn usb_has_intermediate_hub(root: &Path) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
 // 顺序读实测（无缓冲 + 多轮中位数）
-// ---------------------------------------------------------------------------
 
 /// 无缓冲 I/O 的对齐粒度。`FILE_FLAG_NO_BUFFERING` 要求读缓冲的起始地址、
 /// 读取长度、文件偏移三者都按卷扇区对齐；4096 是 NTFS / exFAT 的实际扇区大小，

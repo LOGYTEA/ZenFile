@@ -30,7 +30,7 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
     // 精简版没有系统集成实现，标签页整块不出现，安装向导保持单页流程。
     #[cfg(feature = "plugins")]
     {
-        tabs(app, ui, t, w);
+        tabs(app, ui, t);
         ui.add_space(10.0);
     }
 
@@ -49,7 +49,7 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
     }
 }
 
-fn tabs(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
+fn tabs(app: &mut Setup, ui: &mut Ui, t: &Pal) {
     let seg_w = 92.0;
     let seg_h = 26.0;
     let total_w = seg_w * 2.0 + 4.0;
@@ -83,7 +83,67 @@ fn tabs(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
                 fmt_size(crate::install::total_bytes(&app.options()))))
                 .size(10.0).color(t.text_faint));
         });
-        let _ = w;
+    });
+}
+
+fn component_card(app: &mut Setup, ui: &mut Ui, t: &Pal, i: usize, c: &payload::Component, cw: f32, on: bool) {
+    ui.allocate_ui_with_layout(vec2(cw, 86.0), Layout::top_down(Align::LEFT), |ui| {
+        let sel = smooth(ui.ctx(), egui::Id::new(("zf-comp-sel", i)),
+            if on { 1.0 } else { 0.0 }, 18.0);
+        let fr = Frame::NONE
+            .fill(mix(t.bg, t.accent_soft, sel * 0.85))
+            .stroke(Stroke::new(1.0 + sel * 0.4, mix(t.border, t.accent, sel)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(12, 9));
+        let inner = fr.show(ui, |ui| {
+            ui.set_width(cw - 24.0);
+            ui.horizontal(|ui| {
+                let (boxr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                draw_check(ui.painter(), boxr, sel, t);
+                ui.add_space(4.0);
+                ui.label(RichText::new(c.name).size(11.5).color(t.text).strong());
+                let tc = if c.required { t.accent }
+                         else if on { t.ok } else { t.text_faint };
+                let right = ui.max_rect().right() - 6.0;
+                badge(ui.painter(), Pos2::new(right, ui.cursor().min.y + 8.0), tc, c.tag);
+            });
+            ui.add_space(3.0);
+            ui.add(Label::new(RichText::new(c.desc).size(9.6).color(t.text_sub)).wrap());
+            ui.add_space(2.0);
+            ui.add(Label::new(RichText::new(format!("包含：{}", COMP_INCLUDES[i]))
+                .size(9.2).color(t.text_faint)).wrap());
+        });
+        let resp = ui.interact(inner.response.rect,
+            egui::Id::new(("zf-comp-card", i)), Sense::click());
+        if resp.clicked() && !c.required {
+            if on { app.comps.remove(c.key); }
+            else { app.comps.insert(c.key.to_owned()); }
+        }
+    });
+}
+
+fn takeover_card(app: &mut Setup, ui: &mut Ui, t: &Pal, i: usize, tk: &payload::Takeover, cw: f32, on: bool) {
+    ui.allocate_ui_with_layout(vec2(cw, 40.0), Layout::top_down(Align::LEFT), |ui| {
+        let sel = smooth(ui.ctx(), egui::Id::new(("zf-take-sel", i)),
+            if on { 1.0 } else { 0.0 }, 18.0);
+        let fr = Frame::NONE
+            .fill(mix(t.bg, t.accent_soft, sel * 0.85))
+            .stroke(Stroke::new(1.0 + sel * 0.4, mix(t.border, t.accent, sel)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(11, 7));
+        let inner = fr.show(ui, |ui| {
+            ui.set_width(cw - 22.0);
+            ui.horizontal(|ui| {
+                let (boxr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                draw_check(ui.painter(), boxr, sel, t);
+                ui.add_space(4.0);
+                ui.label(RichText::new(tk.name).size(10.8).color(t.text));
+            });
+            ui.add(Label::new(RichText::new(tk.desc).size(9.2).color(t.text_faint)).truncate());
+        });
+        let resp = ui.interact(inner.response.rect,
+            egui::Id::new(("zf-take-card", i)), Sense::click());
+        if resp.clicked() { app.takeover ^= tk.bit; }
     });
 }
 
@@ -97,48 +157,7 @@ fn components(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
                 let i = row * 2 + col;
                 let Some(c) = payload::COMPONENTS.get(i) else { continue };
                 let on = c.required || app.comps.contains(c.key);
-                ui.allocate_ui_with_layout(vec2(cw, 86.0),
-                    Layout::top_down(Align::LEFT), |ui| {
-                        let sel = smooth(ui.ctx(),
-                            egui::Id::new(("zf-comp-sel", i)),
-                            if on { 1.0 } else { 0.0 }, 18.0);
-                        let fr = Frame::NONE
-                            .fill(mix(t.bg, t.accent_soft, sel * 0.85))
-                            .stroke(Stroke::new(1.0 + sel * 0.4,
-                                                mix(t.border, t.accent, sel)))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(egui::Margin::symmetric(12, 9));
-                        let inner = fr.show(ui, |ui| {
-                            ui.set_width(cw - 24.0);
-                            ui.horizontal(|ui| {
-                                let (boxr, _) = ui.allocate_exact_size(
-                                    vec2(16.0, 16.0), Sense::hover());
-                                draw_check(ui.painter(), boxr, sel, t);
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(c.name).size(11.5)
-                                    .color(t.text).strong());
-                                let tc = if c.required { t.accent }
-                                         else if on { t.ok } else { t.text_faint };
-                                let right = ui.max_rect().right() - 6.0;
-                                badge(ui.painter(),
-                                      Pos2::new(right, ui.cursor().min.y + 8.0),
-                                      tc, c.tag);
-                            });
-                            ui.add_space(3.0);
-                            ui.add(Label::new(RichText::new(c.desc).size(9.6)
-                                .color(t.text_sub)).wrap());
-                            ui.add_space(2.0);
-                            ui.add(Label::new(RichText::new(
-                                format!("包含：{}", COMP_INCLUDES[i]))
-                                .size(9.2).color(t.text_faint)).wrap());
-                        });
-                        let resp = ui.interact(inner.response.rect,
-                            egui::Id::new(("zf-comp-card", i)), Sense::click());
-                        if resp.clicked() && !c.required {
-                            if on { app.comps.remove(c.key); }
-                            else { app.comps.insert(c.key.to_owned()); }
-                        }
-                    });
+                component_card(app, ui, t, i, c, cw, on);
             }
         });
         if row == 0 { ui.add_space(8.0); }
@@ -155,34 +174,7 @@ fn takeover(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
                 let i = row * 2 + col;
                 let Some(tk) = payload::TAKEOVERS.get(i) else { continue };
                 let on = app.takeover & tk.bit != 0;
-                ui.allocate_ui_with_layout(vec2(cw, 40.0),
-                    Layout::top_down(Align::LEFT), |ui| {
-                        let sel = smooth(ui.ctx(),
-                            egui::Id::new(("zf-take-sel", i)),
-                            if on { 1.0 } else { 0.0 }, 18.0);
-                        let fr = Frame::NONE
-                            .fill(mix(t.bg, t.accent_soft, sel * 0.85))
-                            .stroke(Stroke::new(1.0 + sel * 0.4,
-                                                mix(t.border, t.accent, sel)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(11, 7));
-                        let inner = fr.show(ui, |ui| {
-                            ui.set_width(cw - 22.0);
-                            ui.horizontal(|ui| {
-                                let (boxr, _) = ui.allocate_exact_size(
-                                    vec2(13.0, 13.0), Sense::hover());
-                                draw_check(ui.painter(), boxr, sel, t);
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(tk.name).size(10.8)
-                                    .color(t.text));
-                            });
-                            ui.add(Label::new(RichText::new(tk.desc).size(9.2)
-                                .color(t.text_faint)).truncate());
-                        });
-                        let resp = ui.interact(inner.response.rect,
-                            egui::Id::new(("zf-take-card", i)), Sense::click());
-                        if resp.clicked() { app.takeover ^= tk.bit; }
-                    });
+                takeover_card(app, ui, t, i, tk, cw, on);
             }
         });
         if row < 2 { ui.add_space(8.0); }

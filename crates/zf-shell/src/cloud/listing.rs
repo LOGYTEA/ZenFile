@@ -50,6 +50,7 @@ impl ListingCache {
         Some(value.entries.clone())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert(
         &mut self,
         key: ListingCacheKey,
@@ -96,6 +97,7 @@ impl ListingCache {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -283,6 +285,7 @@ fn stale_cloud_list_results_are_rejected() {
     ));
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn assert_entries_eq(actual: &[Entry], expected: &[Entry]) {
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
@@ -295,6 +298,7 @@ fn assert_entries_eq(actual: &[Entry], expected: &[Entry]) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn cached_entry(name: &str) -> Entry {
     Entry {
         name: name.to_owned(),
@@ -596,6 +600,7 @@ fn cloud_provider_list_caps_mapped_entries_at_twenty_thousand() {
     assert_eq!(entries[19_999].modified, 19_999);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn await_list(job: ListJob) -> Result<Vec<Entry>, CloudError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -611,9 +616,11 @@ fn await_list(job: ListJob) -> Result<Vec<Entry>, CloudError> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct TempRoot(PathBuf);
 
 impl TempRoot {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new() -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)

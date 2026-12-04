@@ -1,8 +1,7 @@
 //! 设置 > 插件：VSCode 风格的插件目录。
 //!
-//! 两个子页共用一个卡片渲染器：已安装页展示真实清单与可展开的设置，
-//! 市场页展示尚未安装的目录条目与运营轮播。所有数据都来自
-//! `zenfile_core::plugins`，等在线仓库接入后只需替换数据源。
+//! 两个子页共用一个卡片渲染器：已安装页展示真实清单，市场页展示在线目录。
+//! 数据全部来自 `zenfile_core::plugins`；在线仓库接入前目录为空，页面走空态。
 
 #![allow(clippy::too_many_arguments)]
 
@@ -35,6 +34,15 @@ fn icon_of(s: &str) -> MonoIcon {
         "pin" => MonoIcon::Pin,
         "link" => MonoIcon::Link,
         "folder" => MonoIcon::FolderOpen,
+        // 插件类别：图标名与插件自身用途对上，未登记的仍退回拼图。
+        "archive" => MonoIcon::HardDrive,
+        "reader" => MonoIcon::Document,
+        "office" => MonoIcon::Document,
+        "index" => MonoIcon::Search,
+        "export" => MonoIcon::Share,
+        "recovery" => MonoIcon::History,
+        "openwith" => MonoIcon::Open,
+        "video" => MonoIcon::Video,
         _ => MonoIcon::Puzzle,
     }
 }
@@ -207,7 +215,7 @@ fn card(
 
 fn card_grid(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
-    x: f32, w: f32, y: f32, cards: &[Card], tag: &str, clip: Rect,
+    x: f32, w: f32, y: f32, cards: &[Card], tag: &str, empty: &str, clip: Rect,
 ) -> (f32, Option<String>) {
     if cards.is_empty() {
         let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, 96.0));
@@ -216,7 +224,7 @@ fn card_grid(
             p.rect_filled(r, CornerRadius::same(10), t.control_bg);
             p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0_f32, t.control_border),
                           egui::StrokeKind::Inside);
-            text(p, r.center(), Align2::CENTER_CENTER, "没有匹配的插件", 12.0, t.text_sub);
+            text(p, r.center(), Align2::CENTER_CENTER, empty, 12.0, t.text_sub);
         }
         return (96.0, None);
     }
@@ -234,9 +242,7 @@ fn card_grid(
     (rows as f32 * (CARD_H + GAP) - GAP, picked)
 }
 
-// ---------------------------------------------------------------------------
 // 子页切换
-// ---------------------------------------------------------------------------
 
 pub(super) fn draw(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
@@ -321,9 +327,7 @@ fn draw_toast(d: &Draw, p: &Painter, x: f32, w: f32, clip: Rect) {
          11.0, anim::dim(t.text, a));
 }
 
-// ---------------------------------------------------------------------------
 // 已安装
-// ---------------------------------------------------------------------------
 
 fn installed_page(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
@@ -381,7 +385,8 @@ fn installed_page(
             button: "设置".into(), installed: true,
         });
     }
-    let (gh, picked) = card_grid(d, ui, p, x, w, cy, &cards, "installed", clip);
+    let (gh, picked) = card_grid(d, ui, p, x, w, cy, &cards, "installed",
+                                 "没有可显示的插件", clip);
     cy += gh + 16.0;
     // 内置插件卸载后仍可一键恢复，不需要重装主程序。
     for id in d.plugin_uninstalled.iter() {
@@ -431,7 +436,7 @@ fn recovery_section(
     let available = crate::loader::recovery_available()
         && probe.as_ref().and_then(|v| v.get("available")).and_then(|v| v.as_bool()).unwrap_or(false);
     let dest = recovery_setting(d, "default_dest");
-    section_title(p, x, y, w, "已删除文件恢复",
+    section_title(d, p, x, y, w, MonoIcon::History, "已删除文件恢复",
                   "只读扫描 NTFS 空闲 MFT 记录 · 需管理员权限", t, clip);
     let mut cy = y + 26.0;
 
@@ -588,8 +593,9 @@ fn detail_page(
     }
     cy += 100.0;
 
-    // ---- 设置项 ----------------------------------------------------------
-    section_title(p, x, cy, w, "插件设置", &format!("{} 项", settings.len()), t, clip);
+    // 设置项
+    section_title(d, p, x, cy, w, MonoIcon::Puzzle, "插件设置",
+                  &format!("{} 项", settings.len()), t, clip);
     cy += 26.0;
     let sy = cy;
     for (i, s) in settings.iter().enumerate() {
@@ -610,8 +616,8 @@ fn detail_page(
     }
     cy += settings.len().div_ceil(cols) as f32 * (PLUG_ROW_H + 8.0) + 14.0;
 
-    // ---- 本插件声明的扩展点 ----------------------------------------------
-    section_title(p, x, cy, w, "扩展点贡献",
+    // 本插件声明的扩展点
+    section_title(d, p, x, cy, w, MonoIcon::Link, "扩展点贡献",
                   &if points.is_empty() { "本插件未注册任何贡献".into() }
                    else { format!("{} 类 · 关闭后宿主不再消费", points.len()) },
                   t, clip);
@@ -641,7 +647,7 @@ fn detail_page(
         }
         let ir = Rect::from_min_size(
             egui::pos2(rr.left() + 14.0, rr.center().y - 10.0), Vec2::new(20.0, 20.0));
-        mono_icon(d, p, MonoIcon::Puzzle, ir, t.text);
+        mono_icon(d, p, extension_point_icon(*point), ir, t.text);
         let sw = Rect::from_min_size(
             egui::pos2(rr.right() - 46.0, rr.center().y - 10.0), Vec2::new(36.0, 20.0));
         let label_w = (sw.left() - (rr.left() + 46.0) - 6.0).max(28.0);
@@ -667,9 +673,10 @@ fn detail_page(
     }
     cy += points.len().div_ceil(cols).max(1) as f32 * (PLUG_ROW_H + 8.0) + 14.0;
 
-    // ---- 运行环境（压缩包后端） ------------------------------------------
+    // 运行环境（压缩包后端）
     if id == "zenfile.archive" {
-        section_title(p, x, cy, w, "运行环境", "由组件 DLL 报告", t, clip);
+        section_title(d, p, x, cy, w, MonoIcon::Settings, "运行环境",
+                      "由组件 DLL 报告", t, clip);
         cy += 26.0;
         let caps = crate::loader::archive_capabilities_json().unwrap_or_default();
         let v = serde_json::from_str::<serde_json::Value>(&caps)
@@ -693,15 +700,16 @@ fn detail_page(
             set_info(d, p, ir1, MonoIcon::HardDrive, "当前压缩后端", desc, &value);
         }
         if ir2.intersects(clip) {
-            set_info(d, p, ir2, MonoIcon::Apps, "已登记格式",
+            set_info(d, p, ir2, MonoIcon::Document, "已登记格式",
                      "含 tar 组合扩展与分卷卷组", &format!("{fmts} 种"));
         }
         cy += PLUG_ROW_H + 22.0;
     }
 
-    // ---- 索引状态（zenfile.index 专属） ----------------------------------
+    // 索引状态（zenfile.index 专属）
     if id == "zenfile.index" {
-        section_title(p, x, cy, w, "索引状态", "由组件 DLL 实时报告", t, clip);
+        section_title(d, p, x, cy, w, MonoIcon::Search, "索引状态",
+                      "由组件 DLL 实时报告", t, clip);
         cy += 26.0;
         let v = serde_json::from_str::<serde_json::Value>(&d.index_status)
             .unwrap_or(serde_json::Value::Null);
@@ -733,10 +741,10 @@ fn detail_page(
                      &format!("{} 项", grouped_count(entries)));
         }
         if cells[1].intersects(clip) {
-            set_info(d, p, cells[1], MonoIcon::Refresh, "当前状态", &detail, state_word);
+            set_info(d, p, cells[1], MonoIcon::Info, "当前状态", &detail, state_word);
         }
         if cells[2].intersects(clip) {
-            set_info(d, p, cells[2], MonoIcon::FolderOpen, "快照",
+            set_info(d, p, cells[2], MonoIcon::HardDrive, "快照",
                      &fit(p, dbp, 10.0, third - 30.0),
                      if built > 0 { "已落盘" } else { "未生成" });
         }
@@ -761,13 +769,14 @@ fn detail_page(
         cy += 44.0;
     }
 
-    // ---- 已删除文件恢复（zenfile.recovery 专属） --------------------------
+    // 已删除文件恢复（zenfile.recovery 专属）
     if id == "zenfile.recovery" {
         cy = recovery_section(d, ui, p, x, w, cy, clip);
     }
 
-    // ---- 插件生命周期 ----------------------------------------------------
-    section_title(p, x, cy, w, "插件生命周期", "禁用 / 卸载后可随时恢复", t, clip);
+    // 插件生命周期
+    section_title(d, p, x, cy, w, MonoIcon::Power, "插件生命周期",
+                  "禁用 / 卸载后可随时恢复", t, clip);
     cy += 26.0;
     let bw = 116.0;
     let b1 = Rect::from_min_size(egui::pos2(x, cy), Vec2::new(bw, 30.0));
@@ -815,39 +824,95 @@ fn plugin_setting_icon(key: &str, kind: SettingKind) -> MonoIcon {
             "word_wrap" => MonoIcon::Text, "syntax_highlight" => MonoIcon::Color,
             "auto_pair" => MonoIcon::Link, "completion" => MonoIcon::Keyboard,
             "math_enabled" => MonoIcon::NumberRow, "auto_save" => MonoIcon::Clock,
-            "extract_to_subfolder" => MonoIcon::FolderOpen,
+            "extract_to_subfolder" | "index_dirs" => MonoIcon::FolderOpen,
             "show_in_context_menu" => MonoIcon::AppsList,
             "delete_after_extract" | "delete_after_compress" => MonoIcon::Delete,
-            "overwrite" => MonoIcon::Refresh,
-            _ => MonoIcon::Shield,
+            "overwrite" => MonoIcon::Copy,
+            "include_hidden" => MonoIcon::Eye,
+            "skip_system" | "allow_ops" => MonoIcon::Shield,
+            "auto_rebuild" => MonoIcon::Refresh,
+            "auto_schedule" => MonoIcon::Calendar,
+            "default_global" | "search_path" => MonoIcon::Search,
+            "show_charts" => MonoIcon::Spark,
+            "enabled" => MonoIcon::Checkmark,
+            "auto_idle" => MonoIcon::Moon,
+            "include_removable" => MonoIcon::HardDrive,
+            "include_optical" => MonoIcon::Document,
+            "include_network" => MonoIcon::Globe,
+            // 通用开关：勾选表示已启用。
+            _ => MonoIcon::Checkmark,
         },
         SettingKind::Choice => match key {
-            "default_encoding" => MonoIcon::Text, "font_size" => MonoIcon::View,
+            "default_encoding" => MonoIcon::Text, "font_size" => MonoIcon::ZoomIn,
             "default_view" => MonoIcon::AppsListDetail,
-            "compression_level" => MonoIcon::NumberRow,
+            "compression_level" | "max_depth" | "max_results" | "max_records" =>
+                MonoIcon::NumberRow,
+            "max_entries" | "max_file_mb" => MonoIcon::HardDrive,
+            "default_format" => MonoIcon::Document,
+            "match_mode" => MonoIcon::Filter,
+            "rebuild_interval_min" | "idle_minutes" => MonoIcon::Clock,
             _ => MonoIcon::Settings,
         },
-        SettingKind::Path => MonoIcon::FolderOpen,
-        SettingKind::Text => MonoIcon::Document,
+        SettingKind::Path => match key {
+            "plugin_background" => MonoIcon::Image,
+            _ => MonoIcon::FolderOpen,
+        },
+        SettingKind::Text => match key {
+            "roots" => MonoIcon::FolderOpen,
+            "exclude_dirs" => MonoIcon::EyeOff,
+            "schedule_start" | "schedule_end" => MonoIcon::Clock,
+            "password" => MonoIcon::LockClosed,
+            "plugin_accent" => MonoIcon::Color,
+            "endpoint" => MonoIcon::Link,
+            "api_key" => MonoIcon::Key,
+            "model" => MonoIcon::Spark,
+            "models" => MonoIcon::AppsList,
+            "providers" => MonoIcon::People,
+            "active" => MonoIcon::Checkmark,
+            "temperature" => MonoIcon::Options,
+            _ => MonoIcon::Document,
+        },
         SettingKind::Number => MonoIcon::NumberRow,
     }
 }
 
-/// 整页分区标题：左侧粗体 + 细分隔线 + 右侧说明。
-fn section_title(p: &Painter, x: f32, y: f32, w: f32, title: &str,
-                 note: &str, t: Theme, clip: Rect) {
+/// 整页分区标题：图标 + 左侧粗体 + 细分隔线 + 右侧说明。
+fn section_title(d: &mut Draw, p: &Painter, x: f32, y: f32, w: f32, icon: MonoIcon,
+                 title: &str, note: &str, t: Theme, clip: Rect) {
     let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, 22.0));
     if !r.intersects(clip) { return; }
-    text(p, egui::pos2(x, y + 11.0), Align2::LEFT_CENTER, title, 13.0, t.text);
+    // 14×14 与标题文字中线对齐，行高不变。
+    mono_icon(d, p, icon,
+              Rect::from_min_size(egui::pos2(x, y + 4.0), Vec2::new(14.0, 14.0)),
+              t.text_sub);
+    text(p, egui::pos2(x + 20.0, y + 11.0), Align2::LEFT_CENTER, title, 13.0, t.text);
     text(p, egui::pos2(x + w, y + 11.0), Align2::RIGHT_CENTER,
          &fit(p, note, 10.0, w * 0.5), 10.0, t.text_faint);
     p.line_segment([egui::pos2(x, y + 23.0), egui::pos2(x + w, y + 23.0)],
                    Stroke::new(1.0_f32, t.divider));
 }
 
-// ---------------------------------------------------------------------------
+/// 扩展点行图标：按扩展点语义取字形，同一页内互不同形。
+fn extension_point_icon(point: ExtensionPoint) -> MonoIcon {
+    match point {
+        ExtensionPoint::ContextMenu => MonoIcon::AppsList,
+        ExtensionPoint::UiOverlay => MonoIcon::PanelRight,
+        ExtensionPoint::ThemeColor => MonoIcon::Color,
+        ExtensionPoint::BackgroundImage => MonoIcon::Image,
+        ExtensionPoint::DesktopDock => MonoIcon::Desktop,
+        ExtensionPoint::FileOperation => MonoIcon::Copy,
+        ExtensionPoint::PropertyPage => MonoIcon::Info,
+        ExtensionPoint::MenuPatch => MonoIcon::AppsListDetail,
+        ExtensionPoint::SettingsPage => MonoIcon::Grid,
+        ExtensionPoint::HostChrome => MonoIcon::Maximize,
+        ExtensionPoint::UiInject => MonoIcon::PlugConnected,
+        ExtensionPoint::UiCustomize => MonoIcon::Options,
+        ExtensionPoint::PreviewProvider => MonoIcon::Eye,
+        ExtensionPoint::CommandBarButton => MonoIcon::Add,
+    }
+}
+
 // 插件市场（未安装）
-// ---------------------------------------------------------------------------
 
 fn market_page(
     d: &mut Draw, ui: &mut Ui, p: &Painter,
@@ -855,11 +920,11 @@ fn market_page(
 ) -> f32 {
     let t = d.theme;
     let mut cy = y;
+    let market_empty = marketplace().is_empty();
 
-    // 轮播宣传位
-    let carousel_h = 196.0;
-    carousel(d, ui, p, Rect::from_min_size(egui::pos2(x, cy), Vec2::new(w, carousel_h)), clip);
-    cy += carousel_h + 18.0;
+    // 轮播宣传位：无宣传位时高度为 0，不占版面。
+    let ch = carousel(d, ui, p, Rect::from_min_size(egui::pos2(x, cy), Vec2::new(w, 196.0)), clip);
+    if ch > 0.0 { cy += ch + 18.0; }
 
     // 仓库状态条
     let sr = Rect::from_min_size(egui::pos2(x, cy), Vec2::new(w, 34.0));
@@ -870,7 +935,7 @@ fn market_page(
         p.circle_filled(egui::pos2(sr.left() + 16.0, sr.center().y), 4.0,
                         anim::dim(Color32::from_rgb(0xE0, 0xA8, 0x3C), pulse));
         text(p, egui::pos2(sr.left() + 28.0, sr.center().y), Align2::LEFT_CENTER,
-             "在线插件仓库 · 尚未连接，当前展示随发行包提供的预览目录", 10.5, t.text_sub);
+             "在线插件仓库 · 尚未接入，市场目录为空", 10.5, t.text_sub);
         text(p, egui::pos2(sr.right() - 14.0, sr.center().y), Align2::RIGHT_CENTER,
              "仓库接口已预留", 10.0, t.text_faint);
     }
@@ -930,11 +995,14 @@ fn market_page(
 
     text(p, egui::pos2(x, cy), Align2::LEFT_CENTER,
          &format!("未安装  {}", cards.len()), 13.0, t.text);
-    text(p, egui::pos2(x + w, cy), Align2::RIGHT_CENTER,
-         "按热度排序  ·  数据为本地预览目录", 10.5, t.text_faint);
     cy += 22.0;
 
-    let (gh, picked) = card_grid(d, ui, p, x, w, cy, &cards, "market", clip);
+    let empty_note = if market_empty {
+        "市场暂未接入，内置插件见上方"
+    } else {
+        "没有匹配的插件"
+    };
+    let (gh, picked) = card_grid(d, ui, p, x, w, cy, &cards, "market", empty_note, clip);
     cy += gh + 16.0;
 
     // 市场卡片同样打开独立整页详情，保留列表滚动位置由外层页面处理。
@@ -943,7 +1011,9 @@ fn market_page(
         emit(d, Action::SetPluginDetail(Some(id)));
     }
     // 轮播自动切换需要持续的时间驱动
-    d.ctx.request_repaint_after(Duration::from_millis(100));
+    if !featured().is_empty() {
+        d.ctx.request_repaint_after(Duration::from_millis(100));
+    }
     cy - y
 }
 
@@ -1001,15 +1071,14 @@ fn market_detail_page(
     42.0 + 188.0 + 16.0
 }
 
-// ---------------------------------------------------------------------------
 // 轮播
-// ---------------------------------------------------------------------------
 
-fn carousel(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, clip: Rect) {
-    if !r.intersects(clip) { return; }
-    let t = d.theme;
+/// 轮播宣传位。返回实际占用高度：无宣传位时为 0，不绘制任何内容。
+fn carousel(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, clip: Rect) -> f32 {
     let slides = featured();
-    let n = slides.len().max(1);
+    if slides.is_empty() || !r.intersects(clip) { return 0.0; }
+    let t = d.theme;
+    let n = slides.len();
     let now = d.ctx.input(|i| i.time);
     let auto = (now / 5.5) as i64;
     let off: i64 = temp(d.ctx, slide_id());
@@ -1090,5 +1159,25 @@ fn carousel(d: &mut Draw, ui: &mut Ui, p: &Painter, r: Rect, clip: Rect) {
             let delta = i as i64 - idx as i64;
             set_temp(d.ctx, slide_id(), off.wrapping_add(delta));
         }
+    }
+    r.height()
+}
+#[cfg(test)]
+mod extension_point_icon_tests {
+    use super::*;
+
+    /// 同一详情页里不同扩展点不得同形，也不得与分区标题字形重复。
+    #[test]
+    fn extension_points_use_distinct_glyphs() {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for point in ExtensionPoint::ALL {
+            let glyph = extension_point_icon(point);
+            assert!(!matches!(glyph, MonoIcon::Puzzle | MonoIcon::Link | MonoIcon::Settings),
+                    "{} 与分区标题同形", point.key());
+            assert!(!seen.contains(&glyph.key()), "扩展点同形：{} → {}",
+                    point.key(), glyph.key());
+            seen.push(glyph.key());
+        }
+        assert_eq!(seen.len(), ExtensionPoint::ALL.len());
     }
 }

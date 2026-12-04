@@ -5,8 +5,6 @@
 //! the UI instead of being silently swallowed. Registry writes are backed up
 //! so every disable can be reversed.
 
-#![allow(dead_code)]
-
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -104,19 +102,43 @@ fn start_type(v: u32) -> &'static str {
 }
 
 #[cfg(windows)]
-fn collect() -> Snapshot {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+fn service_config(
+    mgr: windows_sys::Win32::Foundation::HANDLE,
+    name: &str,
+) -> (String, String) {
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
-        QueryServiceConfigW, ENUM_SERVICE_STATUS_PROCESSW, QUERY_SERVICE_CONFIGW,
-        SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_CONFIG,
+        CloseServiceHandle, OpenServiceW, QueryServiceConfigW, QUERY_SERVICE_CONFIGW,
+        SERVICE_QUERY_CONFIG,
+    };
+    let h = unsafe { OpenServiceW(mgr, name_wide(name).as_ptr(), SERVICE_QUERY_CONFIG) };
+    if h.is_null() { return (String::new(), String::new()); }
+    let mut cfg_buf = vec![0u8; 8192];
+    let mut used = 0u32;
+    let result = if unsafe {
+        QueryServiceConfigW(h,
+            cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+            cfg_buf.len() as u32, &mut used)
+    } != 0
+    {
+        let cfg = unsafe { &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
+        (
+            start_type(cfg.dwStartType).to_string(),
+            unsafe { from_wide_ptr(cfg.lpBinaryPathName) },
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    unsafe { CloseServiceHandle(h) };
+    result
+}
+
+#[cfg(windows)]
+fn collect_services(out: &mut Snapshot) {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW,
+        ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE,
         SERVICE_STATE_ALL, SERVICE_WIN32,
     };
-    use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_COMMON_STARTUP, CSIDL_STARTUP};
-
-    let mut out = Snapshot::default();
-
-    // ---- services ---------------------------------------------------------
     let mgr = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(),
         SC_MANAGER_ENUMERATE_SERVICE) };
     if !mgr.is_null() {
@@ -141,29 +163,9 @@ fn collect() -> Snapshot {
                 let name = unsafe { from_wide_ptr(r.lpServiceName) };
                 let display = unsafe { from_wide_ptr(r.lpDisplayName) };
                 if name.is_empty() { continue; }
-                let mut path = String::new();
-                let mut st = String::new();
-                let h = unsafe { OpenServiceW(mgr, name_wide(&name).as_ptr(),
-                    SERVICE_QUERY_CONFIG) };
-                if !h.is_null() {
-                    let mut cfg_buf = vec![0u8; 8192];
-                    let mut used = 0u32;
-                    if unsafe {
-                        QueryServiceConfigW(h,
-                            cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
-                            cfg_buf.len() as u32, &mut used)
-                    } != 0
-                    {
-                        let cfg = unsafe {
-                            &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW)
-                        };
-                        st = start_type(cfg.dwStartType).to_string();
-                        path = unsafe { from_wide_ptr(cfg.lpBinaryPathName) };
-                    }
-                    unsafe { CloseServiceHandle(h) };
-                }
+                let (start, path) = service_config(mgr, &name);
                 out.services.push(ServiceInfo {
-                    name, display, path, start_type: st,
+                    name, display, path, start_type: start,
                     state: service_state(r.ServiceStatusProcess.dwCurrentState).into(),
                     pid: r.ServiceStatusProcess.dwProcessId,
                 });
@@ -172,8 +174,12 @@ fn collect() -> Snapshot {
         unsafe { CloseServiceHandle(mgr) };
     }
     out.services.sort_by_key(|a| a.display.to_lowercase());
+}
 
-    // ---- startup registry + folders --------------------------------------
+#[cfg(windows)]
+fn collect_startup(out: &mut Snapshot) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_COMMON_STARTUP, CSIDL_STARTUP};
     for (root, scope) in [
         (HKEY_CURRENT_USER, "HKCU Run"),
         (HKEY_CURRENT_USER, "HKCU RunOnce"),
@@ -209,6 +215,13 @@ fn collect() -> Snapshot {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn collect() -> Snapshot {
+    let mut out = Snapshot::default();
+    collect_services(&mut out);
+    collect_startup(&mut out);
     out.sampled_at = Some(Instant::now());
     out
 }

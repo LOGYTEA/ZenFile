@@ -45,6 +45,7 @@ fn cloud_namespace_suffix(path: &Path) -> Option<Option<u8>> {
 /// may be nested in an archive/reader wrapper, but only the canonical colon
 /// form at the start of the whole path is a valid cloud path (`is_cloud` makes
 /// that distinction).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn has_cloud_namespace(path: &Path) -> bool {
     cloud_namespace_suffix(path)
         .is_some_and(|first| first.is_none_or(|byte| matches!(byte, b':' | b'/' | b'\\')))

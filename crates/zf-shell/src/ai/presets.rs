@@ -86,7 +86,7 @@ macro_rules! p {
 
 /// 内置目录。顺序即界面顺序：先常用直连，再云平台、中转、本地。
 pub const PRESETS: &[Preset] = &[
-    // ---------------- 厂商直连 ----------------
+    // 厂商直连
     p!("openai", "OpenAI", Api, "https://api.openai.com/v1", "/chat/completions",
       true, "https://platform.openai.com/api-keys", "/models",
       ["gpt-4o", "gpt-4o-mini", "o3-mini"], "官方接口，需要海外网络与密钥"),
@@ -130,7 +130,7 @@ pub const PRESETS: &[Preset] = &[
       true, "https://console.x.ai/", "/models",
       ["grok-4", "grok-3-mini"], "Grok 系列"),
 
-    // ---------------- 云平台 ----------------
+    // 云平台
     p!("tencent", "腾讯云（混元 / LKE）", Cloud,
       "https://api.hunyuan.cloud.tencent.com/v1", "/chat/completions",
       true, "https://console.cloud.tencent.com/hunyuan/api-key", "/models",
@@ -151,7 +151,7 @@ pub const PRESETS: &[Preset] = &[
       true, "https://console.cloud.tencent.com/hunyuan", "",
       ["hunyuan-lite"], "如账号只开通了旧版混元接口"),
 
-    // ---------------- 中转 / 聚合 ----------------
+    // 中转与聚合
     p!("openrouter", "OpenRouter", Relay, "https://openrouter.ai/api/v1", "/chat/completions",
       true, "https://openrouter.ai/keys", "/models",
       ["openai/gpt-4o", "anthropic/claude-3.7-sonnet"], "聚合数百个模型，一条密钥通用"),
@@ -176,7 +176,7 @@ pub const PRESETS: &[Preset] = &[
       true, "https://modelscope.cn/my/myaccesstoken", "/models",
       ["Qwen/Qwen3-235B-A22B", "deepseek-ai/DeepSeek-V3"], "阿里达摩院开源社区，有免费额度"),
 
-    // ---------------- 本地模型 ----------------
+    // 本地模型
     p!("ollama", "Ollama（本地）", Local, "http://127.0.0.1:11434/v1", "/chat/completions",
       false, "https://ollama.com/download", "/models",
       ["llama3.3", "qwen2.5", "deepseek-r1"], "本机推理，默认 11434 端口，免密钥"),
@@ -187,25 +187,6 @@ pub const PRESETS: &[Preset] = &[
       false, "https://docs.vllm.ai/", "/models",
       [], "自建推理服务，OpenAI 兼容"),
 ];
-
-impl Preset {
-    /// 卡片底色：优先用官方品牌色（与图标同源），没有的按 id 散列出稳定色。
-    pub fn tint(&self) -> egui::Color32 {
-        if let Some(hex) = brand_hex(self.id) {
-            return egui::Color32::from_rgb(
-                ((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8);
-        }
-        let h = self.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        const PALETTE: [(u8, u8, u8); 10] = [
-            (0x10, 0x6E, 0xB8), (0x2F, 0x86, 0x6B), (0xB4, 0x52, 0x1C),
-            (0x6B, 0x4A, 0xC8), (0x1F, 0x7A, 0x8C), (0x9A, 0x3B, 0x6D),
-            (0x4A, 0x5E, 0xC0), (0x2D, 0x7A, 0x3E), (0x8A, 0x5A, 0x10),
-            (0x41, 0x52, 0x63),
-        ];
-        let (r, g, b) = PALETTE[(h as usize) % PALETTE.len()];
-        egui::Color32::from_rgb(r, g, b)
-    }
-}
 
 /// 官方品牌色，用于图标本身（不再铺底色）。
 ///
@@ -289,6 +270,7 @@ pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn by_kind(kind: PresetKind) -> impl Iterator<Item = &'static Preset> {
     PRESETS.iter().filter(move |p| p.kind == kind)
 }

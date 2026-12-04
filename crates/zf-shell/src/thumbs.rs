@@ -97,6 +97,24 @@ pub struct ThumbCache {
     pub budget: usize,
 }
 
+fn store_worker_thumb(job: &Job, result: &Option<(Vec<u8>, u32, u32)>) {
+    let Some((rgba, w, h)) = result else { return };
+    if job.is_dir || !job.cacheable || *w == 0 || *h == 0 { return; }
+    crate::thumbdisk::cache().write(
+        &crate::thumbdisk::Key {
+            path: job.path.clone(),
+            modified: job.modified,
+            size: job.size,
+            px: job.px,
+        },
+        &crate::thumbdisk::Thumbnail {
+            width: *w,
+            height: *h,
+            rgba: rgba.clone(),
+        },
+    );
+}
+
 impl Default for ThumbCache {
     fn default() -> Self {
         let (jobs, job_rx) = sync_channel::<Job>(QUEUE_CAP);
@@ -115,28 +133,7 @@ impl Default for ThumbCache {
                     } else {
                         file_thumb(&job.path, job.px, true)
                     };
-                    // Every freshly made picture of a real image/video file
-                    // also goes to the disk cache, so the next session starts
-                    // warm. Icons for `.exe`/`.lnk`/`.url` and folder fan
-                    // previews are skipped: the first is Shell state that can
-                    // change under us and the second embeds its children.
-                    if let Some((rgba, w, h)) = &result {
-                        if !job.is_dir && job.cacheable && *w > 0 && *h > 0 {
-                            crate::thumbdisk::cache().write(
-                                &crate::thumbdisk::Key {
-                                    path: job.path.clone(),
-                                    modified: job.modified,
-                                    size: job.size,
-                                    px: job.px,
-                                },
-                                &crate::thumbdisk::Thumbnail {
-                                    width: *w,
-                                    height: *h,
-                                    rgba: rgba.clone(),
-                                },
-                            );
-                        }
-                    }
+                    store_worker_thumb(&job, &result);
                     let done: Done = (job.path, job.stamp, job.px, result, job.gen);
                     if producer.send(done).is_err() { break; }
                 }
@@ -149,7 +146,72 @@ impl Default for ThumbCache {
     }
 }
 
+fn content_stamp(e: &Entry) -> u64 {
+    let mut stamp = stamp_for(e);
+    if e.is_dir {
+        stamp ^= crate::foldericon::icon_stamp(&e.path)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    stamp
+}
+
 impl ThumbCache {
+    fn use_disk_thumb(
+        &mut self,
+        ctx: &Context,
+        e: &Entry,
+        px: u32,
+        stamp: u64,
+        now: std::time::Instant,
+        modified: Option<std::time::SystemTime>,
+    ) -> Option<TextureHandle> {
+        if e.is_dir { return None; }
+        let key = crate::thumbdisk::Key {
+            path: e.path.clone(),
+            modified,
+            size: e.size,
+            px,
+        };
+        let thumb = crate::thumbdisk::cache().read(&key)?;
+        let tex = upload(ctx, &e.path, px, thumb)?;
+        let item = Item {
+            tex: Some(tex.clone()), bytes: 0, stamp, px,
+            queued: false, done: true, used: self.clock, checked: now,
+        };
+        let group = self.items.entry(e.path.clone())
+            .or_insert_with(|| PathSlots { slots: HashMap::new() });
+        if let Some(old) = group.slots.insert(px, item) {
+            self.used = self.used.saturating_sub(old.bytes);
+        }
+        ctx.request_repaint_after(REPAINT_TTL);
+        Some(tex)
+    }
+
+    fn enqueue_job(
+        &mut self,
+        e: &Entry,
+        px: u32,
+        stamp: u64,
+        modified: Option<std::time::SystemTime>,
+    ) {
+        let job = Job {
+            path: e.path.clone(),
+            stamp,
+            px,
+            is_dir: e.is_dir,
+            size: e.size,
+            modified,
+            cacheable: is_image(&e.path) || is_video(&e.path),
+            gen: self.generation,
+        };
+        if self.jobs.try_send(job).is_ok() {
+            self.inflight += 1;
+            if let Some(it) = self.items.get_mut(&e.path)
+                .and_then(|g| g.slots.get_mut(&px)) {
+                it.queued = true;
+            }
+        }
+    }
     /// Upload finished thumbnails. Call once per frame from the UI thread.
     pub fn tick(&mut self, ctx: &Context) {
         let mut got = false;
@@ -259,16 +321,7 @@ impl ThumbCache {
         // Slow path: recompute the content stamp at most once per STAMP_TTL
         // for a settled slot (or once per RETRY_TTL while waiting for a free
         // queue slot), then decide whether this resolution needs a job.
-        let mut stamp = stamp_for(e);
-        if e.is_dir {
-            // A desktop.ini icon change may not move the directory mtime, and
-            // the Shell caches per-folder icons per process. Fold a cheap
-            // hash of the ini (mtime + bytes) into the stamp so ANY edit to a
-            // custom folder icon forces a fresh render instead of reusing a
-            // stale cached texture (or a stale Shell icon via a cached Job).
-            stamp ^= crate::foldericon::icon_stamp(&e.path)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
+        let stamp = content_stamp(e);
         let clock = self.clock;
         {
             let slot = self.items.entry(e.path.clone())
@@ -291,53 +344,11 @@ impl ThumbCache {
         }
 
         if self.inflight < MAX_INFLIGHT {
-            let job = Job {
-                path: e.path.clone(),
-                stamp,
-                px,
-                is_dir: e.is_dir,
-                size: e.size,
-                modified: entry_modified(e),
-                cacheable: is_image(&e.path) || is_video(&e.path),
-                gen: self.generation,
-            };
-            // Disk hit before queueing: a stored thumbnail is 5–15 KB and
-            // decodes in 0.1–0.2 ms, against 7–30 ms or more to read and
-            // scale the original. Only file pictures, never folder fan
-            // previews (they are rebuilt cheaply and embed their children).
-            if !e.is_dir {
-                let key = crate::thumbdisk::Key {
-                    path: e.path.clone(),
-                    modified: job.modified,
-                    size: e.size,
-                    px,
-                };
-                if let Some(thumb) = crate::thumbdisk::cache().read(&key) {
-                    if let Some(tex) = upload(ctx, &e.path, px, thumb) {
-                        let self_clock = self.clock;
-                        let item = Item {
-                            tex: Some(tex.clone()), bytes: 0, stamp, px,
-                            queued: false, done: true, used: self_clock, checked: now,
-                        };
-                        let group = self.items.entry(e.path.clone())
-                            .or_insert_with(|| PathSlots { slots: HashMap::new() });
-                        if let Some(old) = group.slots.insert(px, item) {
-                            self.used = self.used.saturating_sub(old.bytes);
-                        }
-                        ctx.request_repaint_after(REPAINT_TTL);
-                        return Some(tex);
-                    }
-                }
+            let modified = entry_modified(e);
+            if let Some(tex) = self.use_disk_thumb(ctx, e, px, stamp, now, modified) {
+                return Some(tex);
             }
-            if self.jobs.try_send(job).is_ok() {
-                self.inflight += 1;
-                if let Some(it) = self.items.get_mut(&e.path)
-                    .and_then(|g| g.slots.get_mut(&px)) {
-                    it.queued = true;
-                }
-            }
-            // A failed try_send leaves `queued` false: the RETRY_TTL guard
-            // above retries it without re-running stamp_for every frame.
+            self.enqueue_job(e, px, stamp, modified);
         }
         ctx.request_repaint_after(REPAINT_TTL);
         None
@@ -363,23 +374,6 @@ impl ThumbCache {
                 self.used = self.used.saturating_sub(bytes);
             }
         }
-        self.clock += 1;
-    }
-
-    /// Variant of `invalidate` whose name documents the ancestor-pruning
-    /// behaviour (drop the path and all cached parents above it).
-    pub fn invalidate_prefix(&mut self, path: &Path) {
-        self.invalidate(path);
-    }
-
-    /// Blunt instrument for callers: bump a global generation and clear ALL
-    /// cached thumbnails at once, forcing a full re-render on the next frame.
-    /// `app.rs` normally uses `invalidate`, but this is exposed for broad
-    /// changes (e.g. a theme/library refresh) that can affect every entry.
-    pub fn bump_generation(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.items.clear();
-        self.used = 0;
         self.clock += 1;
     }
 
@@ -423,9 +417,6 @@ impl ThumbCache {
         self.clear();
         crate::thumbdisk::cache().clear();
     }
-
-    pub fn used_bytes(&self) -> usize { self.used }
-    pub fn inflight(&self) -> usize { self.inflight }
 }
 
 /// The source's modified time as a `SystemTime`, matching what the listing

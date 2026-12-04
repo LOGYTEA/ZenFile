@@ -1,7 +1,3 @@
-// ---------------------------------------------------------------------------
-// Actions: UI never mutates the tree directly; it emits intents.
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuId {
     TabBar,
@@ -52,16 +48,8 @@ pub enum MenuId {
     Keys,
 }
 
-// ---------------------------------------------------------------------------
-// Layout blueprint
-//
-// The settings > Layout page is a real drag-and-drop editor. Every chrome
-// element (bar, pane, button, blank) is a "brick" parked in one of five docks;
-// the blueprint is the single source of truth. The legacy booleans below are
-// DERIVED from it, so old shortcuts / toggles keep working without a second
-// state machine. Fixed-size arrays keep `LayoutConfig: Copy` and bound the
-// amount of persisted state regardless of how long the user rearranges parts.
-// ---------------------------------------------------------------------------
+// The layout page edits docks, bars and panes as bounded bricks.
+// Legacy booleans are derived from this blueprint.
 
 pub const LAYOUT_DOCK_CAP: usize = 6;
 pub const LAYOUT_DOCKS: usize = 5;
@@ -118,9 +106,7 @@ impl LayoutButton {
         }
     }
 
-    /// 点开的是**菜单**而不是立刻执行命令。命令栏要在它右边画一个下拉箭头，
-    /// 菜单也必须从按钮正下方展开（不是跟着鼠标）。这一份清单同时决定
-    /// 箭头、宽度和展开方向，别再各写一套。
+    /// 下拉按钮由菜单驱动；箭头、宽度和展开方向共用此判定。
     pub fn opens_menu(self) -> bool {
         matches!(self, LayoutButton::NewFolder | LayoutButton::Sort
                      | LayoutButton::View | LayoutButton::More)
@@ -267,6 +253,35 @@ impl LayoutDockState {
 
 fn lb(kind: LayoutKind, id: u8) -> LayoutBlock {
     LayoutBlock { kind, id, buttons: [None; LAYOUT_BAR_BUTTON_CAP], full: false }
+}
+
+fn write_button_slots(
+    slots: &mut [Option<LayoutBarButton>; LAYOUT_BAR_BUTTON_CAP],
+    list: &[LayoutBarButton],
+) {
+    *slots = [None; LAYOUT_BAR_BUTTON_CAP];
+    for (i, x) in list.iter().take(LAYOUT_BAR_BUTTON_CAP).enumerate() {
+        slots[i] = Some(*x);
+    }
+}
+
+fn repair_id(id: &mut u8, seen: &[u8]) {
+    if *id == 0 || seen.contains(id) { *id = 0; }
+    if *id == 0 {
+        for candidate in 1u8..255 {
+            if !seen.contains(&candidate) { *id = candidate; break; }
+        }
+    }
+}
+
+fn repair_button_ids(
+    buttons: &mut [Option<LayoutBarButton>; LAYOUT_BAR_BUTTON_CAP],
+    seen: &mut Vec<u8>,
+) {
+    for b in buttons.iter_mut().flatten() {
+        repair_id(&mut b.id, seen);
+        seen.push(b.id);
+    }
 }
 
 /// Persistent, user-editable shell layout. It lives in the core model so the
@@ -646,7 +661,7 @@ impl LayoutConfig {
         None
     }
 
-    // ---- region snapping: strips parked inside a pane --------------------
+    // 区域吸附：停靠在窗格内部的条带。
     pub fn empty_inners() -> [Option<LayoutInner>; LAYOUT_INNER_CAP] {
         [None; LAYOUT_INNER_CAP]
     }
@@ -767,21 +782,34 @@ impl LayoutConfig {
     fn write_bar_buttons(&mut self, bar_id: u8, list: &[LayoutBarButton]) -> bool {
         if let Some(b) = self.block_mut(bar_id) {
             if !b.kind.is_bar() { return false; }
-            b.buttons = Self::empty_buttons();
-            for (i, x) in list.iter().take(LAYOUT_BAR_BUTTON_CAP).enumerate() {
-                b.buttons[i] = Some(*x);
-            }
+            write_button_slots(&mut b.buttons, list);
             return true;
         }
         if let Some(x) = self.inners.iter_mut().flatten().find(|x| x.id == bar_id) {
             if !x.kind.is_bar() { return false; }
-            x.buttons = Self::empty_buttons();
-            for (i, b) in list.iter().take(LAYOUT_BAR_BUTTON_CAP).enumerate() {
-                x.buttons[i] = Some(*b);
-            }
+            write_button_slots(&mut x.buttons, list);
             return true;
         }
         false
+    }
+
+    fn park_evicted_button(&mut self, bar_id: u8, evicted: LayoutBarButton) {
+        let mut best: Option<(u8, usize)> = None;
+        for d in LayoutDock::ALL {
+            for b in self.blocks(d) {
+                if !b.kind.is_bar() || b.id == bar_id { continue; }
+                let n = self.bar_buttons(b.id).len();
+                if n >= LAYOUT_BAR_BUTTON_CAP { continue; }
+                if best.is_none_or(|(_, m)| n < m) { best = Some((b.id, n)); }
+            }
+        }
+        if let Some((other, _)) = best {
+            let mut list = self.bar_buttons(other);
+            list.push(evicted);
+            self.write_bar_buttons(other, &list);
+        } else {
+            self.add(LayoutKind::Button(evicted.btn), LayoutDock::Top, usize::MAX);
+        }
     }
 
     /// Insert a button into a bar at gap index. A full bar makes room by
@@ -797,23 +825,7 @@ impl LayoutConfig {
         let mut list = self.bar_buttons(bar_id);
         if list.len() >= LAYOUT_BAR_BUTTON_CAP {
             if let Some(evicted) = list.pop() {
-                let mut best: Option<(u8, usize)> = None;
-                for d in LayoutDock::ALL {
-                    for b in self.blocks(d) {
-                        if !b.kind.is_bar() || b.id == bar_id { continue; }
-                        let n = self.bar_buttons(b.id).len();
-                        if n >= LAYOUT_BAR_BUTTON_CAP { continue; }
-                        if best.is_none_or(|(_, m)| n < m) { best = Some((b.id, n)); }
-                    }
-                }
-                if let Some((other, _)) = best {
-                    let mut ol = self.bar_buttons(other);
-                    ol.push(evicted);
-                    self.write_bar_buttons(other, &ol);
-                } else {
-                    // No bar has room: park it as a standalone button brick.
-                    self.add(LayoutKind::Button(evicted.btn), LayoutDock::Top, usize::MAX);
-                }
+                self.park_evicted_button(bar_id, evicted);
             }
         }
         let g = gap.min(list.len());
@@ -871,14 +883,10 @@ impl LayoutConfig {
         self.next_id = next;
     }
 
-    /// Insert at `index`, shifting occupants to the right. When the dock is
-    /// full the last brick is re-homed into the emptiest other dock first:
-    /// that is the "auto make room" behaviour of the editor.
+    /// Insert at `index`; reject when the target dock is full.
     fn insert_raw(&mut self, dock: LayoutDock, index: usize, block: LayoutBlock) -> bool {
         let di = dock.index();
         let mut list = self.docks[di].list();
-        // 自由停靠：目标 dock 已满时不再把末尾那块「挤到别的 dock」（那会让
-        // 用户看到积木莫名跳走）。满了就拒绝这次插入，用户先移除再放。
         if list.len() >= LAYOUT_DOCK_CAP { return false; }
         let i = index.min(list.len());
         list.insert(i, block);
@@ -914,12 +922,12 @@ impl LayoutConfig {
     /// on an occupied slot inserts before it instead of overwriting it.
     pub fn move_to(&mut self, id: u8, dock: LayoutDock, index: usize) -> bool {
         let Some((old_dock, old_idx, block)) = self.find_id(id) else { return false; };
-        // 目标 dock 已满且不是同一个 dock：拒绝，别把积木弄丢（remove 后插不进）。
+        // 目标 dock 已满且不是同一个 dock：拒绝插入。
         if old_dock != dock && self.blocks(dock).len() >= LAYOUT_DOCK_CAP { return false; }
         if !self.remove(id) { return false; }
         let adj = if old_dock == dock && old_idx < index { index.saturating_sub(1) } else { index };
         if !self.insert_raw(dock, adj, block) {
-            // 极少见：同一 dock 重排时不会满；若真失败，把积木放回原处不丢。
+            // 同一 dock 重排通常不会满；失败时恢复原位置。
             self.insert_raw(old_dock, old_idx, block);
             return false;
         }
@@ -956,6 +964,15 @@ impl LayoutConfig {
         }
     }
 
+    fn normalize_inner(&self, mut x: LayoutInner, seen: &mut Vec<u8>) -> Option<LayoutInner> {
+        if x.kind.is_empty() || self.find_id(x.pane).is_none() { return None; }
+        repair_id(&mut x.id, seen);
+        seen.push(x.id);
+        x.edge = x.edge.min(3);
+        if x.kind.is_bar() { repair_button_ids(&mut x.buttons, seen); }
+        Some(x)
+    }
+
     /// Compact every dock, repair ids, clamp widths. Never trusts a dragged or
     /// deserialised value.
     pub fn normalize(&mut self) {
@@ -968,23 +985,9 @@ impl LayoutConfig {
                 if b.kind.is_empty() { continue; }
                 // Panes and standalone buttons can never own a full-width row.
                 if b.full && !b.kind.is_bar() { b.full = false; }
-                if b.id == 0 || seen.contains(&b.id) { b.id = 0; }
-                if b.id == 0 {
-                    for candidate in 1u8..255 {
-                        if !seen.contains(&candidate) { b.id = candidate; break; }
-                    }
-                }
+                repair_id(&mut b.id, &seen);
                 seen.push(b.id);
-                if b.kind.is_bar() {
-                    for slot in b.buttons.iter_mut().flatten() {
-                        if slot.id == 0 || seen.contains(&slot.id) {
-                            for candidate in 1u8..255 {
-                                if !seen.contains(&candidate) { slot.id = candidate; break; }
-                            }
-                        }
-                        seen.push(slot.id);
-                    }
-                }
+                if b.kind.is_bar() { repair_button_ids(&mut b.buttons, &mut seen); }
                 out.push(b);
             }
             self.docks[d.index()].write(&out);
@@ -992,29 +995,8 @@ impl LayoutConfig {
         // Inner strips: drop the ones whose pane vanished, repair duplicate ids.
         let mut out: Vec<Option<LayoutInner>> = Vec::new();
         for slot in self.inners.iter() {
-            let Some(mut x) = *slot else { continue; };
-            if x.kind.is_empty() || x.id == 0 || seen.contains(&x.id)
-                || self.find_id(x.pane).is_none() {
-                if x.id == 0 || seen.contains(&x.id) {
-                    for candidate in 1u8..255 {
-                        if !seen.contains(&candidate) { x.id = candidate; break; }
-                    }
-                }
-                if self.find_id(x.pane).is_none() || x.kind.is_empty() { continue; }
-            }
-            x.edge = x.edge.min(3);
-            seen.push(x.id);
-            if x.kind.is_bar() {
-                for b in x.buttons.iter_mut().flatten() {
-                    if b.id == 0 || seen.contains(&b.id) {
-                        for candidate in 1u8..255 {
-                            if !seen.contains(&candidate) { b.id = candidate; break; }
-                        }
-                    }
-                    seen.push(b.id);
-                }
-            }
-            out.push(Some(x));
+            let Some(x) = *slot else { continue; };
+            if let Some(x) = self.normalize_inner(x, &mut seen) { out.push(Some(x)); }
         }
         while out.len() < LAYOUT_INNER_CAP { out.push(None); }
         out.truncate(LAYOUT_INNER_CAP);

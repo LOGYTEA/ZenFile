@@ -1,3 +1,19 @@
+/// 确认弹层的统一遮罩、投影与卡片底板。
+fn paint_confirm_card_shell(p: &Painter, t: Theme, sr: Rect, a: f32, card: Rect) {
+    p.rect_filled(sr, CornerRadius::ZERO,
+                  Color32::from_black_alpha((86.0 * a) as u8));
+    for i in (1..=3).rev() {
+        let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
+            .translate(egui::vec2(0.0, i as f32 * 2.0));
+        p.rect_filled(sh, CornerRadius::same(14),
+                      Color32::from_black_alpha((9.0 * a) as u8));
+    }
+    p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
+    p.rect_stroke(card, CornerRadius::same(12),
+                  Stroke::new(1.0_f32, anim::dim(t.border, a)),
+                  egui::StrokeKind::Inside);
+}
+
 /// 按键预览：整窗遮罩 + 居中内容卡片。点空白 / Esc / 再按预览键关闭。
 pub fn draw_preview_overlay(d: &mut Draw) {
     let Some(st) = d.preview.as_ref().cloned() else { return; };
@@ -432,9 +448,7 @@ fn app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     tex
 }
 
-// ---------------------------------------------------------------------------
 // preview / details pane
-// ---------------------------------------------------------------------------
 
 fn draw_preview(d: &mut Draw, ui: &Ui, tree: &Node) {
     let t = d.theme;
@@ -612,9 +626,7 @@ fn meta_row(p: &Painter, rect: Rect, y: &mut f32, key: &str, val: &str, t: Theme
     *y += 22.0;
 }
 
-// ---------------------------------------------------------------------------
 // status bar
-// ---------------------------------------------------------------------------
 
 /// 真实进程工作集（RAM）。旧的「图标 KB · 预览 KB」只是纹理缓存的估算
 /// 字节，与任务管理器看到的内存无关，读数因此长期偏低且不可核对。
@@ -1291,18 +1303,7 @@ fn draw_confirm(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(sr, CornerRadius::ZERO,
-                          Color32::from_black_alpha((86.0 * a) as u8));
-            for i in (1..=3).rev() {
-                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
-                    .translate(egui::vec2(0.0, i as f32 * 2.0));
-                p.rect_filled(sh, CornerRadius::same(14),
-                              Color32::from_black_alpha((9.0 * a) as u8));
-            }
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
-            p.rect_stroke(card, CornerRadius::same(12),
-                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
-                          egui::StrokeKind::Inside);
+            paint_confirm_card_shell(p, t, sr, a, card);
 
             let inner = card.shrink(22.0);
             // 危险图标徽标
@@ -1388,18 +1389,7 @@ fn draw_confirm_recycle_purge(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(sr, CornerRadius::ZERO,
-                          Color32::from_black_alpha((86.0 * a) as u8));
-            for i in (1..=3).rev() {
-                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
-                    .translate(egui::vec2(0.0, i as f32 * 2.0));
-                p.rect_filled(sh, CornerRadius::same(14),
-                              Color32::from_black_alpha((9.0 * a) as u8));
-            }
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
-            p.rect_stroke(card, CornerRadius::same(12),
-                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
-                          egui::StrokeKind::Inside);
+            paint_confirm_card_shell(p, t, sr, a, card);
 
             let inner = card.shrink(22.0);
             let badge = Rect::from_min_size(inner.min, egui::vec2(38.0, 38.0));

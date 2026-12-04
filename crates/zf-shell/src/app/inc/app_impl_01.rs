@@ -6,7 +6,8 @@ impl App {
         // Install the fail-closed guard before starting any hot-mode workers or
         // publishing readiness. Returning Err aborts this optional prewarm
         // process through eframe so the launcher can fall back to a cold start.
-        let hwnd = if hot_mode {
+        // 首帧前挂钩：真实 HWND 备好就立刻装无边框闸门，50ms 巡检只作兜底。
+        let hwnd = {
             use raw_window_handle::HasWindowHandle as _;
             cc.window_handle()
                 .ok()
@@ -14,11 +15,13 @@ impl App {
                     raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
                     _ => None,
                 })
-                .unwrap_or_else(|| crate::sysbackdrop::find_hwnd_by_title(crate::edition::HOT_TITLE))
-        } else {
-            0
+                .or_else(|| hot_mode.then(|| {
+                    crate::sysbackdrop::find_hwnd_by_title(crate::edition::HOT_TITLE)
+                }))
+                .unwrap_or(0)
         };
         let prewarm_window_guard = require_hot_window_guard(hwnd, hot_mode)?;
+        crate::frameless::enforce(hwnd);
         hot_trace("prewarm_guard_ready", || format!("hot={hot_mode} hwnd={hwnd:#x} guard={}", prewarm_window_guard.is_some()));
         let mut p = persisted;
         let default_apps: HashMap<String, PathBuf> = p.default_apps.iter()
@@ -441,8 +444,8 @@ impl App {
     /// `shell_mask` 为准的路径都必须把这一位同步过去，否则重启后
     /// 资源管理器会照常响应 Win+E，而设置页显示「已接管」。
     fn sync_win_e_agent_config(&self) {
-        let want_e = self.shell_mask & 64 != 0;      // BIT_WIN_E
-        let want_f = self.shell_mask & 128 != 0;     // BIT_OPEN_FOLDER
+        let want_e = self.shell_mask & crate::loader::SHELL_WIN_E != 0;
+        let want_f = self.shell_mask & crate::loader::SHELL_OPEN_FOLDER != 0;
         let mut c = crate::pickagent::load_config();
         let mut changed = false;
         if c.take_win_e != want_e { c.take_win_e = want_e; changed = true; }
@@ -458,7 +461,9 @@ impl App {
     /// 常驻代理必须活着的条件：文件选择接管 / Win+E / 应用内打开文件夹
     /// 钩子（bit4/6/7），或「接管文件夹打开」选了模式三（代理监视）。
     fn agent_needed(&self) -> bool {
-        self.shell_mask & (16 | 64 | 128) != 0 || self.cfg.folder_open_mode == 3
+        self.shell_mask & (crate::loader::SHELL_PICKER | crate::loader::SHELL_WIN_E
+            | crate::loader::SHELL_OPEN_FOLDER) != 0
+            || self.cfg.folder_open_mode == 3
     }
 
     fn reconcile_shell_integration(&mut self) {
@@ -593,6 +598,32 @@ impl App {
             .map(|pane| pane.tab().view.selected_entries().into_iter()
                 .map(|entry| entry.path).collect())
             .unwrap_or_default()
+    }
+
+    /// 复制/剪切的唯一出口：内部状态和系统剪贴板一起写，并记下写入后的
+    /// 剪贴板序号。任何「复制」都必须落到系统剪贴板，否则粘贴会拿到上一个
+    /// 程序留下的旧内容。
+    fn set_file_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        self.clipboard.paths = paths;
+        self.clipboard.cut = cut;
+        if self.clipboard.paths.is_empty() {
+            self.clipboard.seq = None;
+            return;
+        }
+        crate::native_drag::write_file_clipboard(&self.clipboard.paths, cut);
+        // 写失败也记序号：此时系统剪贴板没变，粘贴必须继续用内部内容。
+        self.clipboard.seq = Some(crate::native_drag::clipboard_sequence());
+    }
+
+    /// 系统剪贴板被别人换过才同步进来，绝不覆盖本窗口刚复制的内容。
+    fn sync_system_clipboard(&mut self) {
+        let now = crate::native_drag::clipboard_sequence();
+        if !crate::native_drag::clipboard_changed(self.clipboard.seq, now) { return; }
+        if let Some((paths, cut)) = crate::native_drag::read_file_clipboard() {
+            self.clipboard.paths = paths;
+            self.clipboard.cut = cut;
+            self.clipboard.seq = Some(now);
+        }
     }
 
     fn current_path(&self, leaf: u64) -> Option<PathBuf> {

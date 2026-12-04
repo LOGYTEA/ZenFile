@@ -157,11 +157,7 @@ pub struct PressState {
     pub stage_rect: Option<Rect>,
     pub stage_rows: Vec<(Rect, PathBuf)>,
     pub stage_remove: Vec<(Rect, PathBuf)>,
-    /// 中转站卡片本身占用的区域。它盖在导航滚动区之上，但滚动区的内容
-    /// 视觉上仍会延伸到卡片底下（ScrollArea 只是裁剪显示，命中测试照旧）。
-    /// 所以卡片矩形要作为**点击禁区**登记：任何 raw-input 判定先查它，
-    /// 否则点卡片会命中被它盖住的导航行（用户实测：点中转站却跳到了
-    /// 「本地磁盘 (E)」）。
+    /// 卡片矩形作为点击禁区，先于 raw-input 判定。
     pub stage_card_rect: Option<Rect>,
     /// 正在绘制中转站自身（期间禁区对它自己的控件不生效）。
     pub stage_card_owner: bool,
@@ -262,7 +258,6 @@ impl PressState {
 pub struct LayoutDrag {
     pub tag: u8,
     pub ox: f32,
-    pub oy: f32,
     pub base: f32,
 }
 
@@ -275,8 +270,6 @@ pub struct ColumnDrag {
     /// 当前预览顺序里被抓列的目标槽位；松手时提交这个最终值。
     pub to: usize,
     pub id: ColumnId,
-    pub origin: Pos2,
-    pub active: bool,
     /// 拖动中的列顺序。列表与列头每一帧都按它重绘，松手才落到配置里。
     pub order: [ColumnId; 6],
     /// 按下点相对列头左边缘的偏移，让 ghost 跟手。
@@ -292,7 +285,6 @@ pub struct ColumnResize {
     /// 按下时的指针 x（屏幕坐标）与该列的逻辑宽度。
     pub origin_x: f32,
     pub start_w: f32,
-    pub active: bool,
 }
 
 /// Where a Settings > Layout brick drag came from.
@@ -338,9 +330,7 @@ pub struct LayoutEditDrag {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TabDrag {
-    pub leaf: u64,
     pub index: usize,
-    pub tab_id: u64,
     pub origin: Pos2,
     pub pos: Pos2,
     /// Target slot while reordering.
@@ -361,7 +351,6 @@ pub struct Marquee {
 pub struct FileDrag {
     pub leaf: u64,
     pub paths: Vec<PathBuf>,
-    pub origin: Pos2,
     pub active: bool,
     pub copy: bool,
     /// Started from the staging flyout rather than a file-list row. Such a
@@ -376,7 +365,6 @@ pub struct FileDrag {
 pub struct SplitDrag {
     pub leaf: u64,
     pub paths: Vec<PathBuf>,
-    pub origin: Pos2,
     /// 当前指针所在的一侧（0 左 / 1 右 / 2 上 / 3 下）。`None` = 指针在
     /// 正文中央死区，此时没有落点预览、松手也不提交。
     pub side: Option<u8>,
@@ -419,11 +407,7 @@ fn modal_blocks_raw_input(clicks_blocked: bool, menu_layer: bool) -> bool {
 /// made clicks feel unresponsive. Both endpoints are checked here instead, so a
 /// small hand movement no longer loses the click.
 fn released(d: &Draw, rect: Rect) -> bool {
-    // 中转站卡片盖在导航滚动区之上，滚动区内容仍可能延伸到卡片底下。
-    // 落在卡片内的点击一律归卡片：**只要 q 在卡片里就拦**，不能再用
-    // `!rect.contains(q)` 放行——被盖住的导航行与卡片在同一段布局里，
-    // 它们的矩形本来就重叠，放行等于把那行又还给了导航（用户实测：
-    // 点中转站跳到「本地磁盘 (E)」）。卡片自己的控件由 owner 豁免。
+    // 卡片覆盖导航滚动区，落在卡片内的点击归卡片。
     if !d.press.stage_card_owner {
         if let Some(card) = d.press.stage_card_rect {
             if let Some(q) = d.ctx.input(|i| i.pointer.latest_pos()) {
@@ -496,10 +480,7 @@ fn secondary_released(d: &Draw, rect: Rect) -> bool {
     if let Some(q) = d.ctx.input(|i| i.pointer.latest_pos()) {
         if ai_block_rect(d.ctx).map(|r| r.contains(q)).unwrap_or(false) { return false; }
     }
-    // 与 `released` 同一条模态门控：菜单开着时，这次右键归菜单层所有。
-    // 与 `released` 同一条模态门控：菜单开着时，这次右键归菜单层所有。
-    // 少了这一条，右键菜单里的格子会「同时」触发底下那一行——新建菜单被
-    // 顶成文件右键菜单（用户实测：右键格子弹出的是列表菜单）。
+    // 菜单层握有点击时，底层行不得同时响应右键。
     if modal_blocks_raw_input(d.clicks_blocked, d.menu_layer) { return false; }
     if d.press.swallow_release { return false; }
     // 预览遮罩打开时，底层任何控件都不该吃掉同一次点击。
@@ -594,10 +575,6 @@ fn snap_zoom(v: f32) -> f32 {
     if (v - step).abs() < 0.012 { step } else { v }
 }
 
-/// Low-saturation steel blue for the rubber band: easier on the eyes than
-/// the bright cyan accent used for interactive controls.
-const MARQUEE_BLUE: Color32 = Color32::from_rgb(0x5B, 0x96, 0xC7);
-
 /// 设置分区的内部路由常量。左侧只露出五个分类，布局、快捷键、系统集成、
 /// 云盘账号、索引等仍是内部子页，由对应的分类入口进入。
 #[cfg(all(feature = "plugins", feature = "shell"))]
@@ -618,8 +595,10 @@ const NAV_EXPLORER: usize = 4;
 /// 第三列是分类描述，与实际子项一一对应，不做缺省承诺。
 const SETTINGS_SECTIONS: [(&str, MonoIcon, &str); NAV_COUNT] = [
     ("插件", MonoIcon::Puzzle, "插件、索引与云盘账号"),
-    ("任务栏", MonoIcon::Maximize, "布局、托盘、通知与外壳接管"),
-    ("系统", MonoIcon::HardDrive, "接管系统设置 11 个子页"),
+    // 显示器语义表示整条任务栏；方框在 18pt 下会被读成复选框。
+    ("任务栏", MonoIcon::Desktop, "布局、托盘、通知与外壳接管"),
+    // 父项用 Windows 徽标：Board 的窗格形态与子项「布局」几乎同形。
+    ("系统", MonoIcon::WinLogo, "接管系统设置 11 个子页"),
     ("右键菜单", MonoIcon::AppsListDetail, "菜单编辑、排序与显隐"),
     ("资源管理器", MonoIcon::FolderOpen, "常规、外观、布局与系统集成"),
 ];
@@ -665,13 +644,13 @@ const SYSTEM_PAGE_ID: &str = "zf-settings-system-page";
 const SYSTEM_CHILDREN: [(&str, &str, MonoIcon); SYSTEM_PAGE_COUNT] = [
     ("系统", "显示、声音、通知、电源与存储", MonoIcon::Settings),
     ("个性化", "背景、颜色、锁屏与开始菜单", MonoIcon::Color),
-    ("网络和 Internet", "Wi-Fi、以太网、VPN 与代理", MonoIcon::Cloud),
-    ("蓝牙和设备", "蓝牙、打印机、鼠标与摄像头", MonoIcon::Link),
+    ("网络和 Internet", "Wi-Fi、以太网、VPN 与代理", MonoIcon::Wifi1),
+    ("蓝牙和设备", "蓝牙、打印机、鼠标与摄像头", MonoIcon::Bluetooth),
     ("应用", "已安装应用、默认应用与启动项", MonoIcon::Apps),
-    ("账户", "账户、登录选项、家庭与工作", MonoIcon::Shield),
+    ("账户", "账户、登录选项、家庭与工作", MonoIcon::Person),
     ("时间和语言", "日期时间、语言、区域与语音", MonoIcon::Clock),
-    ("游戏", "游戏栏、捕获与游戏模式", MonoIcon::AppsList),
-    ("辅助功能", "讲述人、放大镜、颜色滤镜与键盘", MonoIcon::Eye),
+    ("游戏", "游戏栏、捕获与游戏模式", MonoIcon::XboxController),
+    ("辅助功能", "讲述人、放大镜、颜色滤镜与键盘", MonoIcon::Accessibility),
     ("隐私和安全性", "相机、麦克风、位置与安全中心", MonoIcon::Shield),
     ("Windows 更新", "更新、历史记录、高级选项与暂停", MonoIcon::Refresh),
 ];
@@ -687,10 +666,11 @@ const TASKBAR_PAGE_SHELL: usize = 4;
 
 const TASKBAR_CHILDREN: [(&str, &str, MonoIcon); TASKBAR_PAGE_COUNT] = [
     ("布局", "图标密度、固定项与位置", MonoIcon::Grid),
-    ("控制中心", "快捷开关、亮度与音量设备", MonoIcon::AppsList),
-    ("托盘", "输入法、网络与音量图标", MonoIcon::Pin),
-    ("通知", "通知条数、历史与勿扰", MonoIcon::Info),
-    ("外壳与任务栏", "接管开关与运行控制", MonoIcon::Maximize),
+    ("控制中心", "快捷开关、亮度与音量设备", MonoIcon::Options),
+    // 托盘里是一排图标，列表语义比图钉贴切；图钉留给「固定项」。
+    ("托盘", "输入法、网络与音量图标", MonoIcon::PanelRight),
+    ("通知", "通知条数、历史与勿扰", MonoIcon::Alert),
+    ("外壳与任务栏", "接管开关与运行控制", MonoIcon::Power),
 ];
 
 #[derive(Clone, Copy)]
@@ -709,7 +689,7 @@ fn nav_children(parent: usize) -> Vec<NavChild> {
     match parent {
         NAV_PLUGINS => {
             let mut v = vec![NavChild {
-                label: "插件", desc: "已安装与插件市场", icon: MonoIcon::Puzzle,
+                label: "插件", desc: "已安装与插件市场", icon: MonoIcon::Apps,
                 section: NAV_PLUGINS_INTERNAL, system_page: None,
             }];
             #[cfg(feature = "plugins")]
@@ -732,8 +712,9 @@ fn nav_children(parent: usize) -> Vec<NavChild> {
         }).collect(),
         NAV_MENU => {
             let rows = [
-                ("菜单编辑", "拖动排序、勾选显隐", MonoIcon::AppsListDetail),
-                ("排序", "拖动调整菜单项顺序 · 复用本页", MonoIcon::Grid),
+                // 本行含排序与显隐两类操作，用调节语义；排序留给下一行，避免相邻同形。
+                ("菜单编辑", "拖动排序、勾选显隐", MonoIcon::Options),
+                ("排序", "拖动调整菜单项顺序 · 复用本页", MonoIcon::Sort),
                 ("显隐", "勾选显示或隐藏菜单项 · 复用本页", MonoIcon::Eye),
             ];
             rows.iter().enumerate().map(|(i, (label, desc, icon))| NavChild {
@@ -751,7 +732,7 @@ fn nav_children(parent: usize) -> Vec<NavChild> {
                 NavChild { label: "快捷键", desc: "查看、录制与重置组合键",
                     icon: MonoIcon::Keyboard, section: SEC_SHORTCUTS, system_page: None },
                 NavChild { label: "曲线", desc: "文件操作窗指标曲线",
-                    icon: MonoIcon::Spark, section: SEC_CHART, system_page: None },
+                    icon: MonoIcon::DataLine, section: SEC_CHART, system_page: None },
             ];
             if SEC_INTEGRATION != usize::MAX {
                 v.push(NavChild { label: "系统集成", desc: "接管资源管理器、关联与图标",
@@ -872,9 +853,7 @@ pub(crate) const SEC_SHELL: usize = 11;
 #[cfg(not(all(windows, feature = "shell")))]
 pub(crate) const SEC_SHELL: usize = usize::MAX;
 
-// ---------------------------------------------------------------------------
 // 资源管理器式面包屑：地址栏与「设置」分区共用同一套数据与交互
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub enum CrumbTarget {
@@ -976,7 +955,7 @@ fn crumb_choices(spec: &CrumbSpec, show_hidden: bool,
             CrumbChoice { label: "已安装".into(), target: CrumbTarget::SubPage(0),
                           icon: CrumbIcon::Mono(MonoIcon::Puzzle) },
             CrumbChoice { label: "插件市场".into(), target: CrumbTarget::SubPage(1),
-                          icon: CrumbIcon::Mono(MonoIcon::Apps) },
+                          icon: CrumbIcon::Mono(MonoIcon::Globe) },
         ],
         CrumbTarget::PluginDetail => Vec::new(),
         CrumbTarget::Path(p) => {
@@ -1031,9 +1010,7 @@ fn crumb_choices(spec: &CrumbSpec, show_hidden: bool,
     }
 }
 
-// ---------------------------------------------------------------------------
 // shared drag primitives (real sashes + the layout editor)
-// ---------------------------------------------------------------------------
 
 /// Horizontal sash drag. `sign` is +1 for a pane docked on the left (it grows
 /// rightward) and -1 for a pane docked on the right.
@@ -1048,7 +1025,7 @@ fn sash_width(d: &mut Draw, r: Rect, tag: u8, width: f32, sign: f32) -> Option<f
     if d.press.layout_drag.map(|g| g.tag) != Some(tag) && down {
         if let (Some(o), Some(p)) = (d.press.primary_origin, pos) {
             if r.contains(o) && p.distance(o) > 3.0 {
-                d.press.layout_drag = Some(LayoutDrag { tag, ox: o.x, oy: o.y, base: width });
+                d.press.layout_drag = Some(LayoutDrag { tag, ox: o.x, base: width });
             }
         }
     }
@@ -1064,27 +1041,6 @@ fn sash_width(d: &mut Draw, r: Rect, tag: u8, width: f32, sign: f32) -> Option<f
     None
 }
 
-/// Displacement of a press that started inside `r`; the third flag marks the
-/// release frame. Used for reorder drags in the layout editor.
-fn drag_origin(d: &mut Draw, r: Rect) -> Option<(f32, f32, bool)> {
-    let o = d.press.primary_origin?;
-    if !r.contains(o) { return None; }
-    let (down, rel, pos) = d.ctx.input(|i| (
-        i.pointer.primary_down(),
-        i.pointer.primary_released(),
-        i.pointer.latest_pos(),
-    ));
-    let p = pos?;
-    let dx = p.x - o.x;
-    let dy = p.y - o.y;
-    if down { return Some((dx, dy, false)); }
-    if rel {
-        if dx.abs() > 4.0 || dy.abs() > 4.0 { d.press.tab_drag_consumed = true; }
-        return Some((dx, dy, true));
-    }
-    None
-}
-
 /// 索引页两个「一次性操作」的进行中 / 结果状态（App 每帧给出只读快照）。
 ///
 /// 清空索引与添加索引范围都改成了 **UI 只发起、工作线程完成、每帧轮询结果**，
@@ -1094,8 +1050,6 @@ fn drag_origin(d: &mut Draw, r: Rect) -> Option<(f32, f32, bool)> {
 pub struct IndexOps {
     /// 清空索引进行中：按钮文案换成「正在清空…」，并在按钮条下方走扫光。
     pub clearing: bool,
-    /// 已进行的秒数（扫光条按 `ctx` 时间走，这里只给文案节奏用）。
-    pub clearing_secs: f32,
     /// 正在等选择器返回：按钮文案换成「等待选择…」+ 三点跳动。
     pub picking: bool,
     pub picking_secs: f32,
@@ -1105,14 +1059,7 @@ pub struct IndexOps {
     pub notice: Option<(String, f32, bool)>,
 }
 
-/// 另两处非阻塞选择器（打开方式浏览 / 自定义背景）的进行中与提示快照。
-///
-/// 这两处旧实现都是 UI 线程同步等选择器子进程（主窗口「(未响应)」），现在和
-/// 索引页一样：App 只发起、工作线程等结果、每帧轮询。UI 侧因此只需要一个
-/// 「在等 / 等了多久 / 上一次结果」的只读快照，画在**各自的**面板里：
-///   * 打开方式：对话框「浏览」那一行；
-///   * 自定义背景：设置 > 外观卡片里的提示行。
-/// 两路互相独立，谁的提示就画在自己那块，不会串到对方的位置上。
+/// 非阻塞选择器的等待与结果快照，按面板独立绘制。
 #[derive(Clone, Default)]
 pub struct PickUi {
     /// 打开方式：正在等选择器。
@@ -1154,8 +1101,7 @@ pub struct Draw<'a> {
     /// 正在绘制的窗格 id：列宽/列位动画的 key 必须按窗格分开，
     /// 否则两栏共用同一组 key，右边的列会画到左边那套坐标上。
     pub pane_anim_salt: u64,
-    /// 本窗格这一帧的列几何：表头和数据行共用同一份，杜绝两边各算一次导致
-    /// 名称列与表头错开（截图里图标/名字探头到表头左边）。
+    /// 表头与数据行共用列几何，保证名称列对齐。
     pub pane_cells: Vec<ColumnCell>,
     /// 「完全接管 → 注入应用」的扫描结果：目录 + 会弹文件框的组件名。
     pub inject_scan: &'a Vec<(std::path::PathBuf, Vec<String>)>,
@@ -1341,8 +1287,6 @@ pub struct Draw<'a> {
     pub plugins: &'a zenfile_core::plugins::PluginRegistry,
     /// AI 助手插件的宿主状态（面板开关、消息、请求）。
     pub ai: &'a mut crate::ai::AiState,
-    /// 主窗口 HWND：AI 浮窗做成它的从属窗口，几何查询也直接用它。
-    pub hwnd: isize,
     /// 插件页最近一次操作反馈。
     pub archive_status: Option<(bool, String)>,
     pub marquee_active: bool,
@@ -1387,18 +1331,7 @@ pub struct Draw<'a> {
     pub menu_cfg: crate::contextmenu::MenuCustom,
 }
 
-// ---------------------------------------------------------------------------
 // primitives
-// ---------------------------------------------------------------------------
-
-impl Draw<'_> {
-    /// 主窗口外框（物理像素）。有 HWND 就直接 `GetWindowRect`，不走
-    /// `tray::window_rect()` 那套「按 PID 枚举全部顶层窗口找根窗口」，
-    /// 后者每帧调用等于把 CPU 白送给 EnumWindows。
-    pub fn hwnd_direct_rect(&self) -> Option<[i32; 4]> {
-        crate::tray::rect_of(self.hwnd)
-    }
-}
 
 fn emit(d: &mut Draw, a: Action) {
     if d.inert { return; }

@@ -233,65 +233,40 @@ fn dwm_composition() -> bool {
     hr >= 0 && on != 0
 }
 
-/// 把一个裸 HWND 包装成 `HasWindowHandle`，这样 `window-vibrancy` 既能接
-/// `Frame::window_handle()` 的结果，也能接 `EnumWindows` 兜底得到的句柄。
-struct HwndHandle(isize);
-
-impl raw_window_handle::HasWindowHandle for HwndHandle {
-    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>,
-                                      raw_window_handle::HandleError> {
-        let nz = std::num::NonZeroIsize::new(self.0)
-            .ok_or(raw_window_handle::HandleError::Unavailable)?;
-        let raw = raw_window_handle::RawWindowHandle::Win32(
-            raw_window_handle::Win32WindowHandle::new(nz));
-        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
-    }
-}
-
-/// 三种着色材质在降级后的轻量 blur 背板上用 tint 深浅区分。
-/// RGBA 元组由 window-vibrancy 打包成 0xAABBGGRR；alpha 越小越透。
-fn acrylic_tint(kind: Kind, dark: bool) -> (u8, u8, u8, u8) {
-    let (rgb, a) = match (kind, dark) {
-        (Kind::Acrylic, true) => (18u8, 125u8),
-        (Kind::Mica, true) => (30u8, 150u8),
-        (Kind::MicaAlt, true) => (16u8, 175u8),
-        (Kind::Acrylic, false) => (242u8, 125u8),
-        (Kind::Mica, false) => (250u8, 150u8),
-        (Kind::MicaAlt, false) => (247u8, 175u8),
-        // 高斯模糊与「无」都不走亚克力，不会用到这个 tint。
-        (Kind::Blur, _) | (Kind::None, _) => (0u8, 1u8),
-    };
-    (rgb, rgb, rgb, a)
-}
+/// DWM 系统背板：Win11 22H2+ 唯一正确的窗口材质通道。
+/// 绝不再用 `SetWindowCompositionAttribute` 的 blur——那条路会把整桌面的
+/// 窗口打回「类 Win7 标题栏 + 粗描边」，而且窗口每次激活/失焦都会复现。
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMSBT_NONE: i32 = 1;
+const DWMSBT_MAINWINDOW: i32 = 2;
+const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+const DWMSBT_TABBEDWINDOW: i32 = 4;
+/// Win11 22H2 起才有系统背板；更老的系统回退自绘渐变，不再碰合成器。
+const SYSTEM_BACKDROP_BUILD: u32 = 22621;
 
 pub fn apply(hwnd: isize, kind: Kind, build: u32, dark: bool) -> bool {
     if hwnd == 0 { return false; }
     #[cfg(windows)]
     {
-        let h = HwndHandle(hwnd);
-        // 切换材质前必须清掉上一次的 SWCA / DWM 状态，否则几种效果会叠加。
-        // 前提在运行时被关掉（例如系统透明效果被关闭）时也在这里一并清除，
-        // 避免残留的合成器状态与自研回退层叠加。只在签名变化时调用（App 侧
-        // 按 (材质, 主题, 前提) 缓存），不是每帧。
-        let clear_all = || {
-            let _ = window_vibrancy::clear_blur(&h);
-            let _ = window_vibrancy::clear_acrylic(&h);
-            let _ = window_vibrancy::clear_mica(&h);
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        let set = |attr: u32, v: i32| unsafe {
+            DwmSetWindowAttribute(hwnd as _, attr, &v as *const i32 as *const core::ffi::c_void, 4)
         };
-        clear_all();
+        // 换材质/关材质都先把系统背板清回无，几种效果不叠加。
+        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
         if blocker(build).is_some() { return false; }
         if kind == Kind::None { return true; }
-
-        // Acrylic / Mica / MicaAlt 原本分别走 apply_acrylic / apply_mica /
-        // apply_tabbed，这些都会让 DWM 每帧对窗口**背后**的合成结果做采样
-        // 模糊。拖动窗口时采样区域持续变化，实测明显掉帧、跟随延迟；而
-        // apply_blur（ACCENT_ENABLE_BLURBEHIND）不采样，用户实测「高斯模糊」
-        // 与「无」都流畅。因此这三种材质统一降级到同一条轻量路径，深浅
-        // 差异仍由 acrylic_tint 通过 GradientColor 区分。
-        if matches!(kind, Kind::Acrylic | Kind::Mica | Kind::MicaAlt) {
-            return window_vibrancy::apply_blur(&h, Some(acrylic_tint(kind, dark))).is_ok();
-        }
-        window_vibrancy::apply_blur(&h, None).is_ok()
+        // 自绘渐变是更老系统的回退：Win10 的 blur 会把 DWM 边框打坏，宁可不做。
+        if build < SYSTEM_BACKDROP_BUILD { return false; }
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+        let ty = match kind {
+            Kind::Mica => DWMSBT_MAINWINDOW,
+            Kind::Acrylic | Kind::Blur => DWMSBT_TRANSIENTWINDOW,
+            Kind::MicaAlt => DWMSBT_TABBEDWINDOW,
+            Kind::None => DWMSBT_NONE,
+        };
+        set(DWMWA_SYSTEMBACKDROP_TYPE, ty) == 0
     }
     #[cfg(not(windows))]
     { let _ = (kind, build, dark); false }
@@ -322,17 +297,4 @@ mod tests {
         assert_eq!(blocker(7600), Some("需要 Win10 1809+"));
     }
 
-    #[test]
-    fn win10_tints_are_translucent_and_distinct() {
-        let a = acrylic_tint(Kind::Acrylic, true);
-        let m = acrylic_tint(Kind::Mica, true);
-        let alt = acrylic_tint(Kind::MicaAlt, true);
-        assert!(a.3 < 150 && m.3 > a.3 && alt.3 > m.3);
-        assert_eq!(a.3, acrylic_tint(Kind::Acrylic, false).3);
-        assert_ne!(a.0, acrylic_tint(Kind::Acrylic, false).0);
-        // 高斯模糊走 apply_blur，不使用亚克力 tint。
-        let g = acrylic_tint(Kind::Blur, true);
-        assert_eq!(g, acrylic_tint(Kind::Blur, false));
-        assert_ne!(g, a);
-    }
 }

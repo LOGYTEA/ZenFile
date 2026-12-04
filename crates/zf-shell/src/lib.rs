@@ -1,6 +1,5 @@
 // Deliberate placeholders: the vendored Fluent glyph table, split-tree
 // helpers and the plugin ABI are kept resident by design.
-#![allow(dead_code)]
 
 // 误配保护：`cargo build --features mini` 不关默认 feature 时，mini 与
 // plugins / shell 会同时成立。那既不是 mini 也不是 max，版次身份（配置目录、
@@ -35,6 +34,7 @@ mod filelock;
 mod pickagent;
 mod filepicker;
 mod filetype_map;
+mod frameless;
 mod format_icons;
 mod loader;
 mod lockprobe;
@@ -144,14 +144,7 @@ fn selected_path_arg(raw: &str) -> Option<std::path::PathBuf> {
     (!path.is_dir()).then_some(path)
 }
 
-fn run() -> eframe::Result<()> {
-    struct HotGuard(bool);
-    impl Drop for HotGuard {
-        fn drop(&mut self) {
-            if self.0 { crate::hotwindow::release_hot_instance(); }
-        }
-    }
-    // Win+E 唤起：代理在 spawn 前写入绝对时间戳，这里算出「按键→本进程创建」的耗时。
+fn record_hook_latency() {
     if let Some(ns) = std::env::var("ZENFILE_HOOK_FIRED_NS").ok()
         .and_then(|s| s.parse::<u128>().ok()) {
         let now_ns = std::time::SystemTime::now()
@@ -161,58 +154,97 @@ fn run() -> eframe::Result<()> {
             bench::record_gap("hook_to_process", gap_us);
         }
     }
-    // 性能打点：进程一进入 run 就记下起点，之后每个 mark 都是相对它的偏移。
-    bench::mark("process_start");
-    // GUI 子系统没有控制台，panic 信息默认完全丢失。写到临时目录，
-    // 闪退时能直接看到 panic 位置（这是唯一的现场证据）。
+}
+
+fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let path = std::env::temp_dir().join("zenfile-panic.txt");
         let bt = std::backtrace::Backtrace::force_capture();
         let _ = std::fs::write(&path, format!("{info}\n\n{bt}\n"));
     }));
+}
+
+fn run_bench_transfer(args: &[String]) -> bool {
+    let Some(i) = args.iter().position(|a| a == "--bench-transfer") else { return false };
+    let src = args.get(i + 1).map(std::path::PathBuf::from);
+    let dst = args.get(i + 2).map(std::path::PathBuf::from);
+    if let (Some(src), Some(dst)) = (src, dst) {
+        let kind = if src.is_dir() {
+            crate::bench::ThroughputKind::ManySmall
+        } else {
+            crate::bench::ThroughputKind::SingleLarge
+        };
+        let t = std::fs::create_dir_all(&dst)
+            .and_then(|()| crate::bench::measure_copy(&src, &dst, kind));
+        let out = std::env::temp_dir().join("zenfile-bench-transfer.json");
+        let body = match t {
+            Ok(t) => serde_json::to_string_pretty(&t).unwrap_or_default(),
+            Err(e) => format!("{{\"error\":\"{e}\"}}"),
+        };
+        let _ = std::fs::write(&out, body);
+        std::process::exit(0);
+    }
+    std::process::exit(2);
+}
+
+fn dump_diagnostics() {
+    let mut report = String::new();
+    for (name, value) in loader::component_versions() {
+        report.push_str(&format!("{name}: {value}\n"));
+    }
+    report.push_str(&format!("assets: {}\n", loader::paths().assets.display()));
+    report.push_str(&format!("dlls:   {}\n", loader::paths().dlls.display()));
+    let path = std::env::temp_dir().join("zenfile-diagnose.txt");
+    let _ = std::fs::write(&path, report);
+}
+
+fn parse_launch_paths(args: &[String]) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let mut detached = None;
+    let mut select_path = None;
+    let mut ai = args.iter().peekable();
+    while let Some(a) = ai.next() {
+        if a == "--detached" {
+            if let Some(p) = ai.next() {
+                if let Some(path) = detached_path_arg(p) {
+                    detached = Some(path);
+                }
+            }
+        } else if a == "--select" {
+            if let Some(p) = ai.next() {
+                if let Some(path) = selected_path_arg(p) {
+                    select_path = Some(path);
+                }
+            }
+        }
+    }
+    if let Some(sel) = &select_path {
+        if detached.is_none() {
+            if let Some(parent) = sel.parent() {
+                detached = Some(parent.to_path_buf());
+            }
+        }
+    }
+    (detached, select_path)
+}
+
+fn run() -> eframe::Result<()> {
+    record_hook_latency();
+    bench::mark("process_start");
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // 性能基准模式：正常启动流程照跑，但首帧后落盘打点并退出。启动打点
-    // 发生在窗口线程，`--bench` 的判定必须在那之前写进进程级开关。
     let bench_mode = args.iter().any(|a| a == "--bench");
     let hot_mode = args.iter().any(|a| a == "--hot");
     if hot_mode && !crate::hotwindow::claim_hot_instance() { return Ok(()); }
     BENCH_MODE.store(bench_mode, std::sync::atomic::Ordering::Relaxed);
-    // 提权助手：UAC 以管理员身份启动同一个 exe，只执行一次创建就退出，
-    // 不建窗口、不常驻。由 newitem::elevate_create 通过 runas 调起。
     if args.first().map(|s| s.as_str()) == Some("--elevated-create") {
         std::process::exit(crate::newitem::elevated_create(&args));
     }
-    // 文件选择接管常驻进程：无窗口，只有热键/注入器消息循环。必须早于
-    // 单实例检查与 eframe 初始化，否则会和主窗口抢单实例锁。
     if args.iter().any(|a| a == "--agent") {
         return crate::pickagent::run();
     }
-    // 传输吞吐基准：`--bench-transfer <src> <dst>`，跑完打印 JSON 并退出。
-    // 不建窗口、不抢单实例锁；目标目录不存在时先建出来，避免测量被「目录
-    // 不存在」这种与吞吐无关的原因打断。
-    if let Some(i) = args.iter().position(|a| a == "--bench-transfer") {
-        let src = args.get(i + 1).map(std::path::PathBuf::from);
-        let dst = args.get(i + 2).map(std::path::PathBuf::from);
-        if let (Some(src), Some(dst)) = (src, dst) {
-            let kind = if src.is_dir() {
-                crate::bench::ThroughputKind::ManySmall
-            } else {
-                crate::bench::ThroughputKind::SingleLarge
-            };
-            let t = std::fs::create_dir_all(&dst)
-                .and_then(|()| crate::bench::measure_copy(&src, &dst, kind));
-            let out = std::env::temp_dir().join("zenfile-bench-transfer.json");
-            let body = match t {
-                Ok(t) => serde_json::to_string_pretty(&t).unwrap_or_default(),
-                Err(e) => format!("{{\"error\":\"{e}\"}}"),
-            };
-            let _ = std::fs::write(&out, body);
-            std::process::exit(0);
-        }
-        std::process::exit(2);
+    if run_bench_transfer(&args) {
+        return Ok(());
     }
-    // 视频缩略图的隔离子进程：第三方 Shell 解码器崩溃/卡死只影响它自己。
-    // 必须最早返回，不能建窗口、不能抢单实例锁。
     if args.iter().any(|a| a == crate::thumbhost::HOST_ARG) {
         crate::thumbhost::run();
         return Ok(());
@@ -239,52 +271,12 @@ fn run() -> eframe::Result<()> {
     // A GUI-subsystem binary has no console, so diagnostics go to a file that
     // the installer (or a support script) can read.
     if args.iter().any(|a| a == "--diagnose") {
-        let mut report = String::new();
-        for (name, value) in loader::component_versions() {
-            report.push_str(&format!("{name}: {value}
-"));
-        }
-        report.push_str(&format!("assets: {}
-", loader::paths().assets.display()));
-        report.push_str(&format!("dlls:   {}
-", loader::paths().dlls.display()));
-        let path = std::env::temp_dir().join("zenfile-diagnose.txt");
-        let _ = std::fs::write(&path, report);
+        dump_diagnostics();
         return Ok(());
     }
 
-    // A tab dragged out of the strip becomes a real OS window: this instance
-    // is launched with --detached <path> and starts with exactly one tab.
-    // The path may also be one of the virtual paths (::{ZENFILE-...}).
-    let mut detached: Option<std::path::PathBuf> = None;
-    // 「在磁盘中显示」：除了 --detached <dir> 之外再带上 --select <file>，
-    // 打开该目录并选中、滚动到这个文件。由 ShellExecute/explorer /select
-    // 的接管注入发起。
-    let mut select_path: Option<std::path::PathBuf> = None;
-    let mut ai = args.iter().peekable();
-    while let Some(a) = ai.next() {
-        if a == "--detached" {
-            if let Some(p) = ai.next() {
-                if let Some(path) = detached_path_arg(p) {
-                    detached = Some(path);
-                }
-            }
-        } else if a == "--select" {
-            if let Some(p) = ai.next() {
-                if let Some(path) = selected_path_arg(p) {
-                    select_path = Some(path);
-                }
-            }
-        }
-    }
-    // --select 指向文件时，目录从它反推；没给 --detached 也能用。
-    if let Some(sel) = &select_path {
-        if detached.is_none() {
-            if let Some(parent) = sel.parent() {
-                detached = Some(parent.to_path_buf());
-            }
-        }
-    }
+    // 「在磁盘中显示」的目标文件由 parse_launch_paths 一并解析。
+    let (mut detached, mut select_path) = parse_launch_paths(&args);
 
     if recycle_start {
         detached = Some(zenfile_core::model::recycle_path());
@@ -438,6 +430,8 @@ fn run() -> eframe::Result<()> {
 /// 都留在依赖文件里，不占用主程序体积。
 #[no_mangle]
 pub extern "C" fn zenfile_shell_main() -> i32 {
+    // 任何模式（宿主 / 任务栏 / 桌面 / 主窗口）都要过无边框闸门。
+    frameless::start_watchdog();
     match run() {
         Ok(()) => 0,
         Err(e) => {

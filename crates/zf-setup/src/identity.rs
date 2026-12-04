@@ -23,10 +23,14 @@ pub enum Edition {
 }
 
 impl Edition {
+    // 与 zf-shell::edition::Edition 同构的查询方法，安装器主流程按常量取用，
+    // 这里保留供单测锁定版次阶梯。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_plugins(self) -> bool {
         matches!(self, Edition::Plus | Edition::Max)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_shell(self) -> bool {
         matches!(self, Edition::Max)
     }
@@ -91,6 +95,8 @@ pub const SHORTCUT: &str = match EDITION {
 };
 
 /// 发布物文件名里的版次标签（`ZenFile-<LABEL>-<版本>-setup.exe`）。
+// 发版打包脚本按本常量命名产物，安装器运行时自身不读。
+#[allow(dead_code)]
 pub const LABEL: &str = match EDITION {
     Edition::Mini => "Mini",
     Edition::Plus => "Plus",
@@ -98,9 +104,11 @@ pub const LABEL: &str = match EDITION {
 };
 
 /// 精简版不含插件宿主与系统集成，安装向导里这两块要整体隐去。
+#[cfg_attr(not(test), allow(dead_code))]
 pub const WITH_PLUGINS_VISIBLE: bool = WITH_PLUGINS;
 
 /// 只有 max 有外壳层，「外壳接管」选项在安装器里仅 max 出现。
+#[cfg_attr(not(test), allow(dead_code))]
 pub const WITH_SHELL_VISIBLE: bool = WITH_SHELL;
 
 /// 位置页的说明句。

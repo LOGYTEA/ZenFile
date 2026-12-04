@@ -51,10 +51,9 @@ pub struct ShellVerb {
     pub id: u16,
     pub label: String,
     /// 规范动词名（open / edit / print ...），小写；拿不到时为空。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub verb: String,
     pub cat: ShellCategory,
-    /// 该项来自子菜单（例如「打开方式」下挂的「用 xxx 打开」）。
-    pub from_submenu: bool,
     /// 从注册表反查到的应用可执行文件，用来显示真实应用图标。
     /// 查不到（例如 GUID 动词、PackagedCom 项）时为 `None`，退回单色图标。
     pub exe: Option<PathBuf>,
@@ -88,16 +87,6 @@ impl ShellCategory {
         }
     }
 
-    /// 子菜单标题的排序权重。OpenWith 单独走「打开」入口，不在这里显示。
-    pub fn order(self) -> u8 {
-        match self {
-            ShellCategory::Share => 0,
-            ShellCategory::Archive => 1,
-            ShellCategory::Edit => 2,
-            ShellCategory::Other => 3,
-            ShellCategory::OpenWith => 4,
-        }
-    }
 }
 
 /// 查询类型。同一个目录，「目录项本身」和「目录空白处」在资源管理器里是
@@ -155,10 +144,6 @@ impl ShellMenuState {
 
     pub fn by_category(&self, cat: ShellCategory) -> impl Iterator<Item = &ShellVerb> {
         self.items.iter().filter(move |v| v.cat == cat)
-    }
-
-    pub fn has_category(&self, cat: ShellCategory) -> bool {
-        self.available && self.items.iter().any(|v| v.cat == cat)
     }
 
     pub fn has_non_openwith(&self) -> bool {
@@ -419,9 +404,7 @@ fn free_pidls(pidls: &[*mut ITEMIDLIST]) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 动词 -> exe 反查（只为拿真实应用图标，查不到不影响功能）
-// ---------------------------------------------------------------------------
 
 /// 读 `HKCR\<sub>` 的默认值。失败返回 `None`。
 fn reg_sz(sub: &str) -> Option<String> {
@@ -665,7 +648,6 @@ unsafe fn collect_menu(
             label: display,
             verb,
             cat,
-            from_submenu: depth > 0,
             exe,
             icon,
         });
@@ -755,7 +737,7 @@ fn clean_label(s: &str) -> String {
 /// 文件夹右键尤其关键：资源管理器给出的是
 /// `Open Folder as CLion Project` / `Open in Terminal` / `Open Git Bash here`
 /// / `通过 Code 打开` 这类，只认「打开」会让它们全部掉进「其他操作」，
-/// 于是「打开」子菜单里只剩一条——用户实测就是这个现象。
+/// 于是「打开」子菜单里只剩一条。
 fn classify(label: &str, verb: &str) -> ShellCategory {
     let l = label.trim().to_lowercase();
     let v = verb.to_lowercase();
@@ -864,12 +846,10 @@ mod tests {
         let v = state.items.iter().find(|v| v.verb == "git_shell")
             .expect("没有 git_shell 动词，本机可能没装 Git for Windows");
         let (ctx, id) = (v.ctx, v.id);
-        eprintln!("INVOKE ctx={ctx} id={id} label={:?} exe={:?}", v.label, v.exe);
         assert!(state.invoke(ctx, id), "InvokeCommand 返回失败");
         std::thread::sleep(std::time::Duration::from_secs(3));
         let after = git_bash_pids();
         let new: Vec<&String> = after.iter().filter(|p| !before.contains(p)).collect();
-        eprintln!("NEW git-bash pids: {new:?}");
         for p in &new {
             let _ = std::process::Command::new("taskkill")
                 .args(["/PID", p, "/F"]).output();

@@ -1,8 +1,6 @@
 //! 文件 / 文件夹 / 空白处右键菜单的「可自定义」数据层。
 //!
-//! 用户要求：像游戏键位一样，右键菜单里的内置项可以**排序 + 显隐**（不能新增
-//! 自定义命令）。菜单本体仍是硬编码的绘制（每项有自己的条件逻辑：选中数、
-//! 驱动器、压缩包、占用探测…），这里只负责回答两件事：
+//! 数据层支持排序与显隐，不新增自定义命令；负责两件事：
 //!   1. 有哪些项（`Item` 注册表 + 稳定字符串 key）；
 //!   2. 按用户配置应该以什么**顺序**、哪些**可见**（`plan()` 纯函数）。
 //!
@@ -51,9 +49,7 @@ pub fn label(key: &str) -> &'static str {
     ""
 }
 
-// ---------------------------------------------------------------------------
 // 其它右键菜单：每套菜单一组 (key, 展示名)。key 带菜单前缀避免冲突。
-// ---------------------------------------------------------------------------
 pub const TABBAR_ITEMS: &[(&str, &str)] = &[
     ("tab_new", "新建标签页"),
     ("tab_nav", "显示/隐藏导航窗格"),
@@ -184,11 +180,6 @@ pub fn page_height() -> f32 {
     tallest + 40.0
 }
 
-/// 在默认顺序里的下标；未知 key 返回 None。
-fn default_pos(key: &str) -> Option<usize> {
-    ITEMS.iter().position(|(k, _)| *k == key)
-}
-
 /// 用户自定义：顺序（key 列表）+ 隐藏（key 列表）。两者都只存用户动过的
 /// 部分，缺的用默认补齐，所以增删内置项时配置不会错位。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -219,6 +210,7 @@ impl MenuCfg {
     }
 
     /// 文件 / 空白右键主菜单的便捷版（默认注册表 = ITEMS）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn plan(&self) -> Vec<&'static str> {
         self.plan_for(ITEMS)
     }
@@ -250,6 +242,7 @@ impl MenuCfg {
     }
 
     /// 主菜单（ITEMS）的便捷版。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn nudge(&mut self, key: &str, delta: i32) -> bool {
         self.nudge_in(key, delta, ITEMS)
     }
@@ -276,6 +269,7 @@ impl MenuCfg {
     }
 
     /// 恢复默认：清空自定义，回到内置项全可见 + 默认顺序。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset(&mut self) {
         self.order.clear();
         self.hidden.clear();

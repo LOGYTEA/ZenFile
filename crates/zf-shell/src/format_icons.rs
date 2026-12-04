@@ -13,6 +13,7 @@
 //!     deliberately not shipped.
 
 /// Assets shipped in `assets/filetypes/<key>.svg`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const KEYS: &[&str] = &[
     "ft-android", "ft-bat", "ft-bin", "ft-c", "ft-cpp", "ft-cs",
     "ft-css", "ft-dart", "ft-dl", "ft-dll", "ft-doc", "ft-font",

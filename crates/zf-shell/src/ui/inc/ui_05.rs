@@ -58,9 +58,7 @@ fn address_hover_bg(t: &Theme) -> Color32 {
     anim::mix(address_field_bg(t), t.text, 0.055)
 }
 
-/// 面包屑 / 箭头的悬停底色。`t.control_hover` 在深色主题是 #363636，而输入框
-/// 底色是混出来的 #333333 —— 只差 3/255，叠上去等于肉眼看不见。混入少量
-/// accent 得到明确的蓝灰高亮块，浅色主题同样成立。
+/// 面包屑悬停底色需与输入框底色保持可辨差异。
 fn crumb_hover_bg(t: &Theme) -> Color32 {
     anim::mix(t.control_bg, t.accent, 0.18)
 }
@@ -237,8 +235,7 @@ fn draw_address_bar(d: &mut Draw, ui: &mut Ui, tree: &Node,
                 }
             }
         };
-        // 选择下标；文本一变就归零。只在用户改过内容时显示联想，
-        // 刚进入编辑态（文本 = 当前路径）不弹出，避免一开就糊一层列表。
+        // 文本变化才显示联想；进入编辑态不弹出。
         let sel_key = Id::new("zf-addr-sugg-sel");
         let mut sel: usize = d.ctx.data(|m| m.get_temp::<(String, usize)>(sel_key))
             .filter(|(t, _)| *t == d.address).map(|(_, i)| i).unwrap_or(0);
@@ -596,9 +593,7 @@ fn active_crumb_menu(menu: MenuState, exit: Option<(MenuId, Pos2)>, exit_alpha: 
     }
 }
 
-/// 面包屑下拉列表区的固定最大高度。初版 360（整个弹框约 408）缩短 15%
-/// 后取 300（整个弹框约 348）。这是**上限**，不是随内容增长的目标高度：
-/// 目录再少也保留这个视口（空白铺斑马纹），再多也停在 300 并滚动。
+/// 面包屑下拉列表使用固定最大高度，超出内容滚动。
 const CRUMB_LIST_H: f32 = 300.0;
 
 fn crumb_list_height() -> f32 { CRUMB_LIST_H }
@@ -726,9 +721,7 @@ fn crumbs_menu_body(d: &mut Draw, ui: &mut Ui, k: usize) {
         });
 }
 
-// ---------------------------------------------------------------------------
 // navigation pane
-// ---------------------------------------------------------------------------
 
 fn nav_is_drive_child(path: &Path) -> bool {
     zenfile_core::model::is_drive_root(path)
@@ -773,9 +766,7 @@ fn draw_nav(d: &mut Draw, ui: &mut Ui, tree: &Node) {
     let station_h = stage_height(d);
     let tree_h = (ui.available_height() - station_h - 6.0).max(30.0);
     let tree_top = ui.cursor().min.y;
-    // 卡片矩形必须在**导航行之前**登记成禁区。ScrollArea 只是把内容裁剪到
-    // `tree_h`，命中测试仍按内容坐标进行，卡片底下的那几行照样能收到点击——
-    // 用户实测「点中转站却跳到本地磁盘」。禁区由 `released` 统一拦截。
+    // 卡片矩形在导航行之前登记为禁区，由 released 统一拦截。
     d.press.stage_card_rect = Some(Rect::from_min_max(
         egui::pos2(rect.left() + 8.0, rect.bottom() - 8.0 - station_h),
         egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0)));
@@ -959,8 +950,7 @@ fn draw_favorite_item(d: &mut Draw, ui: &mut Ui, path: &PathBuf,
     if nav_path_is_dir(path) { d.press.nav_targets.push((r, path.clone())); }
 
     let is_active = path == active_path;
-    // 收藏项单击选中态：单击只选中、双击才打开（与文件列表一致）。
-    // 没有这个反馈，单击看起来像没反应。
+    // 收藏项单击选中、双击打开。
     let sel_id = Id::new("zf-fav-selected");
     let mut selected = d.ctx.data(|m| m.get_temp::<PathBuf>(sel_id)).as_ref() == Some(path);
     if resp.clicked() && !is_active {
@@ -1532,13 +1522,10 @@ fn draw_stage_panel(d: &mut Draw, card: Rect) {
                 // window - starting DoDragDrop while winit still holds the
                 // mouse capture is what used to hang the UI.
                 if resp.drag_started_by(egui::PointerButton::Primary) {
-                    let origin = d.ctx.input(|i| i.pointer.latest_pos())
-                        .unwrap_or(row.center());
                     d.press.marquee = None;
                     d.press.file_drag = Some(FileDrag {
                         leaf: d.active_leaf,
                         paths: vec![path.clone()],
-                        origin,
                         active: true,
                         copy: true,
                         stage: true,

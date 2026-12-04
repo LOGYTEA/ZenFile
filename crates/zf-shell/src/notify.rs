@@ -8,6 +8,7 @@
 //! 悬停暂停、关闭动画都能脱离 egui 单测；`draw` 只负责把状态画出来。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,14 @@ const COL_LEFT: f32 = PAD + ICON_PX + 8.0;
 const CLOSE_BTN: f32 = 20.0;
 const LINE_H: f32 = 15.0;
 const HISTORY_MAX: usize = 64;
+/// 单条显示文本上限：标题一行、正文三行，超出的按字符截断。
+const TITLE_MAX: usize = 80;
+const BODY_MAX: usize = 240;
+/// 系统通知快照上限：Win10 自己只保留最近若干条，这里再兜一层。
+const SYS_MAX: usize = 32;
+/// Win32 FILETIME 纪元（1601-01-01）到 Unix 纪元的秒差。
+#[cfg(windows)]
+const FILETIME_UNIX: i64 = 11_644_473_600;
 
 /// 排队的通知。`title`/`source`/`stamp` 满足卡片三行信息，`id` 供关闭按钮定位。
 #[derive(Clone)]
@@ -74,13 +83,14 @@ pub struct Visual {
     pub alpha: f32,
     /// 横向位移：进入从 +12 滑到 0，离开从 0 滑到 +12。
     pub dx: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub leaving: bool,
 }
 
-/// 通知中心读取的一条（新→旧）。
+/// 通知中心读取的一条（新→旧）。目前只有单测读取，面板仍用 `history_items`。
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Notice {
-    pub title: String,
     pub text: String,
     pub source: String,
     pub stamp: String,
@@ -127,12 +137,13 @@ impl Toast {
 }
 
 impl Engine {
-    fn push(&mut self, text: String, error: bool, now: Instant) {
+    /// 写入历史并返回待展示的副本；同一帧重复上报返回 None。
+    fn record(&mut self, text: String, error: bool, now: Instant) -> Option<Toast> {
         // 同一帧里多个控件可能重复上报同一条失败，1 秒内去重。
         let dup = self.visible.iter().chain(self.pending.iter()).any(|t| {
             t.text == text && now.saturating_duration_since(t.at).as_secs_f64() < 1.0
         });
-        if dup { return; }
+        if dup { return None; }
         self.next_id += 1;
         let toast = Toast {
             title: if error { "操作未完成".to_owned() } else { "操作完成".to_owned() },
@@ -149,6 +160,11 @@ impl Engine {
         };
         self.history.push_back(toast.clone());
         while self.history.len() > HISTORY_MAX { self.history.pop_front(); }
+        Some(toast)
+    }
+
+    fn push(&mut self, text: String, error: bool, now: Instant) {
+        let Some(toast) = self.record(text, error, now) else { return; };
         if self.visible.len() < MAX_VISIBLE {
             self.visible.push_back(toast);
         } else {
@@ -228,9 +244,9 @@ impl Engine {
         else { Some(Duration::from_secs_f64(soon + 0.01)) }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn recent(&self, n: usize) -> Vec<Notice> {
         self.history.iter().rev().take(n).map(|t| Notice {
-            title: t.title.clone(),
             text: t.text.clone(),
             source: t.source.clone(),
             stamp: t.stamp.clone(),
@@ -239,8 +255,21 @@ impl Engine {
     }
 }
 
+fn quiet_flag() -> &'static AtomicBool {
+    static Q: OnceLock<AtomicBool> = OnceLock::new();
+    Q.get_or_init(|| AtomicBool::new(false))
+}
+
+/// 勿扰开关：由控制中心同步过来，开启后新提示只进历史，不弹浮层。
+pub fn set_quiet(on: bool) { quiet_flag().store(on, Ordering::Relaxed); }
+
+/// 原始入口：勿扰时只记账不弹窗，历史里仍然查得到。
 pub fn push(text: String, error: bool) {
-    if let Ok(mut e) = engine().lock() { e.push(text, error, Instant::now()); }
+    let quiet = quiet_flag().load(Ordering::Relaxed);
+    if let Ok(mut e) = engine().lock() {
+        let now = Instant::now();
+        if quiet { e.record(text, error, now); } else { e.push(text, error, now); }
+    }
 }
 
 /// 通知中心读取的历史项：（文本、是否错误、时间）。
@@ -249,22 +278,267 @@ pub fn history_items() -> Vec<(String, bool, String)> {
     e.history.iter().rev().map(|t| (t.text.clone(), t.error, t.stamp.clone())).collect()
 }
 
-/// 最近 `n` 条（新→旧），带标题 / 来源 / 时间，供通知面板列表使用。
-pub fn recent(n: usize) -> Vec<Notice> {
-    let Ok(e) = engine().lock() else { return Vec::new(); };
-    e.recent(n)
-}
-
 pub fn clear_history() {
     if let Ok(mut e) = engine().lock() { e.history.clear(); }
 }
 
-/// 返回仍可见的 (文本, 是否错误, 不透明度)，并清掉过期项。
-pub fn visible() -> Vec<(String, bool, f32)> {
-    let Ok(mut e) = engine().lock() else { return Vec::new(); };
+// ---- 系统通知接管：UserNotificationListener（Win10 1809+）----
+
+/// 系统通知快照：来源应用 / 标题 / 正文 / 显示时间 / 系统 id。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemToast {
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub created: String,
+    pub id: u32,
+    /// Unix 秒，与自有通知同一把时间标尺排序。
+    pub unix: i64,
+}
+
+/// 读取系统通知的授权状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access { Unknown, Granted, Denied }
+
+impl Default for Access {
+    fn default() -> Self { Access::Unknown }
+}
+
+#[derive(Default)]
+struct SysState {
+    access: Access,
+    toasts: Vec<SystemToast>,
+    /// 待移除的系统通知 id，由后台线程逐条下发。
+    remove: Vec<u32>,
+    /// 后台线程是否已启动：只启一次，之后靠状态轮询。
+    started: bool,
+    /// 召唤后台线程弹一次系统授权对话框。
+    want_prompt: bool,
+}
+
+impl SysState {
+    /// 未授权一律空列表：读不到的系统通知不猜、不补。
+    fn visible(&self) -> &[SystemToast] {
+        if self.access == Access::Granted { &self.toasts } else { &[] }
+    }
+}
+
+fn sys_state() -> &'static Mutex<SysState> {
+    static S: OnceLock<Mutex<SysState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(SysState::default()))
+}
+
+/// 启动状态轮询线程；不主动弹授权框。重复调用只启动一次。
+fn ensure_worker() {
+    let Ok(mut s) = sys_state().lock() else { return };
+    if s.started { return; }
+    s.started = true;
+    drop(s);
+    #[cfg(windows)]
+    std::thread::spawn(winrt_worker);
+}
+
+/// 当前系统通知快照（新→旧）；未授权或读取失败时为空。
+pub fn system_toasts() -> Vec<SystemToast> {
+    ensure_worker();
+    sys_state().lock().map(|s| s.visible().to_vec()).unwrap_or_default()
+}
+
+pub fn access_granted() -> bool {
+    ensure_worker();
+    sys_state().lock().map(|s| s.access == Access::Granted).unwrap_or(false)
+}
+
+/// 已被明确拒绝：界面改为引导去系统设置，不再反复请求。
+pub fn access_denied() -> bool {
+    ensure_worker();
+    sys_state().lock().map(|s| s.access == Access::Denied).unwrap_or(false)
+}
+
+/// 请求读取授权；首次调用会弹系统对话框。
+pub fn request_access() {
+    if let Ok(mut s) = sys_state().lock() { s.want_prompt = true; }
+    ensure_worker();
+}
+
+/// 逐条移除系统通知：本地快照立刻生效，系统侧由后台线程下发。
+pub fn dismiss(id: u32) {
+    if let Ok(mut s) = sys_state().lock() {
+        s.toasts.retain(|t| t.id != id);
+        s.remove.push(id);
+        while s.remove.len() > SYS_MAX { s.remove.remove(0); }
+    }
+}
+
+/// 一条 toast 的文本元素 →（应用, 标题, 正文）：空值兜底，超长截断。
+fn split_texts(app: &str, texts: &[String]) -> (String, String, String) {
+    let app = nonempty(app).unwrap_or_else(|| "系统通知".to_owned());
+    let title = texts.iter().find_map(|t| nonempty(t)).unwrap_or_else(|| app.clone());
+    let body = texts.iter().filter_map(|t| nonempty(t)).skip(1)
+        .collect::<Vec<_>>().join(" ");
+    (app, truncate(&title, TITLE_MAX), truncate(&body, BODY_MAX))
+}
+
+fn nonempty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_owned()) }
+}
+
+/// 按字符截断，尾部补省略号。
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { return s.to_owned(); }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(windows)]
+fn stamp_of(unix: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(unix, 0).single()
+        .map(|t| t.format("%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn set_access(
+    status: Option<windows::UI::Notifications::Management::UserNotificationListenerAccessStatus>,
+) -> bool {
+    use windows::UI::Notifications::Management::UserNotificationListenerAccessStatus as St;
+    let access = match status {
+        Some(s) if s == St::Allowed => Access::Granted,
+        Some(_) => Access::Denied,
+        None => Access::Unknown,
+    };
+    if let Ok(mut s) = sys_state().lock() {
+        s.access = access;
+        if access != Access::Granted { s.toasts.clear(); }
+    }
+    access == Access::Granted
+}
+
+/// 后台线程：初始化 MTA、按请求拿授权、按秒刷新快照并下发移除请求。
+#[cfg(windows)]
+fn winrt_worker() {
+    use windows::UI::Notifications::Management::UserNotificationListener;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    // WinRT 要在已初始化的 apartment 上调用；MTA 线程可以直接阻塞等异步结果。
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    let Ok(listener) = UserNotificationListener::Current() else { return };
+    loop {
+        let prompt = match sys_state().lock() {
+            Ok(mut s) if s.want_prompt => { s.want_prompt = false; true }
+            _ => false,
+        };
+        if prompt {
+            // 授权结果由系统对话框决定，阻塞只发生在这个后台线程。
+            if let Ok(op) = listener.RequestAccessAsync() { let _ = op.get(); }
+        }
+        let allowed = set_access(listener.GetAccessStatus().ok());
+        if allowed {
+            refresh(&listener);
+            drain_remove(&listener);
+        }
+        std::thread::sleep(Duration::from_millis(if allowed { 1000 } else { 400 }));
+    }
+}
+
+#[cfg(windows)]
+fn refresh(listener: &windows::UI::Notifications::Management::UserNotificationListener) {
+    use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
+    let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else { return };
+    let Ok(list) = op.get() else { return };
+    let mut out = Vec::with_capacity(list.Size().unwrap_or(0) as usize);
+    for i in 0..list.Size().unwrap_or(0) {
+        let Ok(n) = list.GetAt(i) else { continue };
+        let app = n.AppInfo().ok()
+            .and_then(|a| a.DisplayInfo().ok())
+            .and_then(|d| d.DisplayName().ok())
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
+        let mut texts = Vec::new();
+        let binding = KnownNotificationBindings::ToastGeneric()
+            .and_then(|name| n.Notification()?.Visual()?.GetBinding(&name));
+        if let Ok(binding) = binding {
+            if let Ok(elems) = binding.GetTextElements() {
+                for k in 0..elems.Size().unwrap_or(0) {
+                    if let Ok(t) = elems.GetAt(k).and_then(|t| t.Text()) {
+                        texts.push(t.to_string_lossy());
+                    }
+                }
+            }
+        }
+        let (app, title, body) = split_texts(&app, &texts);
+        let unix = n.CreationTime().map(|d| d.UniversalTime / 10_000_000 - FILETIME_UNIX)
+            .unwrap_or_else(|_| chrono::Local::now().timestamp());
+        out.push(SystemToast {
+            app, title, body, created: stamp_of(unix),
+            id: n.Id().unwrap_or(0), unix,
+        });
+    }
+    out.sort_by(|a, b| b.unix.cmp(&a.unix));
+    out.truncate(SYS_MAX);
+    if let Ok(mut s) = sys_state().lock() {
+        // 本地刚移除的条目在下一次系统刷新前不能复活。
+        out.retain(|t| !s.remove.contains(&t.id));
+        s.toasts = out;
+    }
+}
+
+#[cfg(windows)]
+fn drain_remove(listener: &windows::UI::Notifications::Management::UserNotificationListener) {
+    let Ok(mut s) = sys_state().lock() else { return };
+    let ids = std::mem::take(&mut s.remove);
+    drop(s);
+    for id in ids { let _ = listener.RemoveNotification(id); }
+}
+
+/// 通知中心的一行：系统通知与自有通知合并后的显示数据。
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub stamp: String,
+    pub error: bool,
+    /// 系统通知 id；自有通知为 None（清空走历史清理）。
+    pub sys_id: Option<u32>,
+    /// 距今秒数，越小越新。
+    pub age: f64,
+}
+
+/// 系统通知与自有通知合并，按时间倒序取前 `limit` 条。
+pub fn rows(limit: usize) -> Vec<Row> {
     let now = Instant::now();
-    e.advance(now, None);
-    e.visuals(now).into_iter().map(|v| (v.text, v.error, v.alpha)).collect()
+    let wall = chrono::Local::now().timestamp();
+    let mut out = Vec::new();
+    if let Ok(e) = engine().lock() {
+        out.extend(e.history.iter().map(|t| Row {
+            app: t.source.clone(),
+            title: truncate(&t.text, TITLE_MAX),
+            body: String::new(),
+            stamp: t.stamp.clone(),
+            error: t.error,
+            sys_id: None,
+            age: now.saturating_duration_since(t.at).as_secs_f64(),
+        }));
+    }
+    out.extend(system_toasts().into_iter().map(|t| Row {
+        app: t.app,
+        title: t.title,
+        body: t.body,
+        stamp: t.created,
+        error: false,
+        sys_id: Some(t.id),
+        age: (wall - t.unix).max(0) as f64,
+    }));
+    sort_rows(out).into_iter().take(limit).collect()
+}
+
+/// 合并排序：时间倒序，即 `age` 升序；同一时刻保持插入顺序。
+fn sort_rows(mut v: Vec<Row>) -> Vec<Row> {
+    v.sort_by(|a, b| a.age.partial_cmp(&b.age).unwrap_or(std::cmp::Ordering::Equal));
+    v
 }
 
 fn body_font(size: f32) -> FontId { FontId::proportional(size) }
@@ -426,6 +700,8 @@ fn layout(p: &Painter, items: &[Visual], area: Rect, wrap: f32)
 /// 5 秒淡出的 toast 队列。
 struct UpdateNotice {
     text: String,
+    /// 发布时间；常驻提示不按它过期，测试用来确认「刚发布」。
+    #[cfg_attr(not(test), allow(dead_code))]
     at: Instant,
 }
 
@@ -435,6 +711,7 @@ fn update_slot() -> &'static Mutex<Option<UpdateNotice>> {
 }
 
 /// 发布 / 替换状态栏更新提示。任意工作线程都可以调用；绘制层每帧读取。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn publish_update(text: impl Into<String>) {
     let text = text.into();
     if text.trim().is_empty() { return; }
@@ -591,5 +868,88 @@ mod tests {
         assert_eq!(recent[0].source, crate::edition::PRODUCT);
         assert!(!recent[0].stamp.is_empty());
         assert_eq!(e.recent(10).len(), 3);
+    }
+
+    fn toast(id: u32, app: &str, unix: i64) -> SystemToast {
+        SystemToast {
+            app: app.to_owned(),
+            title: format!("{app}的标题"),
+            body: format!("{app}的正文"),
+            created: "01-01 00:00".to_owned(),
+            id,
+            unix,
+        }
+    }
+
+    /// 未授权时快照必须为空：读不到的系统通知不许出现在列表里。
+    #[test]
+    fn system_toasts_stay_empty_until_access_granted() {
+        let mut st = SysState::default();
+        assert_eq!(st.access, Access::Unknown);
+        st.toasts.push(toast(7, "微信", 0));
+        assert!(st.visible().is_empty(), "未授权不能返回任何系统通知");
+        st.access = Access::Denied;
+        assert!(st.visible().is_empty(), "被拒绝后同样为空");
+        st.access = Access::Granted;
+        assert_eq!(st.visible().len(), 1);
+    }
+
+    /// 文本元素 → 应用 / 标题 / 正文：空值兜底、跳过空元素、超长截断。
+    #[test]
+    fn split_texts_falls_back_and_truncates() {
+        let (app, title, body) = split_texts("", &[]);
+        assert_eq!(app, "系统通知");
+        assert_eq!(title, "系统通知", "没有文本时标题回落到应用名");
+        assert!(body.is_empty());
+
+        let texts = [" 张三 ".to_owned(), " ".to_owned(), "在吗".to_owned(), "图片".to_owned()];
+        let (app, title, body) = split_texts("  微信 ", &texts);
+        assert_eq!(app, "微信");
+        assert_eq!(title, "张三");
+        assert_eq!(body, "在吗 图片", "正文跳过空元素并拼接");
+
+        let long = "通".repeat(TITLE_MAX * 2);
+        let (_, title, _) = split_texts("a", &[long]);
+        assert_eq!(title.chars().count(), TITLE_MAX, "超长标题按字符截断");
+        assert!(title.ends_with('…'));
+    }
+
+    fn row(app: &str, age: f64, sys_id: Option<u32>) -> Row {
+        Row {
+            app: app.to_owned(),
+            title: app.to_owned(),
+            body: String::new(),
+            stamp: String::new(),
+            error: false,
+            sys_id,
+            age,
+        }
+    }
+
+    /// 系统通知与自有通知合并后按时间倒序，系统通知保留可移除的 id。
+    #[test]
+    fn rows_merge_system_and_own_newest_first() {
+        let merged = sort_rows(vec![
+            row("旧提示", 30.0, None),
+            row("微信", 2.0, Some(9)),
+            row("中提示", 12.0, None),
+        ]);
+        let order: Vec<&str> = merged.iter().map(|r| r.app.as_str()).collect();
+        assert_eq!(order, vec!["微信", "中提示", "旧提示"]);
+        assert_eq!(merged[0].sys_id, Some(9), "系统通知必须带 id 才能逐条移除");
+        assert!(merged[1].sys_id.is_none(), "自有通知走历史清理，没有系统 id");
+        assert_eq!(sort_rows(vec![row("a", 1.0, None)]).len(), 1);
+    }
+
+    /// 勿扰只压浮层：历史照记，通知中心仍能列出。
+    #[test]
+    fn quiet_keeps_history_but_drops_the_popup() {
+        let t0 = base();
+        let mut e = Engine::default();
+        e.record("次要提示".into(), false, t0);
+        assert!(e.visible.is_empty() && e.pending.is_empty(), "勿扰时不能弹浮层");
+        assert_eq!(e.recent(1).len(), 1, "勿扰时历史仍可查看");
+        e.push("正常提示".into(), false, at(t0, 1.0));
+        assert_eq!(e.visible.len(), 1, "非勿扰时照旧弹出");
     }
 }

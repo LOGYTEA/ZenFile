@@ -62,12 +62,32 @@ ureq = { version = "=3.2.1", default-features = false, features = ["gzip", "json
 windows = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    # 可选功能页：WMI Win32_OptionalFeature 查询。
+    "Win32_System_Wmi",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    # WMI 服务代理要按 WINNT 认证 + 模拟级别放行，否则可选功能提供程序拒绝。
+    "Win32_System_Rpc",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    # 语言栏中英位：ITfThreadMgr 的键盘开闭 compartment（TSF 输入法只有它反映 Shift 切换）。
+    "Win32_UI_TextServices",
     # IShellLinkW::GetPath 需要的 WIN32_FIND_DATAW（返回目标路径时要传 null）。
     "Win32_Storage_FileSystem",
+    # 声音设备页：IMMDevice 枚举与 IAudioEndpointVolume 的主音量 / 静音。
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com_StructuredStorage",
+    # 检查更新页：IUpdateSession / IUpdateSearcher 搜索可用更新。
+    "Win32_System_UpdateAgent",
+    # 通知中心接管：UserNotificationListener 读取 / 逐条移除真实系统通知。
+    "Foundation",
+    "Foundation_Collections",
+    "ApplicationModel",
+    "UI_Notifications",
+    "UI_Notifications_Management",
 ] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -78,6 +98,8 @@ windows-sys = { version = "0.59", features = [
     # Shell 属性键，避免硬编码容易记错的 GUID。
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    # 任务栏窗口事件：SetWinEventHook 在新窗口、前后台切换时立刻刷新按钮。
+    "Win32_UI_Accessibility",
     # GetDpiForWindow：级联落点的物理像素 ↔ egui 逻辑点换算。
     "Win32_UI_HiDpi",
     "Win32_UI_Controls",
@@ -94,10 +116,20 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     # Task Manager page: Toolhelp32 process enumeration.
     "Win32_System_Diagnostics_ToolHelp",
+    # 托盘区第三方图标：跨进程读 explorer 的 TBBUTTON 与托盘数据。
+    "Win32_System_Diagnostics_Debug",
     # 任务管理器：服务枚举与启停、网卡流量与链路信息。
     "Win32_System_Services",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    # VPN 页：RasEnumEntriesW / RasDialW / RasHangUpW。
+    "Win32_NetworkManagement_Rras",
+    # 代理页：InternetSetOptionW 刷新 WinINet 配置缓存。
+    "Win32_Networking_WinInet",
+    # 打印机页：EnumPrintersW / GetDefaultPrinterW / SetDefaultPrinterW。
+    "Win32_Graphics_Printing",
+    # 任务栏网络浮层：WlanGetAvailableNetworkList / WlanConnect。
+    "Win32_NetworkManagement_WiFi",
     "Win32_System_SystemInformation",
     "Win32_System_Registry",
     "Win32_UI_Controls_Dialogs",
@@ -120,4 +152,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Media_Audio",
     # timeBeginPeriod 提供 1ms 定时精度，避免快速缩放时跳帧。
     "Win32_Media",
+    # GetSystemPowerStatus：控制中心电池卡与托盘电池槽。
+    "Win32_System_Power",
+    # 设置页「更新历史」：读 WindowsUpdateClient 的操作日志。
+    "Win32_System_EventLog",
+    # 日期和时间页：GetTimeZoneInformation 读时区偏差。
+    "Win32_System_Time",
+    # 蓝牙页：BluetoothFindFirstRadio / BluetoothGetRadioInfo / 已配对设备。
+    "Win32_Devices_Bluetooth",
 ] }

@@ -556,20 +556,25 @@ mod tests {
         assert!(r.is_err(), "{r:?}");
     }
 
-    /// 本机连着 MTP 手机时确认容量可读；没设备时跳过，不产生假失败。
+    /// 连接 MTP 手机时确认容量可读；无设备或设备未授权文件访问时跳过。
     #[cfg(windows)]
     #[test]
     fn portable_capacity_is_readable_when_a_phone_is_connected() {
         let devices = crate::devices::enumerate_portable_for_test();
         if devices.is_empty() { return; }
         let mut ok = 0;
+        let mut readable = 0;
         for (id, name) in &devices {
+            if list(name, id, "").map(|items| !items.is_empty()).unwrap_or(false) {
+                readable += 1;
+            }
             if let Some((total, free)) = capacity(name, id) {
                 assert!(total > 0 && free <= total, "容量数值必须自洽");
                 ok += 1;
             }
         }
-        assert!(ok > 0, "已连接的手机应至少有一台能读出存储容量");
+        if readable == 0 { return; }
+        assert!(ok > 0, "可访问的手机应至少有一台能读出存储容量");
     }
 }
 

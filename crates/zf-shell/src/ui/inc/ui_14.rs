@@ -137,9 +137,7 @@ fn drag_make_room(from: Option<usize>, target: Option<usize>,
     out
 }
 
-// ---------------------------------------------------------------------------
 // 轮排（放射）新建菜单
-// ---------------------------------------------------------------------------
 
 /// 轮排新建会话：从「新建」主区按下并拖出后建立，松手结束。
 #[derive(Clone, Copy, Debug)]
@@ -147,8 +145,6 @@ pub struct RadialNew {
     pub leaf: u64,
     /// 按钮中心（屏幕/客户区坐标，与 `Pos2` 其它地方一致）。
     pub center: Pos2,
-    /// 按下点，用来算拖动距离（决定展开几圈）。
-    pub origin: Pos2,
 }
 
 /// 设置页「右键菜单」编辑器的拖拽会话。拖动时被拖的行跟着指针浮起，
@@ -464,8 +460,8 @@ fn new_tile_grid(d: &mut Draw, ui: &mut Ui, tiles: &[Tile], key: &str, mut mode:
                 p.rect_filled(r, CornerRadius::same(6), anim::dim(t.popup_hover, hv * a));
             }
             if lift > 0.001 {
-                // 拖动中的格子只跟着指针走，不加自己的底色和描边——多出来
-                // 的板子看着像另一层悬停，用户明确要求去掉。
+                // 拖动中的格子只跟随指针，不叠加自身底色与描边，避免出现
+                // 类似第二层悬停的视觉。
                 r = anim::scale(r, 1.0 + 0.04 * lift);
             }
             // 图标在上、短名在下：格子宽度放不下「图标+文字」横排，纵向排
@@ -863,7 +859,7 @@ fn new_menu_edit_body(d: &mut Draw, ui: &mut Ui, mode_a: f32) {
         ed.drag_slots.clear();
     }
 
-    // ---- 底部四栏：取消 / 保存 / 添加 / 重置 ----
+    // 底部四栏：取消 / 保存 / 添加 / 重置
     menu_sep(d, ui, t);
     let tri = nme_tri_row(d, ui, &[
         ("取消", MonoIcon::ArrowLeft),
@@ -883,7 +879,7 @@ fn new_menu_edit_body(d: &mut Draw, ui: &mut Ui, mode_a: f32) {
     let over_picker = ed.drag.is_some()
         && picker_rect.zip(pointer).is_some_and(|(pr, q)| pr.contains(q));
 
-    // ---- 拖动落位：**拖动过程中网格不动**，只画落点框；松手才换位 ----
+    // 拖动落位：**拖动过程中网格不动**，只画落点框；松手才换位
     // 早前是一边拖一边换位，格子会在指针下反复重排，落点跟着自己跑，用户
     // 根本没法把东西放到想放的位置。现在指针压住哪一格，就在哪一格画强调
     // 框，松手才提交一次。
@@ -917,7 +913,7 @@ fn new_menu_edit_body(d: &mut Draw, ui: &mut Ui, mode_a: f32) {
         ed.drag_target = None;
     }
 
-    // ---- 从右侧面板拖进来：同样只在松手时插入 ----
+    // 从右侧面板拖进来：同样只在松手时插入
     if let Some(key) = ed.pick_drag.clone() {
         if let Some(q) = pointer {
             let to = rects.iter().find(|(_, r)| r.contains(q)).map(|(i, _)| *i);
@@ -952,7 +948,7 @@ fn new_menu_edit_body(d: &mut Draw, ui: &mut Ui, mode_a: f32) {
         }
     }
 
-    // ---- 本帧的点击 / 改名结果 ----
+    // 本帧的点击 / 改名结果
     if let Some((i, name)) = hit.commit.take() {
         if i < ed.items.len() { ed.items[i].label = name; }
     }

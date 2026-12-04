@@ -37,7 +37,9 @@ pub struct CloudDialog {
 /// Deliberately has no `Debug`: the worker owns credential fields and the UI
 /// handle retains only non-secret job metadata.
 pub struct CloudLoginJob {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub provider: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub method: AuthMethod,
     pub slot: Arc<Mutex<Option<Result<Session, CloudError>>>>,
 }

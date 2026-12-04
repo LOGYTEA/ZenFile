@@ -63,6 +63,7 @@ struct Reply {
 #[derive(Debug)]
 pub enum HostError {
     /// The host process couldn't be started (or recently couldn't).
+    #[allow(dead_code)]
     Unavailable(String),
 }
 

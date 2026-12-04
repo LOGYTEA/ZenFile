@@ -12,7 +12,6 @@ pub struct ShareEntry {
     pub name: String,
     pub path: String,
     pub remark: String,
-    pub net_path: String,
     pub max_uses: u32,
     pub current_uses: u32,
     pub perm: String,
@@ -27,19 +26,6 @@ pub struct ShareInfo {
     pub error: Option<String>,
 }
 
-impl ShareInfo {
-    /// Shares whose local path is the item itself, or an ancestor of it.
-    pub fn matching(&self, path: &Path) -> Vec<&ShareEntry> {
-        let target = normalise(path);
-        self.shares.iter().filter(|s| {
-            let sp = normalise(Path::new(&s.path));
-            !sp.is_empty() && (target == sp
-                || target.starts_with(&format!("{sp}\\"))
-                || sp.starts_with(&format!("{target}\\")))
-        }).collect()
-    }
-}
-
 fn normalise(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase()
 }
@@ -49,7 +35,6 @@ pub struct AclEntry {
     pub name: String,
     pub rights: String,
     pub allow: bool,
-    pub inherited: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -108,7 +93,6 @@ pub fn shares() -> ShareInfo {
                 "自定义".to_string()
             };
             out.shares.push(ShareEntry {
-                net_path: format!("\\\\{host}\\{name}"),
                 name,
                 path: pwstr(s.shi2_path),
                 remark: pwstr(s.shi2_remark),
@@ -196,7 +180,6 @@ pub fn acl(path: &Path) -> AclInfo {
             name: name.to_string(),
             rights: rights_of(perm).to_string(),
             allow: !(perm.contains("DENY") || perm.contains("(N)")),
-            inherited: perm.contains("(I)"),
         });
     }
     // Deny entries first so they cannot be visually buried by permissive rows.
@@ -250,9 +233,7 @@ pub fn attribute_flags(path: &Path) -> Vec<String> {
 #[cfg(not(windows))]
 pub fn attribute_flags(_path: &Path) -> Vec<String> { Vec::new() }
 
-// ---------------------------------------------------------------------------
 // Mutating operations: create/delete a share, edit NTFS rights, query shares.
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct OpResult {
@@ -428,9 +409,7 @@ pub fn current_share_for(path: &Path) -> Option<String> {
 #[cfg(not(windows))]
 pub fn current_share_for(_path: &Path) -> Option<String> { None }
 
-// ---------------------------------------------------------------------------
 // Disk / volume helpers for the 格式化 + 磁盘清理 cards.
-// ---------------------------------------------------------------------------
 
 /// Human-readable drive-type label for a drive root like `D:\`.
 /// Reuse the central classifier (GetDriveTypeW + storage bus) so the

@@ -98,13 +98,6 @@ fn menu_item_tex(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon,
     menu_item_impl(d, ui, label, icon, tex, None, shortcut, enabled, action);
 }
 
-/// 菜单行，用彩色文件类型图标（`assets/filetypes/ft-*.svg`）。「新建」这类
-/// 菜单要的是「我将要创建的文件长什么样」，单色线稿没有这个信息量。
-fn menu_item_ci(d: &mut Draw, ui: &mut Ui, label: &str, icon: crate::coloricons::ColorIcon,
-                shortcut: &str, enabled: bool, action: Action) {
-    menu_item_impl(d, ui, label, MonoIcon::Document, None, Some(icon), shortcut, enabled, action);
-}
-
 fn menu_item_impl(d: &mut Draw, ui: &mut Ui, label: &str, icon: MonoIcon,
                   tex: Option<&egui::TextureHandle>, ci: Option<crate::coloricons::ColorIcon>,
                   shortcut: &str, enabled: bool, action: Action) {
@@ -184,11 +177,7 @@ fn menu_quick_grid(d: &mut Draw, ui: &mut Ui, rows: Vec<Vec<(MonoIcon, &'static 
     let cell = (w - 4.0) / cols as f32;
     for (ri, row) in rows.iter().enumerate() {
         let (band, _) = ui.allocate_exact_size(egui::vec2(w, 46.0), Sense::hover());
-        // 「打开」是第 0 行第 0 格，而子菜单弹在菜单右缘之外——用户要够到它
-        // 必须沿这一行横穿刷新/重命名/属性。那些格子照常置 submenu_close，
-        // 子菜单会在半路就被关掉（用户实测「压根点不到」）。因此当子菜单
-        // 已打开、指针还在第 0 行且已越过「打开」格右缘时，视为正在前往，
-        // 不关。
+        // 子菜单打开时，第 0 行前往子菜单的路径不触发关闭。
         let ptr = ui.ctx().input(|i| i.pointer.latest_pos());
         let sub_open = open_sub
             .is_some_and(|s| d.submenu.is_some_and(|(m, _)| m == s));
@@ -210,12 +199,7 @@ fn menu_quick_grid(d: &mut Draw, ui: &mut Ui, rows: Vec<Vec<(MonoIcon, &'static 
                 && anim::dwell(d.ctx, ("mq-dwell", key, ri, ci), resp.hovered(), OPEN_SUB_DELAY);
             if resp.hovered() {
                 if let Some(sub) = open_sub.filter(|_| dwelled) {
-                    // 「打开」既是默认动作又是悬停父项：hover 展开系统动词子菜单。
-                    // 锚在格子自身右侧 2pt 处，而不是菜单右缘——菜单右缘离这个
-                    // 左上角格子有一整个菜单宽，指针要横穿刷新/重命名/属性才够得着，
-                    // 途中就被判为离开而收起（用户实测「压根点不到」）。
-                    // 贴着格子弹，指针只需右移几像素，且悬停期间会盖住右邻格子，
-                    // 那些格子拿不到 hover，也就不会反过来关掉它。
+                    // 子菜单锚在格子右侧，避免指针横穿时被判为离开。
                     d.submenu_request = Some((sub,
                         egui::pos2(r.right() + 2.0, r.top() - 7.0) + d.menu_origin.to_vec2(),
                         false));
@@ -257,9 +241,7 @@ fn menu_quick_grid(d: &mut Draw, ui: &mut Ui, rows: Vec<Vec<(MonoIcon, &'static 
     }
 }
 
-// ---------------------------------------------------------------------------
 // Text-field context menu: address bar / search box / inline rename
-// ---------------------------------------------------------------------------
 
 /// Payload of `MenuId::Text`: which input field owns the popup.
 const TEXT_ADDRESS: u8 = 0;
@@ -289,14 +271,6 @@ fn text_field_id(target: u8) -> Option<Id> {
         TEXT_RENAME => Some(Id::new("zf-rename")),
         _ => None,
     }
-}
-
-/// Right-click inside the small inline-rename box belongs to the TEXT editor,
-/// never to the file row or the blank folder area underneath it.
-fn rename_box_hit(d: &Draw) -> bool {
-    if d.rename.is_none() { return false; }
-    let Some(r) = d.press.rename_rect else { return false; };
-    d.ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| r.contains(p)))
 }
 
 /// Apply one of the four commands to BOTH the live buffer and egui's

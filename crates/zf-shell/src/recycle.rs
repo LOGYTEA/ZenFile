@@ -20,6 +20,7 @@ pub struct RecycleRow {
     pub size: u64,
     pub is_dir: bool,
     /// 编码进伪路径的稳定标识。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub id: String,
     pub path: PathBuf,
 }
@@ -27,8 +28,6 @@ pub struct RecycleRow {
 /// 后台操作类型。UI 只提交任务，绝不直接调 Shell API。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind { Restore, Purge, Empty }
-
-fn kind_is_empty(kind: ActionKind) -> bool { kind == ActionKind::Empty }
 
 /// id -> (大小, 是否文件夹)。删除项的内容不会变，可跨刷新复用，避免每次
 /// 都对全部条目做一遍 IShellItem2 属性查询。只保留当前存在的 id，自动收敛。
@@ -97,6 +96,7 @@ fn path_id(path: &Path) -> Option<String> {
 }
 
 /// 选中态用的伪路径是否属于回收站（is_recycle 只匹配页根）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_item_path(path: &Path) -> bool {
     path.to_string_lossy().starts_with(&format!("{VIRTUAL_RECYCLE}/"))
 }
@@ -207,16 +207,8 @@ pub fn action_busy() -> bool {
     state().lock().map(|g| g.op_busy).unwrap_or(false)
 }
 
-pub fn rows() -> Arc<Vec<RecycleRow>> {
-    state().lock().map(|g| g.rows.clone()).unwrap_or_default()
-}
-
 pub fn error() -> Option<String> {
     state().lock().ok().and_then(|g| g.error.clone())
-}
-
-pub fn busy() -> bool {
-    state().lock().map(|g| g.busy).unwrap_or(false)
 }
 
 /// 条目的删除前完整路径，用于「原位置」列和悬停提示。
@@ -257,6 +249,50 @@ pub fn set_op_busy(v: bool) {
     if let Ok(mut g) = state().lock() { g.op_busy = v; }
 }
 
+fn chunk_items(kind: ActionKind, paths: &[PathBuf]) -> (Vec<trash::TrashItem>, bool) {
+    match kind {
+        ActionKind::Empty => {
+            let snap = state().lock().map(|g| g.items.clone()).unwrap_or_default();
+            if snap.is_empty() {
+                (trash::os_limited::list().unwrap_or_default(), false)
+            } else {
+                (snap, true)
+            }
+        }
+        ActionKind::Restore | ActionKind::Purge => (by_paths(paths), false),
+    }
+}
+
+fn apply_chunk_item(kind: ActionKind, item: &trash::TrashItem) -> Result<(), trash::Error> {
+    match kind {
+        ActionKind::Restore => trash::os_limited::restore_all(vec![item.clone()]),
+        ActionKind::Purge | ActionKind::Empty => trash::os_limited::purge_all(std::iter::once(item)),
+    }
+}
+
+fn sweep_new_items(
+    p: &std::sync::Arc<crate::ops::Progress>,
+    known: &HashSet<String>,
+    mut processed: u64,
+    failed: usize,
+) -> u64 {
+    use std::sync::atomic::Ordering;
+    let Ok(fresh) = trash::os_limited::list() else { return processed };
+    let extra: Vec<trash::TrashItem> = fresh.into_iter()
+        .filter(|it| !known.contains(&id_of(it)))
+        .collect();
+    if extra.is_empty() { return processed; }
+    p.total_live.store(processed + extra.len() as u64, Ordering::Relaxed);
+    for item in &extra {
+        if crate::ops::control(p).is_err() { break; }
+        let _ = trash::os_limited::purge_all(std::iter::once(item));
+        processed += 1;
+        p.files_done.store(processed as usize - failed, Ordering::Relaxed);
+        p.done.store(processed, Ordering::Relaxed);
+    }
+    processed
+}
+
 /// 由 OpQueue 的 worker 调用：分批执行 IFileOperation，每批推进进度并响应
 /// 暂停 / 取消。单次 purge_all 处理几百项是原子阻塞，给不出中间进度，
 /// 拆批后进度条与复制/移动的行为一致。
@@ -264,25 +300,8 @@ pub fn run_chunked(p: &std::sync::Arc<crate::ops::Progress>,
                    kind: ActionKind, paths: &[PathBuf]) -> Result<(), String> {
     use std::sync::atomic::Ordering;
 
-    // 「清空」先拿内存快照，而不是一上来就全量 Shell 枚举。
-    //
-    // 旧实现在这里同步调 `trash::os_limited::list()`：几百个条目就是几百次
-    // COM 属性查询，耗时可达数秒，而这期间 `done` 恒为 0——用户看到的就是
-    // 「点了清空，窗口卡在 0% 不动」。快照本来就是后台线程枚举好的，先用它
-    // 立刻开工，进度从第一项起就能推进；等主体清完再补一次枚举，把快照之后
-    // 才删进回收站的残留一并清掉（正确性不依赖快照的新鲜度）。
-    let (items, need_sweep) = match kind {
-        ActionKind::Empty => {
-            let snap = state().lock().map(|g| g.items.clone()).unwrap_or_default();
-            if snap.is_empty() {
-                // 从没进过回收站页 / 快照为空：只能同步枚举一次，没有别的来源。
-                (trash::os_limited::list().unwrap_or_default(), false)
-            } else {
-                (snap, true)
-            }
-        }
-        ActionKind::Restore | ActionKind::Purge => (by_paths(paths), false),
-    };
+    // 快照枚举完成后再补一次全量枚举，覆盖期间新增的条目。
+    let (items, need_sweep) = chunk_items(kind, paths);
     // 分母用真实待处理条数。提交阶段用的是 UI 快照条数，两者可能不同，
     // 不校正就会出现「38 / 738 却已到 100%」这种自相矛盾的读数。
     p.total_live.store(items.len() as u64, Ordering::Relaxed);
@@ -299,12 +318,7 @@ pub fn run_chunked(p: &std::sync::Arc<crate::ops::Progress>,
             refresh(true);
             return Err(e);
         }
-        let r = match kind {
-            ActionKind::Restore =>
-                trash::os_limited::restore_all(vec![item.clone()]),
-            ActionKind::Purge | ActionKind::Empty =>
-                trash::os_limited::purge_all(std::iter::once(item)),
-        };
+        let r = apply_chunk_item(kind, item);
         processed += 1;
         // 写真实条目数，不再按 p.total 缩放。缩放值只有在分母等于提交时
         // 快照时才成立；一旦真实回收站比快照多（清空路径必然如此），
@@ -336,21 +350,7 @@ pub fn run_chunked(p: &std::sync::Arc<crate::ops::Progress>,
     // 补清同样逐项推进进度，所以曲线不会在这里突然停住。
     if need_sweep && first_err.is_none() {
         let known: HashSet<String> = items.iter().map(id_of).collect();
-        if let Ok(fresh) = trash::os_limited::list() {
-            let extra: Vec<trash::TrashItem> = fresh.into_iter()
-                .filter(|it| !known.contains(&id_of(it)))
-                .collect();
-            if !extra.is_empty() {
-                p.total_live.store(processed + extra.len() as u64, Ordering::Relaxed);
-                for item in &extra {
-                    if crate::ops::control(p).is_err() { break; }
-                    let _ = trash::os_limited::purge_all(std::iter::once(item));
-                    processed += 1;
-                    p.files_done.store(processed as usize - failed, Ordering::Relaxed);
-                    p.done.store(processed, Ordering::Relaxed);
-                }
-            }
-        }
+        sweep_new_items(p, &known, processed, failed);
     }
     set_op_busy(false);
     // 成功或中途失败都可能已改变回收站内容，必须重读快照。
@@ -387,9 +387,6 @@ pub fn entries() -> Vec<Entry> {
     state().lock().map(|g| (*g.entries).clone()).unwrap_or_default()
 }
 
-/// 页根路径，供导航入口复用。
-pub fn root() -> PathBuf { model::recycle_path() }
-
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -398,12 +395,14 @@ mod tests {
     /// 能无损往返（还原/永久删除完全依赖这个映射）。
     #[test]
     fn recycle_snapshot_round_trips_on_this_machine() {
-        let items = trash::os_limited::list().expect("回收站应可枚举");
+        let (rows, items, _) = load(&Meta::new()).expect("快照应可构建");
         for it in items.iter().take(3) {
             let _ = trash::os_limited::metadata(it);
         }
-        let (rows, _, _) = load(&Meta::new()).expect("快照应可构建");
         assert_eq!(rows.len(), items.len());
+        for (row, it) in rows.iter().zip(items.iter()) {
+            assert_eq!(row.id, id_of(it), "快照行必须与同一批枚举项一一对应");
+        }
         assert!(rows.iter().all(|r| !r.name.is_empty()));
         assert!(rows.iter().all(|r| is_item_path(&r.path)));
         assert!(rows.iter().all(|r| path_id(&r.path).as_deref() == Some(r.id.as_str())),
@@ -411,22 +410,22 @@ mod tests {
     }
 
     /// 同名的多个删除项是 Windows 的正常状态（每次删除都有独立的解析名和
-    /// 删除时间），不是枚举重复。这里断言 id 唯一、且构建出的伪路径唯一。
+    /// 删除时间），不是枚举重复。这里断言 id 唯一、且同名分组内的伪路径唯一。
     #[test]
     fn duplicate_names_are_distinct_items_not_an_enumeration_bug() {
-        let items = trash::os_limited::list().expect("回收站应可枚举");
+        let (rows, items, _) = load(&Meta::new()).expect("快照应可构建");
         let ids: HashSet<String> = items.iter().map(id_of).collect();
         assert_eq!(ids.len(), items.len(), "Shell 不应返回重复 id");
         let mut seen_names = HashSet::new();
-        let mut dup_names = 0usize;
-        for it in &items {
-            if !seen_names.insert(it.name.clone()) { dup_names += 1; }
+        let mut seen_paths = HashSet::new();
+        for r in &rows {
+            if !seen_names.insert(r.name.clone()) {
+                assert!(seen_paths.insert(r.path.clone()),
+                        "同名项必须有不同伪路径：{}", r.name);
+            }
         }
-        let (rows, _, _) = load(&Meta::new()).expect("快照应可构建");
         let paths: HashSet<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
         assert_eq!(paths.len(), rows.len(), "同名项也必须有不同的伪路径");
-        eprintln!("[recycle] {} 项，{} 个同名重复（均视为独立删除项）",
-                  items.len(), dup_names);
     }
 
     /// Shell 对文件夹只给条目数，旧实现把它们的字节数记成 0，合计容量

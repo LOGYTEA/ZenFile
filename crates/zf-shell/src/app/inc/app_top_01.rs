@@ -25,13 +25,6 @@ use crate::tray;
 use crate::thumbs::ThumbCache;
 use crate::ui::{self, Draw, MenuState, PressState};
 
-/// Menu paint trace hook.
-pub(crate) mod menu_trace {
-    use zenfile_core::model::MenuId;
-
-    pub fn paint(_kind: &str, _menu: MenuId, _alpha: f32) {}
-}
-
 /// Opt-in hot-window handoff trace. Set `ZF_HOT_TRACE=1` and read
 /// `%TEMP%/zenfile-hot-trace.log`. The disabled path performs only one atomic
 /// load and does not allocate, touch the filesystem, or read the clock.
@@ -177,7 +170,6 @@ pub struct RecoveryUi {
     pub truncated: bool,
     pub error: String,
     pub notice: String,
-    pub dest: String,
 }
 
 impl Default for RecoveryUi {
@@ -185,7 +177,6 @@ impl Default for RecoveryUi {
         Self {
             drive: 'C', scanning: false, rows: Vec::new(), scanned: 0,
             truncated: false, error: String::new(), notice: String::new(),
-            dest: String::new(),
         }
     }
 }
@@ -198,8 +189,6 @@ pub struct NewMenuEditor {
     pub editing: Option<(usize, String)>,
     /// 右侧「添加类型」面板是否打开。
     pub adding: bool,
-    /// 删除 / 恢复默认这类会一次丢掉多项的操作，需要二次确认。
-    pub confirm_reset: bool,
     /// 正在被拖动的格子下标（网格内重排 / 拖到「删除」栏的实时状态）。
     pub drag: Option<usize>,
     /// 当前指针压在的落点下标：拖动全程网格不动，只有这里是「松手会落到
@@ -230,11 +219,9 @@ pub struct NewMenuEditor {
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
-}
-
-/// 冷启动预载窗要用的配色：状态文件是唯一在窗口创建前就能读到的来源。
-pub fn persisted_dark(persisted: &Persisted) -> bool {
-    persisted.dark
+    /// 本窗口把内容写进系统剪贴板后记下的变更序号。粘贴/焦点同步只有在
+    /// 序号变了（别的程序改过剪贴板）时才改用系统内容。
+    pub seq: Option<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -405,7 +392,6 @@ pub(crate) struct Persisted {
 fn default_preview_key() -> u8 { 1 }
 fn default_hover_preview() -> bool { true }
 fn default_hover_delay() -> u16 { 600 }
-fn default_on() -> bool { true }
 
 fn clamp_rename_click_ms(ms: u16) -> u16 { ms.clamp(200, 2000) }
 
@@ -1073,9 +1059,6 @@ struct SpaceCacheEntry {
 
 /// 缓存有效期：超过后重新打开该目标会触发一次新扫描。
 const SPACE_CACHE_TTL: Duration = Duration::from_secs(600);
-
-pub(crate) fn diag_stage(_stage: &'static str) {}
-pub(crate) fn diag_ui_begin() {}
 
 /// 主窗口内的通用确认弹窗。目前用于「清空回收站」：两步点击确认容易被
 /// 误当成没反应，改成明确的模态卡片（含条目数 / 总大小 / 不可撤销提示）。

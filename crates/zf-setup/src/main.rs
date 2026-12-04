@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily};
+use egui::{Context, FontData, FontDefinitions, FontFamily};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -323,7 +323,6 @@ fn run_gui(args: &[String]) -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
-            let _ = Color32::WHITE; // keep the palette import honest
             Ok(Box::new(Setup::new(demo, demo_auto)) as Box<dyn eframe::App>)
         }),
     )

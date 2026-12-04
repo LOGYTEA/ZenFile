@@ -32,7 +32,7 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, _ctx: &Context, t: &Pal, _now: 
     let text_w = w - icon_sz - 16.0;
 
     let at = ui.cursor().min + vec2(0.0, 1.0);
-    eyebrow(ui.painter(), at, "ZENFILE SETUP / 0.1.0", t.accent);
+    eyebrow(ui.painter(), at, &format!("ZENFILE SETUP / {}", crate::VERSION), t.accent);
     ui.add_space(16.0);
     ui.label(title_of(t, "把文件管理，还给直觉。"));
     ui.add_space(6.0);

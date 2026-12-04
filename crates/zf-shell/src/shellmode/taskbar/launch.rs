@@ -6,11 +6,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 #[cfg(windows)]
 pub fn open(target: &str) -> bool {
     if target == "zenfile:settings" {
-        // 绝不能在任务栏 UI 线程里枚举窗口：EnumWindows 会命中本进程的
-        // 面板/预览窗口，GetWindowTextW 再同步回送 WM_GETTEXT，正好把当前
-        // UI 线程锁死，表现为任务栏“未响应”。投递放到后台线程，点击立即返回。
-        std::thread::spawn(deliver_settings);
-        return true;
+        return open_settings("settings");
     }
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -25,10 +21,21 @@ pub fn open(target: &str) -> bool {
 #[cfg(not(windows))]
 pub fn open(_target: &str) -> bool { false }
 
+/// 打开设置并把命令投递给主窗口：`cmd` 形如 `settings` 或 `settings:taskbar`。
+/// 投递必须在后台线程，不能在任务栏 UI 线程里枚举窗口。
+pub fn open_settings(cmd: &str) -> bool {
+    let cmd = cmd.to_owned();
+    std::thread::spawn(move || deliver_settings(&cmd));
+    true
+}
+
+#[cfg(not(windows))]
+fn deliver_settings(_cmd: &str) {}
+
 /// 广播只在主窗口已有 IPC 目录时才落到它身上，而这份目录是按需创建的：
 /// 刚启动的窗口一个都没有。这里先给在世主窗口补目录并放行前台，再广播。
 #[cfg(windows)]
-fn deliver_settings() {
+fn deliver_settings(cmd: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     let root = std::env::temp_dir().join(crate::edition::IPC_DIR);
     for pid in shell_window_pids() {
@@ -37,7 +44,7 @@ fn deliver_settings() {
         // 本进程此刻是前台，放行之后对方才能把窗口抢到前面。
         unsafe { AllowSetForegroundWindow(pid) };
     }
-    crate::app::ipc_broadcast_command("settings");
+    crate::app::ipc_broadcast_command(cmd);
 }
 
 /// 目标窗口属于别的进程，GetWindowTextW 读的是缓存标题，不会阻塞调用线程。
@@ -70,6 +77,8 @@ fn shell_window_pids() -> Vec<u32> {
 pub struct AppEntry {
     pub label: String,
     pub target: String,
+    /// 快捷方式所在的 Programs 一级子目录名；直接放在根下的为空串。
+    pub group: String,
 }
 
 pub const MAX_APPS: usize = 2000;
@@ -87,18 +96,31 @@ fn start_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<AppEntry>, depth: u8) {
+fn walk(dir: &Path, out: &mut Vec<AppEntry>, depth: u8, group: &str) {
     if depth > 4 || out.len() >= MAX_APPS { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         if out.len() >= MAX_APPS { break; }
         let p = e.path();
-        if p.is_dir() { walk(&p, out, depth + 1); continue; }
+        if p.is_dir() {
+            // 只有一级子目录开新分组，更深层沿用同一个分组名。
+            let name = if depth == 0 {
+                p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            } else {
+                group.to_owned()
+            };
+            walk(&p, out, depth + 1, &name);
+            continue;
+        }
         if !crate::shortcut::is_shortcut(&p) { continue; }
         let target = crate::shortcut::target(&p).unwrap_or_else(|| p.clone());
         let label = p.file_stem().map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| target.to_string_lossy().into_owned());
-        out.push(AppEntry { label, target: target.to_string_lossy().into_owned() });
+        out.push(AppEntry {
+            label,
+            target: target.to_string_lossy().into_owned(),
+            group: group.to_owned(),
+        });
     }
 }
 
@@ -165,7 +187,7 @@ impl Drop for ScanGuard {
 
 fn scan_blocking() -> Vec<AppEntry> {
     let mut out = Vec::new();
-    for dir in start_dirs() { walk(&dir, &mut out, 0); }
+    for dir in start_dirs() { walk(&dir, &mut out, 0, ""); }
     normalize(out)
 }
 
@@ -194,7 +216,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
-    fn app(s: &str) -> AppEntry { AppEntry { label: s.into(), target: s.into() } }
+    fn app(s: &str) -> AppEntry {
+        AppEntry { label: s.into(), target: s.into(), group: String::new() }
+    }
 
     /// 每个用例独占一份缓存，避免和真实扫描互相干扰。
     fn isolated() -> &'static OnceLock<Mutex<AppCache>> {
@@ -256,11 +280,14 @@ mod tests {
 
     #[test]
     fn normalize_orders_ties_by_target() {
+        let grouped = |label: &str, target: &str| AppEntry {
+            label: label.into(), target: target.into(), group: String::new(),
+        };
         let v = vec![
             app("b"),
-            AppEntry { label: "a".into(), target: "t2".into() },
+            grouped("a", "t2"),
             app("a"),
-            AppEntry { label: "a".into(), target: "t2".into() },
+            grouped("a", "t2"),
         ];
         let out = normalize(v);
         let got: Vec<&str> = out.iter().map(|a| a.target.as_str()).collect();
@@ -285,5 +312,28 @@ mod tests {
     fn match_is_case_insensitive() {
         let v = vec![app("Firefox")];
         assert_eq!(matches(&v, "FIRE").len(), 1);
+    }
+
+    /// 一级子目录成为文件夹分组，更深层沿用同一分组名；根下为空串。
+    #[test]
+    fn walk_takes_the_first_level_folder_as_group() {
+        let root = std::env::temp_dir().join(format!("zf-walk-{}", std::process::id()));
+        let nested = root.join("Accessories").join("Deep");
+        assert!(std::fs::create_dir_all(&nested).is_ok());
+        let url = "[InternetShortcut]\nURL=https://example.com/\n";
+        for (dir, name) in [(&root, "RootOne.url"), (&nested, "NestedOne.url")] {
+            assert!(std::fs::write(dir.join(name), url).is_ok());
+        }
+        let mut out = Vec::new();
+        walk(&root, &mut out, 0, "");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut got: Vec<(String, String)> = out.into_iter()
+            .map(|a| (a.label, a.group)).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![("NestedOne".to_owned(), "Accessories".to_owned()),
+                 ("RootOne".to_owned(), String::new())],
+        );
     }
 }

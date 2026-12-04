@@ -10,7 +10,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 const MAX_FILE_RECORDS: u64 = 200_000;
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ROWS: usize = 2_000;
 const MAX_JSON: usize = 3 * 1024 * 1024;
 const SECTOR: usize = 512;
@@ -64,22 +63,6 @@ pub unsafe extern "C" fn zf_recovery_set(
         _ => {}
     }
     0
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// 变长 JSON 输出：空间不足返回 -(所需字节数)，宿主扩容后重试。
@@ -322,6 +305,15 @@ impl Volume {
         path
     }
 
+    fn write_zeros(f: &mut std::fs::File, zeros: &[u8], mut left: u64) -> Result<(), String> {
+        while left > 0 {
+            let n = (left as usize).min(zeros.len());
+            f.write_all(&zeros[..n]).map_err(|e| e.to_string())?;
+            left -= n as u64;
+        }
+        Ok(())
+    }
+
     fn write_data(&mut self, a: &Attr, dest: &std::path::Path) -> Result<u64, String> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(dest)
             .map_err(|e| format!("无法创建目标文件：{e}"))?;
@@ -338,12 +330,7 @@ impl Volume {
             let bytes = clusters.saturating_mul(self.bytes_per_cluster);
             let take = bytes.min(limit - written);
             if *lcn == 0 {
-                let mut left = take;
-                while left > 0 {
-                    let n = (left as usize).min(zeros.len());
-                    f.write_all(&zeros[..n]).map_err(|e| e.to_string())?;
-                    left -= n as u64;
-                }
+                Self::write_zeros(&mut f, &zeros, take)?;
                 written += take;
                 continue;
             }
@@ -358,14 +345,7 @@ impl Volume {
             }
             written += take;
         }
-        if written < limit {
-            let mut left = limit - written;
-            while left > 0 {
-                let n = (left as usize).min(zeros.len());
-                f.write_all(&zeros[..n]).map_err(|e| e.to_string())?;
-                left -= n as u64;
-            }
-        }
+        if written < limit { Self::write_zeros(&mut f, &zeros, limit - written)?; }
         Ok(limit)
     }
 }
@@ -374,7 +354,7 @@ fn scan_json(drive: char) -> String {
     let cfg = settings();
     let mut vol = match open_volume(drive) {
         Ok(v) => v,
-        Err(e) => return format!(r#"{{"rows":[],"scanned":0,"truncated":false,"error":"{}"}}"#, esc(&e)),
+        Err(e) => return format!(r#"{{"rows":[],"scanned":0,"truncated":false,"error":"{}"}}"#, crate::json_escape(&e)),
     };
     let records = (vol.mft_bytes / vol.bytes_per_record)
         .min(cfg.max_records.saturating_add(16));
@@ -402,8 +382,8 @@ fn scan_json(drive: char) -> String {
         let reason = if recoverable { "" } else { "数据区已被覆盖或运行表已损坏" };
         let row = format!(
             r#"{{"id":"{}:{}:{}","name":"{}","path":"{}","size":{},"deleted":{},"recoverable":{},"reason":"{}"}}"#,
-            drive, index, seq, esc(&name), esc(&path), data.real_size,
-            modified(&rec), recoverable, esc(reason),
+            drive, index, seq, crate::json_escape(&name), crate::json_escape(&path), data.real_size,
+            modified(&rec), recoverable, crate::json_escape(reason),
         );
         if !rows.is_empty() { rows.push(','); }
         rows.push_str(&row);
@@ -435,7 +415,7 @@ fn restore_json(id: &str, dest: &str) -> String {
     };
     let mut vol = match open_volume(drive) {
         Ok(v) => v,
-        Err(e) => return format!(r#"{{"ok":false,"path":"","bytes":0,"error":"{}"}}"#, esc(&e)),
+        Err(e) => return format!(r#"{{"ok":false,"path":"","bytes":0,"error":"{}"}}"#, crate::json_escape(&e)),
     };
     let Some(rec) = vol.record(index) else {
         return r#"{"ok":false,"path":"","bytes":0,"error":"MFT 记录已不可读"}"#.to_owned();
@@ -464,8 +444,8 @@ fn restore_json(id: &str, dest: &str) -> String {
     }
     match vol.write_data(&data, &target) {
         Ok(bytes) => format!(r#"{{"ok":true,"path":"{}","bytes":{bytes},"error":""}}"#,
-                             esc(&target.to_string_lossy())),
-        Err(e) => format!(r#"{{"ok":false,"path":"","bytes":0,"error":"{}"}}"#, esc(&e)),
+                             crate::json_escape(&target.to_string_lossy())),
+        Err(e) => format!(r#"{{"ok":false,"path":"","bytes":0,"error":"{}"}}"#, crate::json_escape(&e)),
     }
 }
 

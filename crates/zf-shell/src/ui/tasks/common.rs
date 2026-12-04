@@ -88,6 +88,7 @@ pub(super) fn fmt_rate(b: u64) -> String {
     if b == 0 { "0 B/s".into() } else { format!("{}/s", fmt_bytes(b)) }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn fmt_duration(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     if d > 0 { format!("{d}天 {h:02}:{m:02}:{s:02}") }
@@ -222,4 +223,54 @@ pub(super) fn visible_range(height: f32, rows: usize, scroll: f32) -> (usize, us
     let visible = (height / ROW_H).floor().max(1.0) as usize;
     let start = (scroll / ROW_H).floor().max(0.0) as usize;
     (start, (start + visible + 1).min(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fmt_bytes_covers_unit_boundaries() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1024_u64.pow(2)), "1.0 MB");
+        assert_eq!(fmt_bytes(1024_u64.pow(4)), "1.0 TB");
+        assert_eq!(fmt_bytes(1024_u64.pow(5)), "1024.0 TB");
+    }
+
+    #[test]
+    fn fmt_rate_handles_zero_and_units() {
+        assert_eq!(fmt_rate(0), "0 B/s");
+        assert_eq!(fmt_rate(2048), "2.0 KB/s");
+    }
+
+    #[test]
+    fn fmt_duration_covers_day_rollover() {
+        assert_eq!(fmt_duration(0), "00:00:00");
+        assert_eq!(fmt_duration(59), "00:00:59");
+        assert_eq!(fmt_duration(60), "00:01:00");
+        assert_eq!(fmt_duration(3600), "01:00:00");
+        assert_eq!(fmt_duration(86_400), "1天 00:00:00");
+        assert_eq!(fmt_duration(90_061), "1天 01:01:01");
+    }
+
+    #[test]
+    fn phase_clamps_to_unit_range() {
+        assert_eq!(phase(None, 1.0), 0.0);
+        let now = Instant::now();
+        assert!(phase(Some(now), 1.0) < 0.01);
+        let half = now.checked_sub(Duration::from_millis(500)).unwrap_or(now);
+        assert!((phase(Some(half), 1.0) - 0.5).abs() < 0.05);
+        assert_eq!(phase(Some(half), 0.0), 1.0);
+    }
+
+    #[test]
+    fn visible_range_clamps_to_row_count() {
+        assert_eq!(visible_range(0.0, 10, 0.0), (0, 2));
+        assert_eq!(visible_range(ROW_H * 3.0, 10, ROW_H * 2.0), (2, 6));
+        assert_eq!(visible_range(ROW_H * 3.0, 4, ROW_H * 2.0), (2, 4));
+        assert_eq!(visible_range(ROW_H * 3.0, 10, ROW_H * 1.9), (1, 5));
+    }
 }

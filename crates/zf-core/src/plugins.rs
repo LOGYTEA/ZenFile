@@ -169,17 +169,8 @@ pub struct Contribution {
     pub payload: String,
 }
 
-// ---------------------------------------------------------------------------
-// 开放接口：宿主外壳接管 (host_chrome)
-//
-// 插件在 CONTRIBUTIONS 中声明：
-//   {"point":"host_chrome", "id":"reader_chrome",
-//    "payload":"{\"page\":\"::{ZENFILE-READER}\",\"hide\":[\"command_bar\",
-//               \"status_counts\",\"status_view_controls\"]}"}
-// `page` 是虚拟路径前缀（或 "*" 表示所有页面），`hide` 是 ChromePart key。
-// 宿主每帧合并所有「已安装 + 已启用 + 贡献开关打开」的规则，命中当前标签
-// 路径时隐藏对应控件。第三方插件无需修改宿主代码即可复用。
-// ---------------------------------------------------------------------------
+// host_chrome payload: {"page":"...","hide":["command_bar",...]}
+// page 支持虚拟路径前缀或 "*"。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChromePart {
@@ -263,20 +254,37 @@ pub struct HostChromeRule {
     pub hide: ChromeMask,
 }
 
-/// 解析 host_chrome 贡献的 payload。宽松容错：缺字段、非法 key 都跳过。
-pub fn parse_host_chrome(c: &Contribution) -> Option<HostChromeRule> {
-    if c.point != ExtensionPoint::HostChrome { return None; }
-    let v: serde_json::Value = serde_json::from_str(&c.payload).ok()?;
-    let page = v.get("page")?.as_str()?.trim().to_owned();
-    if page.is_empty() { return None; }
+fn contribution_value(c: &Contribution, point: ExtensionPoint) -> Option<serde_json::Value> {
+    if c.point != point { return None; }
+    serde_json::from_str(&c.payload).ok()
+}
+
+fn required_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    Some(v.get(key)?.as_str()?.trim().to_owned())
+}
+
+fn optional_str(v: &serde_json::Value, key: &str, default: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or(default).trim().to_owned()
+}
+
+fn parse_chrome_mask(v: &serde_json::Value) -> ChromeMask {
     let mut mask = ChromeMask::default();
     if let Some(arr) = v.get("hide").and_then(|x| x.as_array()) {
         for item in arr {
-            if let Some(p) = item.as_str().and_then(ChromePart::parse_key) {
-                mask = mask.with(p);
+            if let Some(part) = item.as_str().and_then(ChromePart::parse_key) {
+                mask = mask.with(part);
             }
         }
     }
+    mask
+}
+
+/// 解析 host_chrome 贡献的 payload。宽松容错：缺字段、非法 key 都跳过。
+pub fn parse_host_chrome(c: &Contribution) -> Option<HostChromeRule> {
+    let v = contribution_value(c, ExtensionPoint::HostChrome)?;
+    let page = required_str(&v, "page")?;
+    if page.is_empty() { return None; }
+    let mask = parse_chrome_mask(&v);
     if mask.empty() { return None; }
     Some(HostChromeRule { plugin_id: c.plugin_id.clone(), page, hide: mask })
 }
@@ -296,14 +304,8 @@ pub fn chrome_mask_for<'a>(
     out
 }
 
-// ---------------------------------------------------------------------------
-// 开放接口：UI 注入 (ui_inject)
-//
-// 插件在 CONTRIBUTIONS 中声明一条 payload：
-//   {"menu":"tab_bar","label":"任务管理器","icon":"chart","command":"open:tasks"}
-// 宿主在渲染对应菜单时查询该扩展点，把条目放进指定位置。插件不持有宿主
-// 句柄，也不能直接构造 Action：`command` 是宿主可识别的命令字符串。
-// ---------------------------------------------------------------------------
+// ui_inject payload: {"menu":"tab_bar","label":"...","command":"..."}
+// command 为宿主可识别的命令字符串。
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiInjectItem {
@@ -318,22 +320,16 @@ pub struct UiInjectItem {
 
 /// 解析 ui_inject 贡献的 payload。缺字段或空标签直接忽略。
 pub fn parse_ui_inject(c: &Contribution) -> Option<UiInjectItem> {
-    if c.point != ExtensionPoint::UiInject { return None; }
-    let v: serde_json::Value = serde_json::from_str(&c.payload).ok()?;
-    let menu = v.get("menu")?.as_str()?.trim().to_owned();
-    let label = v.get("label")?.as_str()?.trim().to_owned();
-    let command = v.get("command")?.as_str()?.trim().to_owned();
+    let v = contribution_value(c, ExtensionPoint::UiInject)?;
+    let menu = required_str(&v, "menu")?;
+    let label = required_str(&v, "label")?;
+    let command = required_str(&v, "command")?;
     if menu.is_empty() || label.is_empty() || command.is_empty() { return None; }
-    let icon = v.get("icon").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned();
+    let icon = optional_str(&v, "icon", "");
     Some(UiInjectItem { menu, label, icon, command })
 }
 
-// ---------------------------------------------------------------------------
-// 开放接口：命令栏按钮 (command_bar_button)
-//
-// payload：{"label":"AI","icon":"spark","command":"ai:toggle"}
-// 宿主只识别自己支持的 command；插件不能构造宿主 Action。
-// ---------------------------------------------------------------------------
+// command_bar_button payload: {"label":"...","icon":"...","command":"..."}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandBarItem {
@@ -343,23 +339,16 @@ pub struct CommandBarItem {
 }
 
 pub fn parse_command_bar_item(c: &Contribution) -> Option<CommandBarItem> {
-    if c.point != ExtensionPoint::CommandBarButton { return None; }
-    let v: serde_json::Value = serde_json::from_str(&c.payload).ok()?;
-    let label = v.get("label")?.as_str()?.trim().to_owned();
-    let command = v.get("command")?.as_str()?.trim().to_owned();
+    let v = contribution_value(c, ExtensionPoint::CommandBarButton)?;
+    let label = required_str(&v, "label")?;
+    let command = required_str(&v, "command")?;
     if label.is_empty() || command.is_empty() { return None; }
-    let icon = v.get("icon").and_then(|x| x.as_str()).unwrap_or("spark").trim().to_owned();
+    let icon = optional_str(&v, "icon", "spark");
     Some(CommandBarItem { label, icon, command })
 }
 
-// ---------------------------------------------------------------------------
-// 开放接口：UI 自定义 (ui_customize)
-//
-// payload：{"page":"::{ZENFILE-TASKS}","hide":["command_bar"],
-//           "accent":"#7C9CF5","popup":"#24282E"}
-// `page` 是虚拟路径前缀或 "*"；`hide` 复用 ChromePart key；语义色必须是
-// #RRGGBB。所有字段可选，宿主把多条有效规则合并成一份最终样式。
-// ---------------------------------------------------------------------------
+// ui_customize payload: {"page":"...","hide":[...],"accent":"#RRGGBB"}
+// 所有字段可选，多条规则按顺序合并。
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiCustomize {
@@ -377,19 +366,11 @@ fn hex_color(v: &serde_json::Value) -> Option<String> {
 }
 
 pub fn parse_ui_customize(c: &Contribution) -> Option<UiCustomize> {
-    if c.point != ExtensionPoint::UiCustomize { return None; }
-    let v: serde_json::Value = serde_json::from_str(&c.payload).ok()?;
-    let page = v.get("page").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned();
+    let v = contribution_value(c, ExtensionPoint::UiCustomize)?;
+    let page = optional_str(&v, "page", "");
     let accent = v.get("accent").and_then(hex_color);
     let popup = v.get("popup").and_then(hex_color);
-    let mut hide = ChromeMask::default();
-    if let Some(arr) = v.get("hide").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(p) = item.as_str().and_then(ChromePart::parse_key) {
-                hide = hide.with(p);
-            }
-        }
-    }
+    let hide = parse_chrome_mask(&v);
     if page.is_empty() && accent.is_none() && popup.is_none() && hide.empty() {
         return None;
     }
@@ -573,24 +554,14 @@ impl PluginHost for PluginRegistry {
             .setting(key).map(|s| s.value.clone())
     }
     fn set_setting(&mut self, plugin: &str, key: &str, value: &str) {
-        if let Some(m) = self.manifests.iter_mut().find(|m| m.id == plugin) {
-            if let Some(s) = m.settings.iter_mut().find(|s| s.key == key) {
-                s.value = value.to_owned();
-            }
-        }
+        self.set_setting_value(plugin, key, value);
     }
     fn preview_hint(&self, _extension: &str) -> Option<String> { None }
     fn context_menu_items(&self, _extension: &str) -> Vec<String> { Vec::new() }
     fn commands(&self) -> Vec<String> { Vec::new() }
 }
 
-// ---------------------------------------------------------------------------
-// 插件市场目录（未安装插件）
-// ---------------------------------------------------------------------------
-
-/// 市场里的一条插件目录信息。当前是随发行包提供的只读预览目录；
-/// 在线仓库就绪后，只需把 `marketplace()` 换成远端拉取结果，UI 层
-/// 依赖的字段保持不变，不需要改动任何渲染代码。
+// 市场目录条目。
 #[derive(Clone, Copy, Debug)]
 pub struct MarketPlugin {
     pub id: &'static str,
@@ -608,7 +579,7 @@ pub struct MarketPlugin {
     pub icon: &'static str,
 }
 
-/// 轮播宣传位。与目录分开定义，便于编辑精选 / 活动运营独立调整。
+/// 轮播宣传位。
 #[derive(Clone, Copy, Debug)]
 pub struct FeaturedSlide {
     pub plugin_id: &'static str,
@@ -619,105 +590,8 @@ pub struct FeaturedSlide {
     pub tint: (u8, u8, u8),
 }
 
-pub static MARKETPLACE: &[MarketPlugin] = &[
-    MarketPlugin {
-        id: "zenfile.quicklook", name: "空格速览", publisher: "ZenFile 团队",
-        version: "1.2.0", category: "预览", icon: "eye",
-        summary: "选中文件按空格即时预览文档、图片、音视频与代码，无需打开关联程序。",
-        tags: &["预览", "效率", "官方"], downloads: "128.4k", rating: 4.9,
-        tint: (0x4A, 0x86, 0xE8),
-    },
-    MarketPlugin {
-        id: "zenfile.git", name: "Git 状态", publisher: "ZenFile 团队",
-        version: "2.0.1", category: "开发", icon: "tag",
-        summary: "在文件与文件夹上叠加分支、修改、未跟踪状态角标，并支持提交与差异比较。",
-        tags: &["Git", "开发", "角标"], downloads: "96.2k", rating: 4.8,
-        tint: (0xE8, 0x7A, 0x4A),
-    },
-    MarketPlugin {
-        id: "zenfile.terminal", name: "集成终端", publisher: "DevTools Lab",
-        version: "1.4.3", category: "开发", icon: "text",
-        summary: "在当前目录一键打开 PowerShell / WSL，路径随标签自动同步。",
-        tags: &["终端", "开发"], downloads: "74.8k", rating: 4.7,
-        tint: (0x3E, 0xB4, 0x8A),
-    },
-    MarketPlugin {
-        id: "zenfile.duplicates", name: "重复文件清理", publisher: "CleanSoft",
-        version: "3.1.0", category: "效率", icon: "copy",
-        summary: "按内容哈希扫描重复文件，提供并排预览与安全回收站删除。",
-        tags: &["清理", "效率", "哈希"], downloads: "61.5k", rating: 4.6,
-        tint: (0x9B, 0x6C, 0xE8),
-    },
-    MarketPlugin {
-        id: "zenfile.bulkrename", name: "批量重命名", publisher: "ZenFile 团队",
-        version: "2.2.4", category: "效率", icon: "rename",
-        summary: "正则、序号、日期与元数据规则实时预览，支持一键撤销整批操作。",
-        tags: &["重命名", "效率", "官方"], downloads: "88.1k", rating: 4.9,
-        tint: (0xE0, 0xA8, 0x3C),
-    },
-    MarketPlugin {
-        id: "zenfile.cloud", name: "云盘挂载", publisher: "CloudBridge",
-        version: "0.9.2", category: "云存储", icon: "hard_drive",
-        summary: "把对象存储挂载成导航窗格里的普通磁盘，按需下载与离线占位。",
-        tags: &["云盘", "S3", "WebDAV"], downloads: "42.7k", rating: 4.4,
-        tint: (0x3C, 0xA8, 0xD8),
-    },
-    MarketPlugin {
-        id: "zenfile.theme.neon", name: "霓虹主题包", publisher: "Pixel Forge",
-        version: "1.0.6", category: "主题", icon: "color",
-        summary: "六套低饱和强调色与配套图标，支持跟随系统昼夜自动切换。",
-        tags: &["主题", "配色", "图标"], downloads: "53.9k", rating: 4.8,
-        tint: (0xE0, 0x5C, 0x92),
-    },
-    MarketPlugin {
-        id: "zenfile.hashcheck", name: "校验与签名", publisher: "SecTools",
-        version: "1.1.0", category: "系统", icon: "shield",
-        summary: "右键计算 MD5 / SHA-256 / BLAKE3，校验清单并验证数字签名。",
-        tags: &["安全", "哈希", "系统"], downloads: "37.3k", rating: 4.5,
-        tint: (0x5C, 0x84, 0xC4),
-    },
-    MarketPlugin {
-        id: "zenfile.tags", name: "彩色标签", publisher: "ZenFile 团队",
-        version: "1.3.2", category: "效率", icon: "pin",
-        summary: "给文件打彩色标签并按标签聚合，兼容资源管理器的标记搜索。",
-        tags: &["标签", "整理", "官方"], downloads: "69.4k", rating: 4.7,
-        tint: (0xD0, 0x74, 0x5C),
-    },
-    MarketPlugin {
-        id: "zenfile.sftp", name: "SFTP 浏览器", publisher: "NetKit",
-        version: "2.4.0", category: "云存储", icon: "link",
-        summary: "在标签页里浏览远程主机，支持密钥认证、断点续传与双栏同步。",
-        tags: &["SSH", "SFTP", "远程"], downloads: "31.6k", rating: 4.3,
-        tint: (0x4C, 0x9C, 0xB0),
-    },
-];
-
-pub static FEATURED: &[FeaturedSlide] = &[
-    FeaturedSlide {
-        plugin_id: "zenfile.quicklook", eyebrow: "编辑精选",
-        title: "空格速览 · 让预览快过打开",
-        subtitle: "文档、图片、音视频与代码，选中即看，零等待",
-        badge: "本周热门 No.1", tint: (0x2C, 0x5C, 0x9E),
-    },
-    FeaturedSlide {
-        plugin_id: "zenfile.git", eyebrow: "开发者必备",
-        title: "把仓库状态带进文件列表",
-        subtitle: "分支、改动与未跟踪角标，提交和差异随手可达",
-        badge: "10 万+ 安装", tint: (0x8A, 0x4A, 0x2C),
-    },
-    FeaturedSlide {
-        plugin_id: "zenfile.theme.neon", eyebrow: "新品上架",
-        title: "六套主题，一键换装",
-        subtitle: "低饱和强调色与配套图标，跟随系统昼夜切换",
-        badge: "限时推荐", tint: (0x7A, 0x32, 0x5C),
-    },
-    FeaturedSlide {
-        plugin_id: "zenfile.bulkrename", eyebrow: "效率之星",
-        title: "批量重命名，实时预览再落盘",
-        subtitle: "正则、序号、日期与元数据规则，整批可撤销",
-        badge: "4.9 分好评", tint: (0x8A, 0x66, 0x24),
-    },
-];
+pub static MARKETPLACE: &[MarketPlugin] = &[];
+pub static FEATURED: &[FeaturedSlide] = &[];
 
 pub fn marketplace() -> &'static [MarketPlugin] { MARKETPLACE }
 pub fn featured() -> &'static [FeaturedSlide] { FEATURED }
@@ -906,6 +780,7 @@ mod tests {
 mod market_tests {
     use super::*;
 
+    // 在线仓库未接入，市场与轮播目录为空，因此空集断言即当前事实。
     #[test]
     fn market_directory_is_consistent() {
         let mut ids = std::collections::HashSet::new();
@@ -916,12 +791,12 @@ mod market_tests {
             assert!(market_categories().contains(&m.category),
                     "{} 的分类 {} 不在筛选列表里", m.id, m.category);
         }
-        assert!(marketplace().len() >= 8);
+        assert!(marketplace().is_empty());
     }
 
     #[test]
     fn featured_slides_point_at_listed_plugins() {
-        assert!(!featured().is_empty());
+        assert!(featured().is_empty());
         for s in featured() {
             assert!(marketplace().iter().any(|m| m.id == s.plugin_id),
                     "轮播 {} 引用了不存在的插件", s.plugin_id);

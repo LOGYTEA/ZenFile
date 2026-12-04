@@ -64,6 +64,7 @@ pub fn entry_spec(e: &MenuEntry) -> Option<NewSpec> {
 }
 
 /// 上移 / 下移一位。越界就什么都不做（按钮置灰是另一层保险）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn move_entry(items: &mut [MenuEntry], idx: usize, delta: i32) -> bool {
     let to = idx as i32 + delta;
     if idx >= items.len() || to < 0 || to as usize >= items.len() { return false; }
@@ -85,6 +86,7 @@ pub fn move_entry_to(items: &mut Vec<MenuEntry>, from: usize, to: usize) -> bool
 ///
 /// 规则：目标组和落点所在组的组序（`Group::ALL`）谁在前，就贴到那一段的
 /// 头或尾。同组落点不动，仍按指针位置精确插入。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_pos_for_group(items: &[MenuEntry], key: &str, at: usize) -> usize {
     let Some(spec) = all().iter().find(|s| s.key == key) else {
         return at.min(items.len());
@@ -154,8 +156,6 @@ pub struct NewSpec {
     pub content: Option<Vec<u8>>,
     /// 注册表 ShellNew 的 FileName 模板（解析后的绝对路径）。
     pub template: Option<PathBuf>,
-    /// 注册表 ShellNew 的 Data 原始字节已展开到 content。
-    pub command: Option<String>,
 }
 
 fn txt(s: &str) -> Option<Vec<u8>> { Some(s.as_bytes().to_vec()) }
@@ -182,9 +182,7 @@ fn empty_zip() -> Vec<u8> {
     b
 }
 
-// ---------------------------------------------------------------------------
 // 最小 ZIP 打包（store，不压缩）：Office 文档本质就是 zip + XML
-// ---------------------------------------------------------------------------
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -340,35 +338,32 @@ fn spec(key: &str, label: &str, ext: &str, content: Option<Vec<u8>>) -> NewSpec 
         key: key.into(), label: label.into(), ext: ext.into(),
         hint: String::new(),
         is_dir: false, wizard: false,
-        content, template: None, command: None,
+        content, template: None,
     }
 }
 
 #[allow(clippy::vec_init_then_push)]
-fn builtin() -> Vec<NewSpec> {
-    let mut v: Vec<NewSpec> = Vec::new();
+fn push_core(v: &mut Vec<NewSpec>) {
     // 文件夹单列，确保始终是第一项。
     v.push(NewSpec {
         key: "folder".into(), label: "文件夹".into(), ext: String::new(),
         hint: "Ctrl+Shift+N".into(),
-        is_dir: true, wizard: false, content: None, template: None, command: None,
+        is_dir: true, wizard: false, content: None, template: None,
     });
     v.push(NewSpec {
         key: "shortcut".into(), label: "快捷方式".into(), ext: ".lnk".into(),
         hint: "系统向导".into(),
-        is_dir: false, wizard: true, content: None, template: None, command: None,
+        is_dir: false, wizard: true, content: None, template: None,
     });
+}
 
-    // 一级菜单只留最常用的七种文件类型；其余进「其他类型」。条目从 13 条
-    // 降到 7 条，菜单高度不再撑满半屏。
+#[allow(clippy::vec_init_then_push)]
+fn push_common(v: &mut Vec<NewSpec>) {
     v.push(spec("txt", "文本文档", ".txt", txt("")));
     v.push(spec("docx", "Word 文档", ".docx", Some(docx_blank())));
     v.push(spec("xlsx", "Excel 工作表", ".xlsx", Some(xlsx_blank())));
     v.push(spec("pptx", "PowerPoint 演示文稿", ".pptx", Some(pptx_blank())));
-    // .doc 是二进制旧格式，凭空只能造出坏文件；但 Word / WPS / LibreOffice
-    // 都能直接打开 RTF 内容，所以这条用 RTF 承载——打开就是一张空白文档。
-    // .xls / .ppt 没有这种「文本外壳」，只能等系统里装了 Office / WPS，
-    // 由注册表 ShellNew 提供它们的真实模板。
+    // .doc 用 RTF 内容承载；.xls / .ppt 依赖注册表 ShellNew 模板。
     v.push(spec("doc", "Word 97-2003 文档", ".doc",
                 txt(r"{\rtf1\ansi\deff0{\fonttbl{\f0 Calibri;}}\viewkind4\uc1\pard\f0\fs22\par}")));
     v.push(spec("md", "Markdown 文档", ".md",                 txt("# 标题\n\n")));
@@ -381,7 +376,10 @@ fn builtin() -> Vec<NewSpec> {
     v.push(spec("ps1", "PowerShell 脚本", ".ps1",                 txt("# PowerShell 脚本\n")));
     v.push(spec("bmp", "位图图像", ".bmp", Some(bmp_1x1())));
     v.push(spec("zip", "ZIP 压缩包", ".zip", Some(empty_zip())));
+}
 
+#[allow(clippy::vec_init_then_push)]
+fn push_config(v: &mut Vec<NewSpec>) {
     v.push(spec("yml", "YAML 文件", ".yml", txt("# YAML 配置
 ")));
     v.push(spec("xml", "XML 文件", ".xml",                 txt("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n</root>\n")));
@@ -422,7 +420,10 @@ SELECT 1;
 ")));
     v.push(spec("url", "网址快捷方式", ".url",                 txt("[InternetShortcut]\r\nURL=\r\n")));
     v.push(spec("sh", "Shell 脚本", ".sh",                 txt("#!/bin/sh\n\n")));
+}
 
+#[allow(clippy::vec_init_then_push)]
+fn push_languages(v: &mut Vec<NewSpec>) {
     // 补齐常用语言与配置文件类型。
     v.push(spec("go", "Go 源文件", ".go",                 txt("package main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello, world!\")\n}\n")));
     v.push(spec("java", "Java 源文件", ".java", txt("public class Main {
@@ -489,18 +490,27 @@ class Program {
     v.push(spec("cmd", "命令脚本", ".cmd",                 txt("@echo off\r\n")));
     v.push(spec("properties", "Properties 配置", ".properties", txt("# 配置
 ")));
-    // 空白文件：不带扩展名的空文件（0 字节），给「先建个壳再自己定」用。
+}
+
+fn push_blank(v: &mut Vec<NewSpec>) {
     v.push(NewSpec {
         key: "blank".into(), label: "空白文件".into(), ext: String::new(),
         hint: String::new(),
-        is_dir: false, wizard: false, content: Some(Vec::new()), template: None, command: None,
+        is_dir: false, wizard: false, content: Some(Vec::new()), template: None,
     });
+}
+
+fn builtin() -> Vec<NewSpec> {
+    let mut v: Vec<NewSpec> = Vec::new();
+    push_core(&mut v);
+    push_common(&mut v);
+    push_config(&mut v);
+    push_languages(&mut v);
+    push_blank(&mut v);
     v
 }
 
-// ---------------------------------------------------------------------------
 // Windows 注册表 ShellNew：与资源管理器「新建」同源
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod reg {
@@ -686,7 +696,7 @@ mod reg {
                 key: format!("ext:{ext}"), label, ext: ext.clone(),
                 hint: String::new(),
                 is_dir: false, wizard: false,
-                content, template, command,
+                content, template,
             });
         }
         unsafe { RegCloseKey(root); }

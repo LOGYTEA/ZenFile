@@ -8,11 +8,6 @@ use egui::{Align, Align2, Pos2, Rect, Vec2};
 pub const ROOT_TITLE: &str = crate::edition::POPUP_ROOT_TITLE;
 pub const SUB_TITLE: &str = crate::edition::POPUP_SUB_TITLE;
 
-/// 菜单窗口屏幕位置（逻辑点）= 主窗口客户区原点 + 菜单锚点。
-pub fn window_pos(client_origin: Pos2, place: Pos2) -> [f32; 2] {
-    [client_origin.x + place.x, client_origin.y + place.y]
-}
-
 /// 菜单窗口尺寸，夹在显示器范围内且不小于 40pt。
 pub fn window_size(w: f32, h: f32, mon: Vec2) -> [f32; 2] {
     [w.clamp(40.0, mon.x.max(40.0)), h.clamp(40.0, mon.y.max(40.0))]
@@ -23,8 +18,8 @@ pub fn window_size(w: f32, h: f32, mon: Vec2) -> [f32; 2] {
 /// `menu_place_in` 返回的 `place` 是**卡片上与锚点对齐的那个点**，配 `pivot`
 /// 才知道卡片朝哪边长；egui 的 `Area` 认 pivot，但
 /// `ViewportBuilder::with_position` 只认窗口左上角。独立窗口若把 `place` 直接
-/// 当左上角，向上/向左翻的菜单仍朝右下生长——屏幕底部右键时整张菜单被推出
-/// 屏幕（用户实测「菜单消失到屏幕外」）。
+/// 当左上角，向上/向左翻的菜单仍朝右下生长，屏幕底部右键时整张菜单被推出
+/// 屏幕。
 ///
 /// 折算出左上角后再整体夹进 `area`（显示器工作区）：高度估计（`hint`）与实际
 /// 内容高总要差几帧，夹一下才能保证四条边永远在屏幕内。
@@ -43,13 +38,6 @@ pub fn window_topleft(place: Pos2, pivot: Align2, size: [f32; 2], area: Rect) ->
 mod tests {
     use super::*;
     use egui::pos2;
-
-    #[test]
-    fn window_pos_adds_client_origin_and_anchor() {
-        assert_eq!(
-            window_pos(pos2(100.0, 50.0), pos2(320.0, 210.0)),
-            [420.0, 260.0]);
-    }
 
     #[test]
     fn window_size_clamps_to_monitor_and_floor() {

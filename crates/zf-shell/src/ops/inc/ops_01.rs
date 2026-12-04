@@ -346,6 +346,8 @@ pub struct Progress {
     /// Unit of `done` / `total`; see `OpUnit`.
     pub unit: OpUnit,
     /// Real payload size when progress is counted in items (recycle bin).
+    /// 仅用于构造 / 测试断言，运行期显示走 `total` 与 `unit`。
+    #[allow(dead_code)]
     pub total_bytes: u64,
     pub files_done: Arc<AtomicUsize>,
     pub files_total: usize,
@@ -392,6 +394,7 @@ impl Progress {
         self.total_live.load(Ordering::Relaxed).max(self.total)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fraction(&self) -> f32 {
         let t = self.effective_total();
         let f = if t == 0 {
@@ -475,7 +478,9 @@ impl OpQueue {
         self.thread_limit = effective_thread_limit(self.max_active);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn default_policy(&self) -> CopyPolicy { self.default_policy }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn thread_limit(&self) -> usize { self.thread_limit }
     /// 读取并清掉「本帧有新提交」标记，保证只开一次窗口。
     pub fn take_just_submitted(&self) -> bool {
@@ -717,7 +722,6 @@ impl OpQueue {
     }
 
     pub fn active(&self) -> &[Arc<Progress>] { &self.active }
-    pub fn pending_len(&self) -> usize { self.pending.len() }
     pub fn is_busy(&self) -> bool { !self.active.is_empty() || !self.pending.is_empty() }
     /// True only while a worker is actually running. Unlike `is_busy()` this
     /// ignores finished cards held for their grace period, so the directory
@@ -728,12 +732,6 @@ impl OpQueue {
     }
     pub fn cancel(&self, id: u64) {
         if let Some(p) = self.active.iter().find(|p| p.id == id) {
-            p.cancelled.store(true, Ordering::Relaxed);
-            p.paused.store(false, Ordering::Relaxed);
-        }
-    }
-    pub fn cancel_all(&self) {
-        for p in &self.active {
             p.cancelled.store(true, Ordering::Relaxed);
             p.paused.store(false, Ordering::Relaxed);
         }
@@ -1014,9 +1012,7 @@ mod fast_copy {
     /// gain over the old 512 KiB loop. Above this size we split the file into
     /// disjoint byte ranges and copy them with independent handles in parallel.
     const PARALLEL_MIN: u64 = 64 * 1024 * 1024;
-    const SEGMENT_TARGET: u64 = 64 * 1024 * 1024;
     const CHUNK: usize = 4 * 1024 * 1024;
-    const MAX_WORKERS: usize = 8;
     /// GetDriveTypeW results: DRIVE_REMOTE / DRIVE_CDROM. Parallel random-ish
     /// access hurts those devices and can be much slower than a serial copy.
     const DRIVE_REMOTE: u32 = 4;
@@ -1053,6 +1049,14 @@ mod fast_copy {
         }
     }
 
+    /// 元数据读不到尺寸时分母会一直为 0：字节在走、百分比永远停在 0.0%。
+/// 内核自己上报的文件尺寸是现成的兜底分母，只在分母缺失时使用。
+    pub(super) fn credit_engine_total(p: &Progress, total_file_size: i64) {
+        if total_file_size <= 0 { return; }
+        if p.total_live.load(Ordering::Relaxed) != 0 { return; }
+        p.total_live.fetch_add(total_file_size as u64, Ordering::Relaxed);
+    }
+
     fn flush_pending(ctx: &Ctx<'_>) {
         let pending = ctx.local.swap(0, Ordering::Relaxed);
         if pending == 0 { return; }
@@ -1069,7 +1073,7 @@ mod fast_copy {
     }
 
     unsafe extern "system" fn on_progress(
-        _total_file_size: i64,
+        total_file_size: i64,
         total_bytes_transferred: i64,
         _stream_size: i64,
         _stream_bytes_transferred: i64,
@@ -1096,6 +1100,7 @@ mod fast_copy {
         }
 
         if callback_reason == REASON_CHUNK_FINISHED || callback_reason == REASON_STREAM_SWITCH {
+            credit_engine_total(p, total_file_size);
             let transferred = total_bytes_transferred.max(0) as u64;
             let now_ms = p.started.elapsed().as_millis() as u64;
             credit_transferred(ctx, transferred, now_ms);

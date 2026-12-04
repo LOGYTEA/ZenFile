@@ -24,8 +24,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::{c_void, CStr, OsStr, OsString};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,7 +51,7 @@ const OFN_EXPLORER: DWORD = 0x0008_0000;
 const FLAG_FROM_ADDRESS: DWORD = 0x0000_0004;
 const FLAG_UNCHANGED_REFCOUNT: DWORD = 0x0000_0002;
 const FLAG_PIN: DWORD = 0x0000_0001;
-// ShellExecute 的「成功」阈值：进程内拦截成功时用它冒充 SE_ERR 之上的值。
+// ShellExecute 的成功返回值，高于 SE_ERR 错误码范围。
 const SE_SUCCESS_MARK: isize = 32;
 
 /// `SHELLEXECUTEINFOW`（64/32 位布局由字段指针自然对齐，写全两份以保 A/W 准确）。
@@ -95,9 +94,7 @@ struct SHELLEXECUTEINFOA {
 }
 const MAX_PATH_W: usize = 32768;
 
-// ---------------------------------------------------------------------------
 // Minimal Win32 surface (hand declared: zero crate dependencies).
-// ---------------------------------------------------------------------------
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HMODULE;
@@ -106,14 +103,12 @@ extern "system" {
     fn VirtualProtect(addr: *const c_void, len: usize, prot: DWORD, old: *mut DWORD) -> BOOL;
     fn GetCurrentProcessId() -> DWORD;
     fn GetCurrentDirectoryW(cap: DWORD, buf: *mut u16) -> DWORD;
-    fn GetTempPathW(cap: DWORD, buf: *mut u16) -> DWORD;
     fn lstrlenW(s: *const u16) -> i32;
     fn lstrlenA(s: *const i8) -> i32;
     fn WideCharToMultiByte(cp: u32, flags: DWORD, w: *const u16, n: i32,
                            out: *mut i8, cap: i32, def: *const i8, used: *mut i32) -> i32;
     fn MultiByteToWideChar(cp: u32, flags: DWORD, s: *const i8, n: i32,
                            out: *mut u16, cap: i32) -> i32;
-    fn OutputDebugStringW(s: *const u16);
     fn DisableThreadLibraryCalls(h: HMODULE) -> BOOL;
 }
 
@@ -127,6 +122,19 @@ extern "system" {
     fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> BOOL;
     fn TranslateMessage(msg: *const MSG) -> BOOL;
     fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+    fn GetForegroundWindow() -> HWND;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
+    fn SetTimer(hwnd: HWND, id: usize, ms: u32,
+                proc: Option<unsafe extern "system" fn(HWND, u32, usize, u32)>) -> usize;
+    fn CreateWindowExW(ex: DWORD, class: *const u16, name: *const u16, style: DWORD,
+                       x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void,
+                       inst: *mut c_void, param: *mut c_void) -> HWND;
+    fn DestroyWindow(h: HWND) -> BOOL;
+    fn ShowWindow(h: HWND, cmd: i32) -> BOOL;
+    fn SetFocus(h: HWND) -> HWND;
+    fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> BOOL;
+    fn LoadKeyboardLayoutW(id: *const u16, flags: u32) -> *mut c_void;
+    fn ActivateKeyboardLayout(hkl: *mut c_void, flags: u32) -> *mut c_void;
 }
 
 // Shell APIs used to intercept "open folder" / "show in folder". Declared by
@@ -209,9 +217,7 @@ static INIT: Once = Once::new();
 #[inline]
 fn fa(p: *const ()) -> usize { p as usize }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
+
 unsafe fn wstr(p: *const u16) -> String {
     if p.is_null() { return String::new(); }
     let n = lstrlenW(p);
@@ -244,27 +250,6 @@ unsafe fn wide_to_ansi(s: &str) -> Vec<u8> {
     WideCharToMultiByte(CP_ACP, 0, w.as_ptr(), w.len() as i32,
                         out.as_mut_ptr(), n, std::ptr::null(), std::ptr::null_mut());
     out.into_iter().map(|c| c as u8).collect()
-}
-
-fn log(msg: &str) {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis()).unwrap_or(0);
-    let pid = unsafe { GetCurrentProcessId() };
-    // Ask the OS directly: env TMP/TEMP is not reliable in injected processes
-    // (and can be an MSYS-style /tmp when launched from a POSIX shell).
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { GetTempPathW(buf.len() as DWORD, buf.as_mut_ptr()) };
-    if n > 0 && (n as usize) < buf.len() {
-        buf.truncate(n as usize);
-        let dir = PathBuf::from(OsString::from_wide(&buf));
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true)
-            .open(dir.join("zenfile-hook.log")) {
-            let _ = writeln!(f, "[{stamp}] pid={pid} {msg}");
-        }
-    }
-    let s: Vec<u16> = format!("ZenFileHook: {msg}\n").encode_utf16()
-        .chain(std::iter::once(0)).collect();
-    unsafe { OutputDebugStringW(s.as_ptr()) };
 }
 
 unsafe fn self_module() -> HMODULE {
@@ -329,9 +314,7 @@ fn excluded_process() -> bool {
     SKIP.iter().any(|s| name == *s)
 }
 
-// ---------------------------------------------------------------------------
 // IAT redirection
-// ---------------------------------------------------------------------------
 #[inline]
 unsafe fn rva(base: *mut u8, r: u32) -> *mut u8 { base.add(r as usize) }
 
@@ -379,8 +362,28 @@ unsafe fn patch_target(name: &str, slot: *mut usize) -> bool {
     };
     if cur == 0 || cur == new_fn { return false; }
     patch_iat(slot, new_fn);
-    log(&format!("iat: {name} -> ZenFile"));
     true
+}
+
+unsafe fn patch_thunks(
+    base: *mut u8, names: *mut u8, iat: *mut u8, step: usize, ord_bit: u64,
+) -> usize {
+    let mut count = 0usize;
+    let mut thunk = names;
+    let mut iat = iat;
+    loop {
+        let val: u64 = if step == 8 { *(thunk as *const u64) }
+                       else { *(thunk as *const u32) as u64 };
+        if val == 0 { break; }
+        if val & ord_bit == 0 {
+            let ibn = rva(base, (val as u32) & 0x7fff_ffff);
+            let name = astr(ibn.add(2) as *const i8);
+            if !name.is_empty() && patch_target(&name, iat as *mut usize) { count += 1; }
+        }
+        thunk = thunk.add(step);
+        iat = iat.add(step);
+    }
+    count
 }
 
 /// Walk the importing module's PE import directory. This only rewrites data
@@ -411,20 +414,7 @@ unsafe fn install_iat_hooks() -> usize {
         let first_ft = *(desc.add(16) as *const u32);
         if first_ft == 0 { break; }
         let names = if orig_ft != 0 { rva(base, orig_ft) } else { rva(base, first_ft) };
-        let mut thunk = names;
-        let mut iat = rva(base, first_ft);
-        loop {
-            let val: u64 = if wide { *(thunk as *const u64) }
-                           else { *(thunk as *const u32) as u64 };
-            if val == 0 { break; }
-            if val & ord_bit == 0 {
-                let ibn = rva(base, (val as u32) & 0x7fff_ffff);
-                let name = astr(ibn.add(2) as *const i8);
-                if !name.is_empty() && patch_target(&name, iat as *mut usize) { count += 1; }
-            }
-            thunk = thunk.add(step);
-            iat = iat.add(step);
-        }
+        count += patch_thunks(base, names, rva(base, first_ft), step, ord_bit);
         desc = desc.add(20);
         guard += 1;
     }
@@ -435,12 +425,10 @@ fn ensure_hooks() {
     INIT.call_once(|| {
         unsafe {
             if excluded_process() {
-                log("skip: excluded process");
                 return;
             }
             pin_self();
-            let n = install_iat_hooks();
-            log(&format!("installed: {n} IAT redirects in {}", current_exe_name()));
+            install_iat_hooks();
         }
     });
 }
@@ -476,38 +464,15 @@ pub unsafe extern "system" fn InstallZenFileHook() -> BOOL {
     if h.is_null() { return 0; }
     let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(HookProc), h, 0);
     if hook.is_null() {
-        log("SetWindowsHookExW failed");
         return 0;
     }
     HOOK_HANDLE.store(hook as usize, Ordering::SeqCst);
-    log(&format!("global hook installed ({} bit)", std::mem::size_of::<usize>() * 8));
     1
 }
 
-/// Diagnostic entry point: install the IAT redirects in the CURRENT process
-/// immediately (normally this happens on the first hooked message). Lets the
-/// build-time probe verify the interception without depending on a message
-/// pump or any GUI interaction.
+/// 在当前进程立即安装 IAT 重定向，供接管探针调用。
 #[no_mangle]
 pub extern "system" fn ZenFileHookInitLocal() { ensure_hooks(); }
-
-/// 自检入口（仅探针用）：给定一个路径和动词，返回拦截判定结果——
-/// 1 = 会被「打开文件夹」接管，0 = 放行给系统。不启动任何进程。
-///
-/// # Safety
-/// Each non-null string pointer must reference properly aligned, readable
-/// storage containing a NUL-terminated UTF-16 string, and that storage must
-/// remain valid and unmodified for the duration of the call. Null pointers are
-/// treated as empty strings. The function must be called on Windows using the
-/// ABI of the crate built for the host architecture.
-#[no_mangle]
-pub unsafe extern "system" fn ZenFileFolderSelftest(path: *const u16, verb: *const u16) -> BOOL {
-    let v = wstr(verb);
-    if !v.is_empty() && !verb_opens_folder(&v) { return 0; }
-    let f = wstr(path);
-    if f.is_empty() { return 0; }
-    if PathBuf::from(&f).is_dir() { 1 } else { 0 }
-}
 
 /// Remove the global message hook installed by [`InstallZenFileHook`].
 ///
@@ -534,7 +499,11 @@ pub unsafe extern "system" fn UninstallZenFileHook() {
 /// by Windows for that call.
 #[no_mangle]
 pub unsafe extern "system" fn HookProc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION { ensure_hooks(); }
+    if code == HC_ACTION {
+        ensure_hooks();
+        // 只挂定时器：真正的 TSF 读取放到定时器回调里，失败不会拖住目标进程的消息泵。
+        ensure_probe_timer();
+    }
     // MSDN: the HHOOK argument is ignored; the value from the installing
     // process is not valid in the injected process.
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
@@ -559,9 +528,8 @@ pub unsafe extern "system" fn InstallHook32(hwnd: HWND, hinst: HMODULE,
     if h.is_null() { return; }
     DisableThreadLibraryCalls(h);
     let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(HookProc), h, 0);
-    if hook.is_null() { log("32-bit SetWindowsHookExW failed"); return; }
+    if hook.is_null() { return; }
     HOOK_HANDLE.store(hook as usize, Ordering::SeqCst);
-    log("32-bit global hook installed");
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
@@ -570,16 +538,9 @@ pub unsafe extern "system" fn InstallHook32(hwnd: HWND, hinst: HMODULE,
     UnhookWindowsHookEx(hook);
 }
 
-// ---------------------------------------------------------------------------
-// "Open folder" / "show in folder" takeover
-// ---------------------------------------------------------------------------
-//
-// 大量应用（微信/QQ/浏览器/下载器/IDE）的「打开所在文件夹」「在磁盘中显示」
-// 都直接调 ShellExecute* 或 SHOpenFolderAndSelectItems，注册表动词管不到，
-// 只能在进程内改 IAT。这里只拦「明确是打开一个目录」或「explorer /select」
-// 的调用；打开文件、URL、外部程序一律原样放行，避免误伤。
-
-/// 取"真"的 ShellExecute 函数（若尚未记下就回落到 shell32 的原函数地址）。
+// 打开文件夹与资源管理器「在磁盘中显示」的进程内接管。
+// 仅拦截明确打开目录的调用，其余调用原样放行。
+/// 记录 ShellExecute 原函数地址；未记录时回落到 shell32。
 static ORIG_SHELLEXEC_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHELLEXEC_A: AtomicUsize = AtomicUsize::new(0);
 
@@ -623,15 +584,12 @@ fn is_dir(p: &Path) -> bool { p.is_dir() }
 
 /// 打开一个目录（在新 ZenFile 窗口）。启动失败返回 false。
 fn open_dir_in_zenfile(dir: &Path) -> bool {
-    // 自检模式：只报告「会被接管」，不真启动窗口。
-    if std::env::var_os("ZENFILE_FOLDER_SELFTEST").is_some() { return true; }
     let Some(exe) = zenfile_exe() else { return false };
     Command::new(exe).arg("--detached").arg(dir).spawn().is_ok()
 }
 
 /// 打开目录并选中文件（「在磁盘中显示」）。失败返回 false。
 fn reveal_in_zenfile(file: &Path) -> bool {
-    if std::env::var_os("ZENFILE_FOLDER_SELFTEST").is_some() { return true; }
     let Some(exe) = zenfile_exe() else { return false };
     if file.is_dir() { return open_dir_in_zenfile(file); }
     let Some(dir) = file.parent() else { return false };
@@ -647,22 +605,24 @@ fn verb_opens_folder(verb: &str) -> bool {
         || verb.eq_ignore_ascii_case("explore")
 }
 
+fn take_folder_link(verb: &str, file: &str) -> bool {
+    if !verb.is_empty() && !verb_opens_folder(verb) { return false; }
+    if file.is_empty() { return false; }
+    let path = PathBuf::from(file);
+    is_dir(&path) && open_dir_in_zenfile(&path)
+}
+
+unsafe fn idl_path(pidl: *const c_void) -> String {
+    let mut buf = vec![0u16; MAX_PATH_W];
+    if SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) != 0 { wstr(buf.as_ptr()) }
+    else { String::new() }
+}
+
 unsafe extern "system" fn detour_shellexec_w(
     hwnd: HWND, verb: *const u16, file: *const u16, params: *const u16,
     dir: *const u16, show: i32) -> isize {
     if !folder_links_enabled() { return real_shell_exec_w(hwnd, verb, file, params, dir, show); }
-    let v = wstr(verb);
-    let f = wstr(file);
-    if !v.is_empty() && !verb_opens_folder(&v) {
-        return real_shell_exec_w(hwnd, verb, file, params, dir, show);
-    }
-    if !f.is_empty() {
-        let path = PathBuf::from(&f);
-        if is_dir(&path) {
-            log(&format!("ShellExecuteW open dir -> ZenFile: {f}"));
-            if open_dir_in_zenfile(&path) { return SE_SUCCESS_MARK; }
-        }
-    }
+    if take_folder_link(&wstr(verb), &wstr(file)) { return SE_SUCCESS_MARK; }
     real_shell_exec_w(hwnd, verb, file, params, dir, show)
 }
 
@@ -670,18 +630,7 @@ unsafe extern "system" fn detour_shellexec_a(
     hwnd: HWND, verb: *const i8, file: *const i8, params: *const i8,
     dir: *const i8, show: i32) -> isize {
     if !folder_links_enabled() { return real_shell_exec_a(hwnd, verb, file, params, dir, show); }
-    let v = astr(verb);
-    let f = ansi_to_wide(file);
-    if !v.is_empty() && !verb_opens_folder(&v) {
-        return real_shell_exec_a(hwnd, verb, file, params, dir, show);
-    }
-    if !f.is_empty() {
-        let path = PathBuf::from(&f);
-        if is_dir(&path) {
-            log(&format!("ShellExecuteA open dir -> ZenFile: {f}"));
-            if open_dir_in_zenfile(&path) { return SE_SUCCESS_MARK; }
-        }
-    }
+    if take_folder_link(&astr(verb), &ansi_to_wide(file)) { return SE_SUCCESS_MARK; }
     real_shell_exec_a(hwnd, verb, file, params, dir, show)
 }
 
@@ -709,23 +658,8 @@ unsafe extern "system" fn detour_shellexec_info_w(info: *mut SHELLEXECUTEINFOW) 
     let s = &mut *info;
     let verb = wstr(s.lp_verb);
     let mut target = wstr(s.lp_file);
-    if target.is_empty() && !s.lp_id_list.is_null() {
-        // 只给了 PIDL：尝试解析成文件系统路径。
-        let mut buf = vec![0u16; MAX_PATH_W];
-        if SHGetPathFromIDListW(s.lp_id_list, buf.as_mut_ptr()) != 0 {
-            target = wstr(buf.as_ptr());
-        }
-    }
-    if !verb.is_empty() && !verb_opens_folder(&verb) {
-        return real_shell_exec_info_w(info);
-    }
-    if !target.is_empty() {
-        let path = PathBuf::from(&target);
-        if is_dir(&path) {
-            log(&format!("ShellExecuteExW open dir -> ZenFile: {target}"));
-            if open_dir_in_zenfile(&path) { return 1; }
-        }
-    }
+    if target.is_empty() && !s.lp_id_list.is_null() { target = idl_path(s.lp_id_list); }
+    if take_folder_link(&verb, &target) { return 1; }
     real_shell_exec_info_w(info)
 }
 
@@ -743,22 +677,8 @@ unsafe extern "system" fn detour_shellexec_info_a(info: *mut SHELLEXECUTEINFOA) 
     let s = &mut *info;
     let verb = astr(s.lp_verb);
     let mut target = ansi_to_wide(s.lp_file);
-    if target.is_empty() && !s.lp_id_list.is_null() {
-        let mut buf = vec![0u16; MAX_PATH_W];
-        if SHGetPathFromIDListW(s.lp_id_list, buf.as_mut_ptr()) != 0 {
-            target = wstr(buf.as_ptr());
-        }
-    }
-    if !verb.is_empty() && !verb_opens_folder(&verb) {
-        return real_shell_exec_info_a(info);
-    }
-    if !target.is_empty() {
-        let path = PathBuf::from(&target);
-        if is_dir(&path) {
-            log(&format!("ShellExecuteExA open dir -> ZenFile: {target}"));
-            if open_dir_in_zenfile(&path) { return 1; }
-        }
-    }
+    if target.is_empty() && !s.lp_id_list.is_null() { target = idl_path(s.lp_id_list); }
+    if take_folder_link(&verb, &target) { return 1; }
     real_shell_exec_info_a(info)
 }
 
@@ -779,7 +699,7 @@ static ORIG_SHELLEXECEX_A: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn detour_open_and_select(
     folder: *const c_void, cidl: u32, apidl: *const *const c_void, flags: DWORD) -> i32 {
     if !folder_links_enabled() { return real_open_and_select(folder, cidl, apidl, flags); }
-    // 优先用被选中的子项 PIDL（它是真实的文件/目录）。
+    // 优先使用子项 PIDL 指向的文件系统对象。
     let mut target = String::new();
     if cidl > 0 && !apidl.is_null() {
         let first = *apidl;
@@ -799,7 +719,6 @@ unsafe extern "system" fn detour_open_and_select(
     }
     if !target.is_empty() {
         let path = PathBuf::from(&target);
-        log(&format!("SHOpenFolderAndSelectItems -> ZenFile: {target}"));
         let ok = if path.is_dir() { open_dir_in_zenfile(&path) }
                  else { reveal_in_zenfile(&path) };
         if ok { return 0; } // S_OK
@@ -818,9 +737,7 @@ unsafe fn real_open_and_select(folder: *const c_void, cidl: u32,
 
 static ORIG_OPEN_SELECT: AtomicUsize = AtomicUsize::new(0);
 
-// ---------------------------------------------------------------------------
 // Late-bound callers
-// ---------------------------------------------------------------------------
 extern "system" fn detour_gpa(h: HMODULE, name: *const i8) -> FARPROC {
     unsafe {
         let orig = ORIG_GPA.load(Ordering::SeqCst);
@@ -860,9 +777,7 @@ extern "system" fn detour_gpa(h: HMODULE, name: *const i8) -> FARPROC {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The replacement dialog
-// ---------------------------------------------------------------------------
 struct PickOpts {
     start: PathBuf,
     filter: String,
@@ -900,10 +815,7 @@ fn parse_filter(raw: &str) -> String {
 }
 
 fn run_picker(o: &PickOpts) -> Option<Vec<PathBuf>> {
-    // Post-build regression hook: when this process-local variable is set the
-    // picker is short-circuited so an automated probe can assert that an
-    // intercepted GetOpenFileNameW returns TRUE with a rewritten buffer and
-    // never shows a dialog. Unset in normal use; behaviour is unchanged.
+    // 接管探针通过环境变量短路，避免弹出选择器。
     if let Ok(v) = std::env::var("ZENFILE_HOOK_SELFTEST_RESULT") {
         if !v.is_empty() { return Some(vec![PathBuf::from(v)]); }
     }
@@ -969,28 +881,38 @@ fn multi_payload(paths: &[PathBuf]) -> String {
     s
 }
 
+fn result_is_multi(flags: DWORD, count: usize) -> bool {
+    flags & OFN_ALLOWMULTISELECT != 0 && flags & OFN_EXPLORER != 0 && count > 1
+}
+
+fn result_text(paths: &[PathBuf], multi: bool) -> String {
+    if multi { multi_payload(paths) }
+    else { paths[0].to_string_lossy().into_owned() }
+}
+
+fn result_name(paths: &[PathBuf]) -> String {
+    paths[0].file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+unsafe fn write_terminated<T: Copy + Default>(src: &[T], dst: *mut T, cap: usize) {
+    let mut buf = src.to_vec();
+    buf.push(T::default());
+    if buf.len() > cap { buf.truncate(cap); buf[cap - 1] = T::default(); }
+    std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len());
+}
+
 unsafe fn write_wide_result(ofn: &mut OPENFILENAMEW, paths: &[PathBuf]) {
     if ofn.lpstr_file.is_null() || ofn.n_max_file == 0 { return; }
-    let multi = ofn.flags & OFN_ALLOWMULTISELECT != 0
-        && ofn.flags & OFN_EXPLORER != 0 && paths.len() > 1;
-    let text = if multi { multi_payload(paths) }
-               else { paths[0].to_string_lossy().into_owned() };
-    let mut buf: Vec<u16> = OsStr::new(&text).encode_wide().collect();
-    buf.push(0);
+    let multi = result_is_multi(ofn.flags, paths.len());
+    let text = result_text(paths, multi);
+    let wide: Vec<u16> = OsStr::new(&text).encode_wide().collect();
     let cap = (ofn.n_max_file as usize).min(MAX_PATH_W);
-    if buf.len() > cap { buf.truncate(cap); buf[cap - 1] = 0; }
-    std::ptr::copy_nonoverlapping(buf.as_ptr(), ofn.lpstr_file, buf.len());
+    write_terminated(&wide, ofn.lpstr_file, cap);
     if !multi {
-        let name = paths[0].file_name().map(|x| x.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = result_name(paths);
         if !ofn.lpstr_file_title.is_null() && ofn.n_max_file_title > 0 {
-            let mut nb: Vec<u16> = OsStr::new(&name).encode_wide().collect();
-            nb.push(0);
-            if nb.len() > ofn.n_max_file_title as usize {
-                nb.truncate(ofn.n_max_file_title as usize);
-                *nb.last_mut().unwrap() = 0;
-            }
-            std::ptr::copy_nonoverlapping(nb.as_ptr(), ofn.lpstr_file_title, nb.len());
+            let nb: Vec<u16> = OsStr::new(&name).encode_wide().collect();
+            write_terminated(&nb, ofn.lpstr_file_title, ofn.n_max_file_title as usize);
         }
         let full = paths[0].to_string_lossy();
         let prefix = full.strip_suffix(&name).unwrap_or(&full);
@@ -1005,27 +927,16 @@ unsafe fn write_wide_result(ofn: &mut OPENFILENAMEW, paths: &[PathBuf]) {
 
 unsafe fn write_ansi_result(ofn: &mut OPENFILENAMEA, paths: &[PathBuf]) {
     if ofn.lpstr_file.is_null() || ofn.n_max_file == 0 { return; }
-    let multi = ofn.flags & OFN_ALLOWMULTISELECT != 0
-        && ofn.flags & OFN_EXPLORER != 0 && paths.len() > 1;
-    let text = if multi { multi_payload(paths) }
-               else { paths[0].to_string_lossy().into_owned() };
-    let mut buf = wide_to_ansi(&text);
-    buf.push(0);
+    let multi = result_is_multi(ofn.flags, paths.len());
+    let text = result_text(paths, multi);
+    let ansi = wide_to_ansi(&text);
     let cap = (ofn.n_max_file as usize).min(MAX_PATH_W);
-    if buf.len() > cap { buf.truncate(cap); buf[cap - 1] = 0; }
-    std::ptr::copy_nonoverlapping(buf.as_ptr(), ofn.lpstr_file as *mut u8, buf.len());
+    write_terminated(&ansi, ofn.lpstr_file as *mut u8, cap);
     if !multi {
-        let name = paths[0].file_name().map(|x| x.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = result_name(paths);
         if !ofn.lpstr_file_title.is_null() && ofn.n_max_file_title > 0 {
-            let mut nb = wide_to_ansi(&name);
-            nb.push(0);
-            if nb.len() > ofn.n_max_file_title as usize {
-                nb.truncate(ofn.n_max_file_title as usize);
-                *nb.last_mut().unwrap() = 0;
-            }
-            std::ptr::copy_nonoverlapping(nb.as_ptr(),
-                ofn.lpstr_file_title as *mut u8, nb.len());
+            let nb = wide_to_ansi(&name);
+            write_terminated(&nb, ofn.lpstr_file_title as *mut u8, ofn.n_max_file_title as usize);
         }
     }
 }
@@ -1059,7 +970,6 @@ unsafe fn opts_from_ansi(ofn: &OPENFILENAMEA) -> PickOpts {
 unsafe extern "system" fn detour_gofn_w(p: *mut OPENFILENAMEW) -> BOOL {
     if p.is_null() { return 0; }
     let ofn = &mut *p;
-    log("GetOpenFileNameW -> ZenFile");
     let o = opts_from_wide(ofn);
     match run_picker(&o) {
         Some(paths) => { write_wide_result(ofn, &paths); 1 }
@@ -1070,7 +980,6 @@ unsafe extern "system" fn detour_gofn_w(p: *mut OPENFILENAMEW) -> BOOL {
 unsafe extern "system" fn detour_gsfn_w(p: *mut OPENFILENAMEW) -> BOOL {
     if p.is_null() { return 0; }
     let ofn = &mut *p;
-    log("GetSaveFileNameW -> ZenFile");
     let mut o = opts_from_wide(ofn);
     o.multi = false;
     if o.title.is_empty() { o.title = "保存文件".into(); }
@@ -1083,7 +992,6 @@ unsafe extern "system" fn detour_gsfn_w(p: *mut OPENFILENAMEW) -> BOOL {
 unsafe extern "system" fn detour_gofn_a(p: *mut OPENFILENAMEA) -> BOOL {
     if p.is_null() { return 0; }
     let ofn = &mut *p;
-    log("GetOpenFileNameA -> ZenFile");
     let o = opts_from_ansi(ofn);
     match run_picker(&o) {
         Some(paths) => { write_ansi_result(ofn, &paths); 1 }
@@ -1094,13 +1002,458 @@ unsafe extern "system" fn detour_gofn_a(p: *mut OPENFILENAMEA) -> BOOL {
 unsafe extern "system" fn detour_gsfn_a(p: *mut OPENFILENAMEA) -> BOOL {
     if p.is_null() { return 0; }
     let ofn = &mut *p;
-    log("GetSaveFileNameA -> ZenFile");
     let mut o = opts_from_ansi(ofn);
     o.multi = false;
     match run_picker(&o) {
         Some(paths) => { write_ansi_result(ofn, &paths); 1 }
         None => 0,
     }
+}
+
+// ---- 输入法中英位广播：注入进程内读 TSF，写共享内存给任务栏 ----
+//
+// 中英位是 TSF 在目标进程内的 per-document compartment，跨进程拿不到。
+// 钩子 DLL 本来就活在这些进程里，于是就地读、把结果写进任务栏创建的
+// 命名共享内存；任务栏按「前台进程 + 前台焦点线程」取对应槽位。
+
+const FILE_MAP_WRITE: DWORD = 0x0002;
+const COINIT_APARTMENTTHREADED: DWORD = 0x0002;
+const CLSCTX_INPROC_SERVER: DWORD = 0x0001;
+/// 槽位写入间隔：TSF 读取要建 COM 对象，不能挂在每条消息上。
+const IME_PROBE_MS: usize = 200;
+/// 共享内存槽位数：按线程号取模落槽，任务栏再按 pid+tid 校验。
+const IME_SLOTS: usize = 2048;
+/// 共享内存没就绪时的重试间隔。
+const IME_MAP_RETRY_MS: usize = 5000;
+/// `VT_I4`：compartment 值是四字节整数。
+const VT_I4_TAG: u16 = 3;
+/// `TF_CONVERSIONMODE_NATIVE`：置位是中文（原生）模式。
+const TF_NATIVE: i32 = 1;
+
+#[repr(C)]
+struct GUID {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+const CLSID_TF_THREADMGR: GUID = GUID {
+    d1: 0x529a_9e6b, d2: 0x6587, d3: 0x4f23,
+    d4: [0xab, 0x9e, 0x9c, 0x7d, 0x68, 0x3e, 0x3c, 0x50],
+};
+const IID_TF_THREADMGR: GUID = GUID {
+    d1: 0xaa80_e801, d2: 0x2021, d3: 0x11d2,
+    d4: [0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e],
+};
+const IID_TF_COMPARTMENTMGR: GUID = GUID {
+    d1: 0x7dcf_57ac, d2: 0x18ad, d3: 0x438b,
+    d4: [0x82, 0x4d, 0x97, 0x9b, 0xff, 0xb7, 0x4b, 0x7c],
+};
+const GUID_COMPARTMENT_CONVERSION: GUID = GUID {
+    d1: 0xccf0_5dd8, d2: 0x4a87, d3: 0x11d7,
+    d4: [0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c],
+};
+const GUID_COMPARTMENT_OPENCLOSE: GUID = GUID {
+    d1: 0x5827_3aad, d2: 0x01bb, d3: 0x4164,
+    d4: [0x95, 0xc6, 0x75, 0x5b, 0xa0, 0xb5, 0x16, 0x2d],
+};
+const CLSID_TF_LANGBARMGR: GUID = GUID {
+    d1: 0xebb0_8c45, d2: 0x6c4a, d3: 0x4fdc,
+    d4: [0xae, 0x53, 0x4e, 0xb8, 0xc4, 0xc7, 0xdb, 0x8e],
+};
+const IID_TF_LANGBARMGR: GUID = GUID {
+    d1: 0x8795_5690, d2: 0xe627, d3: 0x11d2,
+    d4: [0x8d, 0xdb, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5],
+};
+const GUID_LBI_INPUTMODE: GUID = GUID {
+    d1: 0x2c77_a81e, d2: 0x41cc, d3: 0x4178,
+    d4: [0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6],
+};
+const IID_TF_LANGBARITEMBUTTON: GUID = GUID {
+    d1: 0x28c7_f1d0, d2: 0xde25, d3: 0x11d2,
+    d4: [0xaf, 0xdd, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5],
+};
+
+/// `TF_LANGBARITEMINFO`：两个 GUID + 两个 u32 + 32 个宽字符描述。
+#[repr(C)]
+struct LANGITEMINFO {
+    clsid_service: GUID,
+    guid_item: GUID,
+    style: u32,
+    sort: u32,
+    desc: [u16; 32],
+}
+
+/// `VARIANT`：vt + 三个保留字 + 8 字节联合，`lVal` 在偏移 8（32/64 位一致）。
+#[repr(C)]
+struct VARIANT {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    data: [u64; 1],
+}
+
+/// 共享内存槽位：进程号 + 线程号 + 中英位（1 中文 / 0 英文 / -1 读不到）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImeSlot {
+    pid: u32,
+    tid: u32,
+    native: i32,
+    stamp: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenFileMappingW(access: DWORD, inherit: BOOL, name: *const u16) -> *mut c_void;
+    fn MapViewOfFile(mapping: *mut c_void, access: DWORD, high: u32, low: u32,
+                     bytes: usize) -> *mut c_void;
+    fn CloseHandle(h: *mut c_void) -> BOOL;
+    fn GetCurrentThreadId() -> DWORD;
+    fn GetTickCount64() -> u64;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, flags: DWORD) -> i32;
+    fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, ctx: DWORD,
+                        iid: *const GUID, out: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysFreeString(s: *const u16);
+}
+
+static IME_BASE: AtomicUsize = AtomicUsize::new(0);
+static IME_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// 本进程每条线程的 TSF 线程管理器：建一次就一直用，绝不 `CoUninitialize`。
+static TSF_MGRS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+
+unsafe fn vfn(obj: *mut c_void, index: usize) -> usize {    if obj.is_null() { return 0; }
+    let vt = *(obj as *const *const usize);
+    if vt.is_null() { return 0; }
+    *vt.add(index)
+}
+
+unsafe fn release(obj: *mut c_void) {
+    let f = vfn(obj, 2);
+    if f == 0 { return; }
+    let r: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(f);
+    r(obj);
+}
+
+/// 共享内存视图：任务栏没建出来时按 `IME_MAP_RETRY_MS` 重试。
+unsafe fn ime_view() -> Option<*mut ImeSlot> {
+    let base = IME_BASE.load(Ordering::SeqCst);
+    if base != 0 { return Some(base as *mut ImeSlot); }
+    let now = GetTickCount64() as usize;
+    if now.saturating_sub(IME_AT.load(Ordering::SeqCst)) < IME_MAP_RETRY_MS { return None; }
+    IME_AT.store(now, Ordering::SeqCst);
+    let name: Vec<u16> = OsStr::new("ZenFileImeState").encode_wide()
+        .chain(std::iter::once(0)).collect();
+    let h = OpenFileMappingW(FILE_MAP_WRITE, 0, name.as_ptr());
+    if h.is_null() { return None; }
+    let view = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0);
+    if view.is_null() { CloseHandle(h); return None; }
+    IME_BASE.store(view as usize, Ordering::SeqCst);
+    Some(view as *mut ImeSlot)
+}
+
+/// 本线程的 TSF 线程管理器（STA）：首次调用建，之后复用。
+unsafe fn thread_mgr(tid: u32) -> Option<*mut c_void> {
+    if let Ok(g) = TSF_MGRS.lock() {
+        if let Some((_, p)) = g.iter().find(|(t, _)| *t == tid) {
+            return Some(*p as *mut c_void);
+        }
+    }
+    // 每条 UI 线程建一次 STA：TSF 线程管理器只在 STA 里可用，且不能释放。
+    CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+    let mut mgr: *mut c_void = std::ptr::null_mut();
+    let hr = CoCreateInstance(&CLSID_TF_THREADMGR, std::ptr::null_mut(),
+                              CLSCTX_INPROC_SERVER, &IID_TF_THREADMGR, &mut mgr);
+    if hr < 0 || mgr.is_null() { return None; }
+    if let Ok(mut g) = TSF_MGRS.lock() { g.push((tid, mgr as usize)); }
+    Some(mgr)
+}
+
+/// 读一个 compartment 的整数值；没有设置或类型不对返回 None。
+unsafe fn compartment_value(mgr: *mut c_void, key: &GUID) -> Option<i32> {
+    let f = vfn(mgr, 3);
+    if f == 0 { return None; }
+    let get: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        std::mem::transmute(f);
+    let mut cm: *mut c_void = std::ptr::null_mut();
+    if get(mgr, key, &mut cm) < 0 || cm.is_null() { return None; }
+    let g = vfn(cm, 4);
+    if g == 0 { release(cm); return None; }
+    let value: unsafe extern "system" fn(*mut c_void, *mut VARIANT) -> i32 =
+        std::mem::transmute(g);
+    let mut var: VARIANT = std::mem::zeroed();
+    let hr = value(cm, &mut var);
+    release(cm);
+    if hr < 0 || var.vt != VT_I4_TAG { return None; }
+    Some(var.data[0] as i32)
+}
+
+/// 一个 compartment 管理器里的中英位：转换模式的 native 位，缺省退到「输入法开 / 关」。
+unsafe fn mode_from_mgr(cmgr: *mut c_void) -> Option<bool> {
+    match compartment_value(cmgr, &GUID_COMPARTMENT_CONVERSION) {
+        Some(conv) => Some(conv & TF_NATIVE != 0),
+        None => compartment_value(cmgr, &GUID_COMPARTMENT_OPENCLOSE).map(|open| open != 0),
+    }
+}
+
+/// 语言栏「输入模式」项的文本转中英位：先认英文标记，再认中文标记，都不认就不猜。
+fn mode_from_text(text: &str) -> Option<bool> {
+    let lower = text.to_lowercase();
+    if lower.contains("english") || text.contains('英') || lower.split_whitespace().any(|w| w == "eng")
+    {
+        return Some(false);
+    }
+    if lower.contains("chinese") || text.contains('中') || text.contains('汉') {
+        return Some(true);
+    }
+    None
+}
+
+/// BSTR 按 NUL 截断转成 String；长度上限防止把整块内存读完。
+unsafe fn bstr_text(p: *const u16) -> String {
+    if p.is_null() { return String::new(); }
+    let mut n = 0usize;
+    while n < 512 && *p.add(n) != 0 { n += 1; }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+/// 进程内语言栏的「输入模式」项：`GUID_LBI_INPUTMODE` 的提示串/描述就是中 / 英。
+/// 跨进程这条链恒失败（`GetThreadLangBarItemMgr` 只接受本线程），注入进程内才读得到。
+unsafe fn langbar_text_mode() -> Option<bool> {
+    let tid = GetCurrentThreadId();
+    let mut lbm: *mut c_void = std::ptr::null_mut();
+    let hr = CoCreateInstance(&CLSID_TF_LANGBARMGR, std::ptr::null_mut(), CLSCTX_INPROC_SERVER,
+                              &IID_TF_LANGBARMGR, &mut lbm);
+    if hr < 0 || lbm.is_null() { return None; }
+    let Some(f) = Some(vfn(lbm, 6)).filter(|v| *v != 0) else { release(lbm); return None };
+    let get_mgr: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32 =
+        std::mem::transmute(f);
+    let mut items: *mut c_void = std::ptr::null_mut();
+    let mut got = 0u32;
+    let hr = get_mgr(lbm, tid, &mut items, &mut got);
+    release(lbm);
+    if hr < 0 || items.is_null() { return None; }
+    let Some(g) = Some(vfn(items, 4)).filter(|v| *v != 0) else { release(items); return None };
+    let get_item: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        std::mem::transmute(g);
+    let mut item: *mut c_void = std::ptr::null_mut();
+    let hr = get_item(items, &GUID_LBI_INPUTMODE, &mut item);
+    release(items);
+    if hr < 0 || item.is_null() { return None; }
+    let mut mode = None;
+    // 按钮文本才是「中 / 英」本身：提示串只是输入法名字。
+    let qi = vfn(item, 0);
+    if qi != 0 {
+        let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(qi);
+        let mut button: *mut c_void = std::ptr::null_mut();
+        let hr = query(item, &IID_TF_LANGBARITEMBUTTON, &mut button);
+        if hr >= 0 && !button.is_null() {
+            let get_text = vfn(button, 11);
+            if get_text != 0 {
+                let text_fn: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    std::mem::transmute(get_text);
+                let mut text: *mut u16 = std::ptr::null_mut();
+                let hr = text_fn(button, &mut text);
+                if hr >= 0 && !text.is_null() {
+                    let s = bstr_text(text);
+                    mode = mode_from_text(&s);
+                    SysFreeString(text);
+                }
+            }
+            release(button);
+        }
+    }
+    let tip = vfn(item, 6);
+    if tip != 0 {
+        let get_tip: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+            std::mem::transmute(tip);
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let hr = get_tip(item, &mut text);
+        if hr >= 0 && !text.is_null() {
+            mode = mode_from_text(&bstr_text(text));
+            SysFreeString(text);
+        }
+    }
+    if mode.is_none() {
+        let info = vfn(item, 3);
+        if info != 0 {
+            let get_info: unsafe extern "system" fn(*mut c_void, *mut LANGITEMINFO) -> i32 =
+                std::mem::transmute(info);
+            let mut it: LANGITEMINFO = std::mem::zeroed();
+            if get_info(item, &mut it) >= 0 {
+                let end = it.desc.iter().position(|c| *c == 0).unwrap_or(it.desc.len());
+                mode = mode_from_text(&String::from_utf16_lossy(&it.desc[..end]));
+            }
+        }
+    }
+    release(item);
+    mode
+}
+
+/// 焦点文档的中英位：线程管理器 → 焦点文档 → 顶层上下文 → 输入模式 compartment；
+/// 文档上没设置时读进程内语言栏项，再退到线程管理器的全局 compartment。
+unsafe fn native_here() -> Option<bool> {
+    let tid = GetCurrentThreadId();
+    let mgr = thread_mgr(tid)?;
+    let doc = doc_mode(mgr);
+    if doc.is_some() { return doc; }
+    let bar = langbar_text_mode();
+    if bar.is_some() { return bar; }
+    global_mode(mgr)
+}
+
+/// 焦点文档顶层上下文上的中英位；没有焦点文档或 compartment 未设置都返回 None。
+unsafe fn doc_mode(mgr: *mut c_void) -> Option<bool> {
+    // ITfThreadMgr 的 vtable：Activate/Deactivate/CreateDocumentMgr/EnumDocumentMgrs
+    // 之后才是 GetFocus（第 7 槽），索引写错就是调用别的函数、当场崩目标进程。
+    let f = vfn(mgr, 7);
+    if f == 0 { return None; }
+    let focus: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(f);
+    let mut doc: *mut c_void = std::ptr::null_mut();
+    let hr_focus = focus(mgr, &mut doc);
+    if hr_focus < 0 || doc.is_null() { return None; }
+    // ITfDocumentMgr 的 vtable：CreateContext/Push/Pop 之后才是 GetTop（第 6 槽）。
+    let g = vfn(doc, 6);
+    if g == 0 { release(doc); return None; }
+    let top: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(g);
+    let mut ctx: *mut c_void = std::ptr::null_mut();
+    let hr = top(doc, &mut ctx);
+    release(doc);
+    if hr < 0 || ctx.is_null() { return None; }
+    // ITfContext::QueryInterface(ITfCompartmentMgr)
+    let qi = vfn(ctx, 0);
+    if qi == 0 { release(ctx); return None; }
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        std::mem::transmute(qi);
+    let mut cmgr: *mut c_void = std::ptr::null_mut();
+    let hr = query(ctx, &IID_TF_COMPARTMENTMGR, &mut cmgr);
+    release(ctx);
+    if hr < 0 || cmgr.is_null() { return None; }
+    let mode = mode_from_mgr(cmgr);
+    release(cmgr);
+    mode
+}
+
+/// 线程管理器上的全局 compartment（第 13 槽）。
+unsafe fn global_mode(mgr: *mut c_void) -> Option<bool> {
+    let g = vfn(mgr, 13);
+    if g == 0 { return None; }
+    let global: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(g);
+    let mut gm: *mut c_void = std::ptr::null_mut();
+    let hr = global(mgr, &mut gm);
+    if hr < 0 || gm.is_null() { return None; }
+    let mode = mode_from_mgr(gm);
+    release(gm);
+    mode
+}
+
+/// 装好的定时器所在的线程号：一条线程只装一个。
+static PROBE_TIMERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// 在调用线程上挂一个 200ms 定时器。
+/// TSF 读取要建 COM 对象，绝不能放在消息钩子的回调里做（会把目标进程的消息泵卡死），
+/// 所以钩子只负责挂定时器，真正的读取在定时器回调里、按普通消息派发执行。
+unsafe fn ensure_probe_timer() {
+    let tid = GetCurrentThreadId();
+    if let Ok(mut g) = PROBE_TIMERS.lock() {
+        if g.contains(&tid) { return; }
+        if SetTimer(std::ptr::null_mut(), 0, IME_PROBE_MS as u32, Some(probe_timer)) == 0 { return; }
+        g.push(tid);
+    }
+}
+
+/// 定时器回调：本线程消息泵里执行，这里读 TSF 并写共享槽位。
+unsafe extern "system" fn probe_timer(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+    publish_ime_state();
+}
+
+/// 把本线程的中英位写进共享内存：任务栏按 pid+tid 取。
+unsafe fn publish_ime_state() {
+    if excluded_process() { return; }
+    // 只在前台进程里读：后台应用的消息泵不该替它们建 TSF 对象。
+    let mut fg_pid = 0u32;
+    let fg = GetForegroundWindow();
+    if fg.is_null() { return; }
+    GetWindowThreadProcessId(fg, &mut fg_pid);
+    if fg_pid != GetCurrentProcessId() { return; }
+    let Some(view) = ime_view() else { return };
+    let tid = GetCurrentThreadId();
+    let native = match native_here() {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    let slot = view.add((tid as usize) % IME_SLOTS);
+    // 先写内容再写线程号：任务栏只认线程号匹配的槽位。
+    (*slot).pid = GetCurrentProcessId();
+    (*slot).native = native;
+    (*slot).stamp = GetTickCount64();
+    (*slot).tid = tid;
+}
+
+/// 自检入口：在一条 STA 线程上建带编辑框的窗口、给它焦点，再走一遍与注入进程相同的
+/// TSF 读取。返回 1 中文 / 0 英文 / -1 读不到，供接管探针与人工核对。
+#[no_mangle]
+pub extern "system" fn ZenFileImeProbe() -> i32 {
+    std::thread::Builder::new().name("zf-ime-probe".into())
+        .spawn(|| unsafe { probe_on_own_window() })
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or(-1)
+}
+
+unsafe fn probe_on_own_window() -> i32 {
+    let parent = CreateWindowExW(0, zwide("STATIC").as_ptr(), std::ptr::null(),
+                                 0x8000_0000, 0, 0, 220, 70,
+                                 std::ptr::null_mut(), std::ptr::null_mut(),
+                                 std::ptr::null_mut(), std::ptr::null_mut());
+    if parent.is_null() { return -1; }
+    let edit = CreateWindowExW(0, zwide("EDIT").as_ptr(), std::ptr::null(),
+                               0x5000_0000, 0, 0, 200, 40, parent,
+                               std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    if edit.is_null() { DestroyWindow(parent); return -1; }
+    // 自检线程默认是英文键盘，转换模式 compartment 根本不存在：
+    // 先把本线程切到中文键盘，输入法才会挂上带中英两态的文档。
+    let hkl = LoadKeyboardLayoutW(zwide("00000804").as_ptr(), 0x0000_0001);
+    if !hkl.is_null() { ActivateKeyboardLayout(hkl, 0x0000_0100); }
+    ShowWindow(parent, 5);
+    SetFocus(edit);
+    // 让消息泵把 WM_SETFOCUS 派发出去：输入法这时才会把文档挂到线程管理器上。
+    let mut msg: MSG = std::mem::zeroed();
+    for _ in 0..50 {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let value = match native_here() {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    DestroyWindow(parent);
+    value
+}
+
+/// 窄字符串转 NUL 结尾的宽字符串。
+fn zwide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -1121,4 +1474,12 @@ mod tests {
         assert!(s.starts_with("C:\\a\0"));
         assert!(s.ends_with("two.txt\0\0"));
     }
+
+    /// 槽位布局与任务栏侧逐字节一致：pid/tid/native/stamp 顺序不能变。
+    #[test]
+    fn ime_slot_layout_matches_the_shell() {
+        assert_eq!(std::mem::size_of::<ImeSlot>(), 24);
+        assert_eq!(std::mem::align_of::<ImeSlot>(), 8);
+    }
 }
+

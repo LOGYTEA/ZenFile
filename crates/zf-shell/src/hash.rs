@@ -47,9 +47,7 @@ fn hex_be(state: &[u32]) -> String {
     s
 }
 
-// ---------------------------------------------------------------------------
 // MD5 (RFC 1321)
-// ---------------------------------------------------------------------------
 
 /// T[i] = floor(abs(sin(i + 1)) * 2^32).
 const MD5_K: [u32; 64] = [
@@ -108,6 +106,27 @@ fn md5_block(state: &mut [u32; 4], block: &[u8]) {
     state[3] = state[3].wrapping_add(d);
 }
 
+fn feed_blocks<const N: usize>(
+    state: &mut [u32; N],
+    buf: &mut Vec<u8>,
+    len: &mut u64,
+    data: &[u8],
+    block: fn(&mut [u32; N], &[u8]),
+) {
+    *len = len.wrapping_add(data.len() as u64);
+    let mut at = 0;
+    while at < data.len() {
+        let take = (64 - buf.len()).min(data.len() - at);
+        buf.extend_from_slice(&data[at..at + take]);
+        at += take;
+        if buf.len() == 64 {
+            let full = std::mem::take(buf);
+            block(state, &full);
+            *buf = Vec::with_capacity(64);
+        }
+    }
+}
+
 pub struct Md5 {
     state: [u32; 4],
     buf: Vec<u8>,
@@ -120,18 +139,7 @@ impl Md5 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u64);
-        let mut at = 0;
-        while at < data.len() {
-            let take = (64 - self.buf.len()).min(data.len() - at);
-            self.buf.extend_from_slice(&data[at..at + take]);
-            at += take;
-            if self.buf.len() == 64 {
-                let block = std::mem::take(&mut self.buf);
-                md5_block(&mut self.state, &block);
-                self.buf = Vec::with_capacity(64);
-            }
-        }
+        feed_blocks(&mut self.state, &mut self.buf, &mut self.len, data, md5_block);
     }
 
     pub fn finish_hex(mut self) -> String {
@@ -144,9 +152,7 @@ impl Md5 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SHA-1 (FIPS 180-4)
-// ---------------------------------------------------------------------------
 
 fn sha1_block(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 80];
@@ -219,9 +225,7 @@ impl Sha1 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
-// ---------------------------------------------------------------------------
 
 /// Round constants: first 32 bits of the fractional parts of the cube roots
 /// of the first 64 primes. Generated, not transcribed.
@@ -286,18 +290,7 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u64);
-        let mut at = 0;
-        while at < data.len() {
-            let take = (64 - self.buf.len()).min(data.len() - at);
-            self.buf.extend_from_slice(&data[at..at + take]);
-            at += take;
-            if self.buf.len() == 64 {
-                let block = std::mem::take(&mut self.buf);
-                sha256_block(&mut self.state, &block);
-                self.buf = Vec::with_capacity(64);
-            }
-        }
+        feed_blocks(&mut self.state, &mut self.buf, &mut self.len, data, sha256_block);
     }
 
     pub fn finish_hex(mut self) -> String {
@@ -310,9 +303,7 @@ impl Sha256 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Reference checksums and verdict
-// ---------------------------------------------------------------------------
 
 /// Hashes extracted from a checksum manifest (`.sha256`, `.md5`, `.sfv`,
 /// `Get-FileHash` output, or a plain pasted hash).
@@ -331,6 +322,7 @@ impl Expected {
     pub fn is_empty(&self) -> bool {
         self.md5.is_none() && self.sha1.is_none() && self.sha256.is_none()
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn count(&self) -> usize {
         [&self.md5, &self.sha1, &self.sha256].iter()
             .filter(|x| x.is_some()).count()
@@ -427,7 +419,9 @@ pub struct Comparison {
     pub sha1: Row,
     pub sha256: Row,
     pub verdict: Verdict,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub matched: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub mismatched: usize,
 }
 
@@ -454,9 +448,7 @@ pub fn compare(d: &Digests, e: &Expected) -> Comparison {
     Comparison { md5, sha1, sha256, verdict, matched, mismatched }
 }
 
-// ---------------------------------------------------------------------------
 // File pass
-// ---------------------------------------------------------------------------
 
 const CHUNK: usize = 64 * 1024;
 

@@ -1,0 +1,6 @@
+Brand glyphs (deepseek, perplexity, qwen and the rest) come from Simple Icons.
+Source  : https://github.com/simple-icons/simple-icons
+License : CC0 1.0 Universal
+The UI glyphs in this directory come from Microsoft Fluent UI System Icons.
+Source  : https://github.com/microsoft/fluentui-system-icons
+License : MIT - Copyright (c) 2020 Microsoft Corporation

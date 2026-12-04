@@ -1,11 +1,4 @@
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Volume identity: the label Windows shows in Explorer ("MyUSB", "备份盘").
-// A U 盘 / 移动硬盘 must never be flattened into "本地磁盘".
-// ---------------------------------------------------------------------------
+// 卷标保留 Windows 显示的名称。
 
 /// The shell knows the storage bus (USB HDD vs internal disk) and supplies a
 /// richer name. Core keeps a Win32-only fallback so the rlib is self-contained.
@@ -446,7 +439,7 @@ pub fn special_folders() -> Vec<(char, &'static str, PathBuf)> {
     ] {
         let p = home.join(name);
         if p.is_dir() { v.push((icon, "固定项", p)); }
-        // Label is derived from path at render time; the second field is unused.
+        // 标签由渲染层按路径解析。
         let _ = name;
     }
     v
@@ -474,7 +467,7 @@ pub fn nav_items() -> Vec<(char, String, PathBuf)> {
             v.push((ic::SDCARD, drive_display_name(&p), p));
         }
     }
-    v.push((ic::NETWORK, "网络".into(), PathBuf::from("C:\\")));
+    v.push((ic::NETWORK, "网络".into(), network_path()));
     v
 }
 
@@ -487,38 +480,54 @@ pub fn list_drives() -> Vec<Entry> {
         .collect()
 }
 
-pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
-    if is_this_pc(path) { return vec![("此电脑".into(), this_pc_path())]; }
-    if is_network(path) { return vec![("网络".into(), network_path())]; }
-    if is_settings(path) { return vec![("设置".into(), settings_path())]; }
-    if is_tasks(path) {
-        // 任务管理器是独立工具页，不再挂「此电脑」面包屑前缀。
-        return vec![("任务管理器".into(), tasks_path())];
+fn push_relative_crumbs(
+    out: &mut Vec<(String, PathBuf)>,
+    inner: &str,
+    make_path: impl Fn(&str) -> PathBuf,
+) {
+    let mut acc = String::new();
+    for seg in inner.split('/').filter(|s| !s.is_empty()) {
+        acc = if acc.is_empty() { seg.to_owned() } else { format!("{acc}/{seg}") };
+        out.push((seg.to_owned(), make_path(&acc)));
     }
+}
+
+fn cloud_crumbs(provider: &str, remote: &str) -> Vec<(String, PathBuf)> {
+    let mut out = vec![
+        ("此电脑".into(), this_pc_path()),
+        ("云盘".into(), cloud_root()),
+    ];
+    let Some(root) = cloud_provider_root(provider) else { return out };
+    out.push((provider.to_owned(), root));
+    let mut acc = String::new();
+    for segment in remote.split('/').filter(|s| !s.is_empty()) {
+        acc = if acc.is_empty() { segment.to_owned() } else { format!("{acc}/{segment}") };
+        if let Some(path) = cloud_at(provider, &acc) {
+            out.push((segment.to_owned(), path));
+        }
+    }
+    out
+}
+
+fn special_crumbs(path: &Path) -> Option<Vec<(String, PathBuf)>> {
+    if is_this_pc(path) { return Some(vec![("此电脑".into(), this_pc_path())]); }
+    if is_network(path) { return Some(vec![("网络".into(), network_path())]); }
+    if is_settings(path) { return Some(vec![("设置".into(), settings_path())]); }
+    if is_tasks(path) { return Some(vec![("任务管理器".into(), tasks_path())]); }
     if is_recycle(path) {
-        return vec![("此电脑".into(), this_pc_path()),
-                    ("回收站".into(), recycle_path())];
+        return Some(vec![("此电脑".into(), this_pc_path()),
+                         ("回收站".into(), recycle_path())]);
     }
     if path.as_os_str() == VIRTUAL_CLOUD {
-        return vec![("此电脑".into(), this_pc_path()), ("云盘".into(), cloud_root())];
+        return Some(vec![("此电脑".into(), this_pc_path()), ("云盘".into(), cloud_root())]);
     }
     if let Some((provider, remote)) = cloud_source(path) {
-        let mut out = vec![
-            ("此电脑".into(), this_pc_path()),
-            ("云盘".into(), cloud_root()),
-        ];
-        let Some(root) = cloud_provider_root(&provider) else { return out };
-        out.push((provider.clone(), root));
-        let mut acc = String::new();
-        for segment in remote.split('/').filter(|s| !s.is_empty()) {
-            acc = if acc.is_empty() { segment.to_owned() } else { format!("{acc}/{segment}") };
-            if let Some(path) = cloud_at(&provider, &acc) {
-                out.push((segment.to_owned(), path));
-            }
-        }
-        return out;
+        return Some(cloud_crumbs(&provider, &remote));
     }
-    // 阅读器页显示「所在目录 > 文件名」，与压缩包页一致。
+    None
+}
+
+fn source_crumbs(path: &Path) -> Option<Vec<(String, PathBuf)>> {
     if let Some(src) = reader_source(path) {
         let parent = src.parent().filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf).unwrap_or_else(this_pc_path);
@@ -526,11 +535,9 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
         let name = src.file_name().map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "文档".into());
         out.push((name, reader_root(&src)));
-        return out;
+        return Some(out);
     }
-    // 压缩包虚拟路径不能走 `Path::components()`：那会把
-    // `::{ZENFILE-ARCHIVE}:D:\...|前缀` 整串当成一段「目录名」写进地址栏。
-    // 改成「所在磁盘目录 > 压缩包名 > 包内各层」的可读面包屑。
+    // 压缩包路径按「所在目录 > 压缩包 > 包内各层」展开。
     if let Some((src, inner)) = archive_source(path) {
         let parent = src.parent().filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf).unwrap_or_else(this_pc_path);
@@ -539,29 +546,21 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
         let name = src.file_name().map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "压缩包".into());
         out.push((name, root.clone()));
-        let mut acc = String::new();
-        for seg in inner.split('/').filter(|s| !s.is_empty()) {
-            acc = if acc.is_empty() { seg.to_owned() } else { format!("{acc}/{seg}") };
-            out.push((seg.to_owned(), archive_child(&root, &acc)));
-        }
-        return out;
+        push_relative_crumbs(&mut out, &inner, |acc| archive_child(&root, acc));
+        return Some(out);
     }
-    // 便携设备虚拟路径同样不能走 `Path::components()`：WPD 设备 ID 形如
-    // `\\?\usb#vid_2e45&pid_0c02#...`，其中的反斜杠会被当成目录分隔符，
-    // 于是地址栏出现「?」「usb#vid...」这种伪层级；点任一级都会导航到一段
-    // 不存在的 Win32 路径并报 os error 3。改成「此电脑 > 设备名 > 设备内各层」，
-    // 每一级都由 device_at 重新构造出完整、可解析的虚拟路径。
+    // 设备 ID 中的反斜杠不是层级分隔符，逐级用 device_at 重建路径。
     if let Some((name, id, inner)) = device_source(path) {
         let mut out = crumbs(&this_pc_path());
         let root = device_at(&name, &id, "");
         out.push((name.clone(), root));
-        let mut acc = String::new();
-        for seg in inner.split('/').filter(|s| !s.is_empty()) {
-            acc = if acc.is_empty() { seg.to_owned() } else { format!("{acc}/{seg}") };
-            out.push((seg.to_owned(), device_at(&name, &id, &acc)));
-        }
-        return out;
+        push_relative_crumbs(&mut out, &inner, |acc| device_at(&name, &id, acc));
+        return Some(out);
     }
+    None
+}
+
+fn filesystem_crumbs(path: &Path) -> Vec<(String, PathBuf)> {
     let mut out = vec![("此电脑".into(), this_pc_path())];
     let mut acc = PathBuf::new();
     for comp in path.components() {
@@ -570,8 +569,6 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
             Prefix(p) => acc.push(p.as_os_str()),
             RootDir => {
                 acc.push(std::path::MAIN_SEPARATOR.to_string());
-                // A drive root is always one level below "This PC", even when
-                // the current directory is deep inside that drive.
                 let s = acc.to_string_lossy().into_owned();
                 if is_root_drive(&s) {
                     let label = drive_display_name(&acc);
@@ -589,12 +586,16 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
     }
     if out.len() == 1 {
         let s = path.to_string_lossy().into_owned();
-        let label = if is_root_drive(&s) {
-            drive_display_name(path)
-        } else { s };
+        let label = if is_root_drive(&s) { drive_display_name(path) } else { s };
         out.push((label, path.to_path_buf()));
     }
     out
+}
+
+pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    if let Some(out) = special_crumbs(path) { return out; }
+    if let Some(out) = source_crumbs(path) { return out; }
+    filesystem_crumbs(path)
 }
 
 pub fn format_size(bytes: u64) -> String {

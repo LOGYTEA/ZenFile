@@ -50,9 +50,7 @@ pub fn presets() -> Vec<(&'static str, String, i32)> {
     ]
 }
 
-// ---------------------------------------------------------------------------
 // Lossless INI merging and ZenFile-owned rollback snapshots
-// ---------------------------------------------------------------------------
 
 const BACKUP_NAME: &str = "desktop.ini.zenfile-backup";
 const BACKUP_MAGIC: &str = "ZFINIBK1";
@@ -104,70 +102,68 @@ impl IniEncoding {
     }
 }
 
+fn line_end(bytes: &[u8], start: usize, encoding: IniEncoding) -> (usize, bool) {
+    let little_endian = encoding.bom != [0xFE, 0xFF];
+    let mut end = start;
+    if encoding.width == 2 {
+        while end + 1 < bytes.len() {
+            let newline = if little_endian {
+                bytes[end] == b'\n' && bytes[end + 1] == 0
+            } else {
+                bytes[end] == 0 && bytes[end + 1] == b'\n'
+            };
+            if newline { return (end + 2, true); }
+            end += 2;
+        }
+    } else {
+        while end < bytes.len() {
+            if bytes[end] == b'\n' { return (end + 1, true); }
+            end += 1;
+        }
+    }
+    (end, false)
+}
+
+fn body_len(raw: &[u8], has_newline: bool, encoding: IniEncoding) -> usize {
+    if !has_newline { return raw.len(); }
+    let unit = usize::from(encoding.width);
+    let little_endian = encoding.bom != [0xFE, 0xFF];
+    let has_cr = raw.len() >= 2 * unit && {
+        let previous = &raw[raw.len() - 2 * unit..raw.len() - unit];
+        if little_endian {
+            previous == [b'\r', 0]
+        } else {
+            previous == [0, b'\r']
+        }
+    };
+    raw.len() - unit * if has_cr { 2 } else { 1 }
+}
+
+fn decode_line(body: &[u8], encoding: IniEncoding) -> String {
+    if encoding.width != 2 { return String::from_utf8_lossy(body).into_owned(); }
+    let little_endian = encoding.bom != [0xFE, 0xFF];
+    body.chunks_exact(2)
+        .map(|pair| {
+            let unit = if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            };
+            char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')
+        })
+        .collect()
+}
+
 /// Split without decoding untouched lines: legacy ANSI bytes must survive a
 /// merge even when they are not valid UTF-8.
 fn ini_lines(bytes: &[u8], encoding: IniEncoding) -> Vec<(&[u8], String, bool)> {
     let mut lines = Vec::new();
-    let little_endian = encoding.bom != [0xFE, 0xFF];
     let mut start = encoding.bom.len();
     while start < bytes.len() {
-        let mut end = start;
-        let mut has_newline = false;
-        if encoding.width == 2 {
-            while end + 1 < bytes.len() {
-                let newline = if little_endian {
-                    bytes[end] == b'\n' && bytes[end + 1] == 0
-                } else {
-                    bytes[end] == 0 && bytes[end + 1] == b'\n'
-                };
-                if newline {
-                    end += 2;
-                    has_newline = true;
-                    break;
-                }
-                end += 2;
-            }
-        } else {
-            while end < bytes.len() {
-                if bytes[end] == b'\n' {
-                    end += 1;
-                    has_newline = true;
-                    break;
-                }
-                end += 1;
-            }
-        }
+        let (end, has_newline) = line_end(bytes, start, encoding);
         let raw = &bytes[start..end];
-        let body_len = raw.len().saturating_sub(if has_newline {
-            let unit = usize::from(encoding.width);
-            let has_cr = raw.len() >= 2 * unit && {
-                let previous = &raw[raw.len() - 2 * unit..raw.len() - unit];
-                if little_endian {
-                    previous == [b'\r', 0]
-                } else {
-                    previous == [0, b'\r']
-                }
-            };
-            unit * if has_cr { 2 } else { 1 }
-        } else {
-            0
-        });
-        let body = &raw[..body_len];
-        let syntax = if encoding.width == 2 {
-            body.chunks_exact(2)
-                .map(|pair| {
-                    let unit = if little_endian {
-                        u16::from_le_bytes([pair[0], pair[1]])
-                    } else {
-                        u16::from_be_bytes([pair[0], pair[1]])
-                    };
-                    char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')
-                })
-                .collect()
-        } else {
-            String::from_utf8_lossy(body).into_owned()
-        };
-        lines.push((raw, syntax, has_newline));
+        let body = &raw[..body_len(raw, has_newline, encoding)];
+        lines.push((raw, decode_line(body, encoding), has_newline));
         start = end;
     }
     lines
@@ -392,9 +388,7 @@ fn reset_contents(current: &[u8], backup: &Backup) -> ResetContents {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Windows implementation
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 pub fn read(path: &Path) -> IconInfo {

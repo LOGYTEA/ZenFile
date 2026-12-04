@@ -1,3 +1,7 @@
+    macro_rules! bench_print {
+        ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
+    }
+
     /// 扫描出来的树走「落盘 → 读回」之后，子项块与子树大小必须一致：
     /// 载入路径靠 `derive_children` 反推，扫描路径是直接登记的，两条路要等价。
     #[test]
@@ -75,6 +79,17 @@
         "年度报告.xlsx", "build.rs", "logo.png", "草稿.txt",
     ];
 
+    fn collect_sorted_pairs(d: &Db, n: usize, pairs: &mut Vec<(u64, u32)>) {
+        let mut buf: Vec<u64> = Vec::with_capacity(64);
+        for i in 0..n {
+            buf.clear();
+            collect_grams(d, i, GramField::Name, &mut buf);
+            buf.sort_unstable();
+            buf.dedup();
+            for &k in buf.iter() { pairs.push((k, i as u32)); }
+        }
+    }
+
     /// 合成语料：路径形如 `C:\d0123\name`。
     /// 根目录刻意做短，因为 `Db::MAX_PATH_POSTINGS`（12M）以 path_len 之和为
     /// 预算；真实 `C:\Users\...` 长路径在 50 万条时会超预算并把 `search_path`
@@ -123,14 +138,14 @@
         let db = bench_db(BENCH_CORPUS);
         let path_bytes: usize =
             db.items.iter().map(|it| it.path_len as usize).sum();
-        println!("\n=== corpus: {} items / pool {} KiB / name-grams {} keys {} postings \
+        bench_print!("\n=== corpus: {} items / pool {} KiB / name-grams {} keys {} postings \
                  / path_indexed={} ({} keys {} postings, path bytes {} / budget 12000000) \
                  / build {:?} ===",
                  db.items.len(), db.pool.len() / 1024,
                  db.gram_keys.len(), db.gram_post.len(),
                  db.path_indexed, db.path_keys.len(), db.path_post.len(),
                  path_bytes, t0.elapsed());
-        println!("profile: [profile.release] opt-level=z + lto + codegen-units=1, \
+        bench_print!("profile: [profile.release] opt-level=z + lto + codegen-units=1, \
                   reps={} median, limit={}", BENCH_REPS, BENCH_LIMIT);
 
         let mut shapes: Vec<(&str, &str, Config)> = Vec::new();
@@ -143,19 +158,19 @@
         shapes.push(("search_path 'd0123'", "d0123",
                      Config { search_path: true, ..Config::default() }));
 
-        println!("--- rank_in (pure: scan+verify+sort, no locks) ---");
+        bench_print!("--- rank_in (pure: scan+verify+sort, no locks) ---");
         for (label, q, cfg) in &shapes {
             let hits = rank_in(&db, q, BENCH_LIMIT, cfg).len();
             let med = median_micros(BENCH_REPS, || {
                 let ids = rank_in(black_box(&db), black_box(q), BENCH_LIMIT, black_box(cfg));
                 black_box(ids.len());
             });
-            println!("{:<22} median={:>8} us  rows={}", label, med, hits);
+            bench_print!("{:<22} median={:>8} us  rows={}", label, med, hits);
         }
 
         // 端到端：宿主每次击键走的入口（cfg 读取 + 取锁 + 排序 + 序列化）。
         *runtime().db.write().expect("install bench db") = db;
-        println!("--- query_json (end-to-end: cfg, db lock, sort, serialize) ---");
+        bench_print!("--- query_json (end-to-end: cfg, db lock, sort, serialize) ---");
         for (label, q, cfg) in &shapes {
             *runtime().cfg.lock().expect("install bench cfg") = cfg.clone();
             let _warm = query_json(q, BENCH_LIMIT);
@@ -164,12 +179,12 @@
                 let s = query_json(black_box(q), BENCH_LIMIT);
                 black_box(s.len());
             });
-            println!("{:<22} median={:>8} us  json={} B", label, med, bytes);
+            bench_print!("{:<22} median={:>8} us  json={} B", label, med, bytes);
         }
         // 复原全局状态，避免污染同进程其它单测。
         *runtime().cfg.lock().expect("reset cfg") = Config::default();
         *runtime().db.write().expect("reset db") = Db::default();
-        println!("=== total bench wall time {:?} ===\n", t0.elapsed());
+        bench_print!("=== total bench wall time {:?} ===\n", t0.elapsed());
     }
 
     // 扫描 / 建库 / 落盘基准
@@ -212,13 +227,13 @@
         const N: usize = 1_000_000;
         let names = excluded_corpus(N);
         let cfg = Config::default();
-        println!("\n=== excluded(): {} names, exclude list {} entries ===",
+        bench_print!("\n=== excluded(): {} names, exclude list {} entries ===",
                  names.len(), cfg.exclude.len());
         // 语义一致性：新旧实现必须逐条一致，否则下面的数字没有意义。
         let new_hits = names.iter().filter(|n| excluded(n, &cfg)).count();
         let old_hits = names.iter().filter(|n| old_excluded(n, &cfg)).count();
         assert_eq!(new_hits, old_hits, "excluded 新旧实现结果不一致");
-        println!("hits: {new_hits} / {N}");
+        bench_print!("hits: {new_hits} / {N}");
 
         let med_new = median_micros(3, || {
             let mut c = 0usize;
@@ -230,11 +245,11 @@
             for n in &names { if old_excluded(black_box(n), &cfg) { c += 1; } }
             black_box(c);
         });
-        println!("old_excluded (to_ascii_lowercase + contains) median={med_old:>8} us \
+        bench_print!("old_excluded (to_ascii_lowercase + contains) median={med_old:>8} us \
                   ({:.1} ns/name)", med_old as f64 * 1000.0 / N as f64);
-        println!("excluded     (eq_ignore_ascii_case, 0 alloc)  median={med_new:>8} us \
+        bench_print!("excluded     (eq_ignore_ascii_case, 0 alloc)  median={med_new:>8} us \
                   ({:.1} ns/name)", med_new as f64 * 1000.0 / N as f64);
-        println!("speedup x{:.2}", med_old as f64 / med_new.max(1) as f64);
+        bench_print!("speedup x{:.2}", med_old as f64 / med_new.max(1) as f64);
     }
 
     /// `name(i)` / `path(i)` 的取用成本：新的「String 池 + 边界检查」对比
@@ -245,7 +260,7 @@
         use std::hint::black_box;
         let d = bench_items(BENCH_CORPUS);
         let n = d.items.len();
-        println!("\n=== name()/path() access over {n} items ===");
+        bench_print!("\n=== name()/path() access over {n} items ===");
         let checked = median_micros(5, || {
             let mut total = 0usize;
             let bytes = d.pool.as_bytes();
@@ -267,9 +282,9 @@
             for i in 0..n { total += d.name(i).len() + d.path(i).len(); }
             black_box(total);
         });
-        println!("from_utf8 校验（旧）   median={checked:>8} us");
-        println!("String 池边界检查（新） median={boundary:>8} us");
-        println!("speedup x{:.2}", checked as f64 / boundary.max(1) as f64);
+        bench_print!("from_utf8 校验（旧）   median={checked:>8} us");
+        bench_print!("String 池边界检查（新） median={boundary:>8} us");
+        bench_print!("speedup x{:.2}", checked as f64 / boundary.max(1) as f64);
     }
 
     /// `DirEntry::metadata()` / `file_type()` 在 Windows 上的边际成本。
@@ -285,12 +300,12 @@
             .join(format!("zenfile-meta-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         if fs::create_dir_all(&root).is_err() {
-            println!("skip: 无法创建临时目录");
+            bench_print!("skip: 无法创建临时目录");
             return;
         }
         for i in 0..N {
             if let Err(e) = fs::write(root.join(format!("f{i}.txt")), b"x") {
-                println!("skip: 写文件失败 {e}");
+                bench_print!("skip: 写文件失败 {e}");
                 let _ = fs::remove_dir_all(&root);
                 return;
             }
@@ -299,7 +314,7 @@
         for de in fs::read_dir(&root).into_iter().flatten().flatten() {
             black_box(de.path());
         }
-        println!("\n=== DirEntry 元数据成本: {N} 个条目 ===");
+        bench_print!("\n=== DirEntry 元数据成本: {N} 个条目 ===");
         let names_only = median_micros(7, || {
             let mut acc = 0usize;
             for de in fs::read_dir(&root).into_iter().flatten().flatten() {
@@ -334,11 +349,11 @@
             }
             black_box(acc);
         });
-        println!("只用 file_name()          median={names_only:>7} us  ({:.2} us/条)",
+        bench_print!("只用 file_name()          median={names_only:>7} us  ({:.2} us/条)",
                  names_only as f64 / N as f64);
-        println!("+ file_type()             median={with_type:>7} us  ({:+.3} us/条)",
+        bench_print!("+ file_type()             median={with_type:>7} us  ({:+.3} us/条)",
                  (with_type as f64 - names_only as f64) / N as f64);
-        println!("+ metadata()+hidden+mtime median={with_meta:>7} us  ({:+.3} us/条 vs file_type)",
+        bench_print!("+ metadata()+hidden+mtime median={with_meta:>7} us  ({:+.3} us/条 vs file_type)",
                  (with_meta as f64 - with_type as f64) / N as f64);
         let _ = fs::remove_dir_all(&root);
     }
@@ -350,7 +365,7 @@
         use std::hint::black_box;
         let d = bench_items(BENCH_CORPUS);
         let n = d.items.len();
-        println!("\n=== build breakdown: {n} items ===");
+        bench_print!("\n=== build breakdown: {n} items ===");
 
         let fold_only = median_micros(3, || {
             let mut buf: Vec<u64> = Vec::with_capacity(64);
@@ -362,7 +377,7 @@
             }
             black_box(total);
         });
-        println!("1 fold+push          {fold_only:>8} us");
+        bench_print!("1 fold+push          {fold_only:>8} us");
 
         let fold_dedup = median_micros(3, || {
             let mut buf: Vec<u64> = Vec::with_capacity(64);
@@ -376,38 +391,24 @@
             }
             black_box(total);
         });
-        println!("2 + sort/dedup(per)  {fold_dedup:>8} us");
+        bench_print!("2 + sort/dedup(per)  {fold_dedup:>8} us");
 
         let mut pairs_n = 0usize;
         let pairs_push = median_micros(3, || {
-            let mut buf: Vec<u64> = Vec::with_capacity(64);
             let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n * 6);
-            for i in 0..n {
-                buf.clear();
-                collect_grams(&d, i, GramField::Name, &mut buf);
-                buf.sort_unstable();
-                buf.dedup();
-                for &k in buf.iter() { pairs.push((k, i as u32)); }
-            }
+            collect_sorted_pairs(&d, n, &mut pairs);
             pairs_n = pairs.len();
             black_box(pairs.len());
         });
-        println!("3 + push 16B pairs    {pairs_push:>8} us  (pairs {pairs_n})");
+        bench_print!("3 + push 16B pairs    {pairs_push:>8} us  (pairs {pairs_n})");
 
         let pairs_sort = median_micros(3, || {
-            let mut buf: Vec<u64> = Vec::with_capacity(64);
             let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n * 6);
-            for i in 0..n {
-                buf.clear();
-                collect_grams(&d, i, GramField::Name, &mut buf);
-                buf.sort_unstable();
-                buf.dedup();
-                for &k in buf.iter() { pairs.push((k, i as u32)); }
-            }
+            collect_sorted_pairs(&d, n, &mut pairs);
             pairs.sort_unstable_by_key(|a| a.0);
             black_box(pairs.len());
         });
-        println!("4 + global sort 16B   {pairs_sort:>8} us");
+        bench_print!("4 + global sort 16B   {pairs_sort:>8} us");
 
         let map_count = median_micros(3, || {
             let mut buf: Vec<u64> = Vec::with_capacity(64);
@@ -424,7 +425,7 @@
             }
             black_box(map.len());
         });
-        println!("5 count via HashMap   {map_count:>8} us (含 1~2)");
+        bench_print!("5 count via HashMap   {map_count:>8} us (含 1~2)");
 
         let map_siphash = median_micros(3, || {
             let mut buf: Vec<u64> = Vec::with_capacity(64);
@@ -440,9 +441,9 @@
             }
             black_box(map.len());
         });
-        println!("6 同一个计数, SipHash {map_siphash:>8} us");
+        bench_print!("6 同一个计数, SipHash {map_siphash:>8} us");
 
-        println!("(build_grams 全量见 perf_build_grams_synthetic_corpus)");
+        bench_print!("(build_grams 全量见 perf_build_grams_synthetic_corpus)");
     }
 
     /// 建倒排的时间 + 常驻内存（语料 50 万条，与 perf_rank_synthetic_corpus 同源）。
@@ -450,7 +451,7 @@
     #[ignore]
     fn perf_build_grams_synthetic_corpus() {
         use std::hint::black_box;
-        println!("\n=== build_grams / build_path_grams: {} items ===", BENCH_CORPUS);
+        bench_print!("\n=== build_grams / build_path_grams: {} items ===", BENCH_CORPUS);
         let mut g: Vec<u128> = Vec::new();
         let mut p: Vec<u128> = Vec::new();
         let mut layout = (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -468,11 +469,11 @@
         }
         g.sort_unstable();
         p.sort_unstable();
-        println!("build_grams      median={:>9} us  keys={} postings={}",
+        bench_print!("build_grams      median={:>9} us  keys={} postings={}",
                  g[1], layout.0, layout.1);
-        println!("build_path_grams median={:>9} us  keys={} postings={}",
+        bench_print!("build_path_grams median={:>9} us  keys={} postings={}",
                  p[1], layout.2, layout.3);
-        println!("pool={} KiB  (常驻 CSR: name {:.1} MiB, path {:.1} MiB)",
+        bench_print!("pool={} KiB  (常驻 CSR: name {:.1} MiB, path {:.1} MiB)",
                  layout.4 / 1024,
                  (layout.1 * 4) as f64 / 1048576.0,
                  (layout.3 * 4) as f64 / 1048576.0);
@@ -485,7 +486,7 @@
     fn perf_build_peak_memory() {
         use std::hint::black_box;
         let t0 = Instant::now();
-        let mark = |label: &str| println!("STAGE {label} t={} ms", t0.elapsed().as_millis());
+        let mark = |label: &str| bench_print!("STAGE {label} t={} ms", t0.elapsed().as_millis());
         mark("start");
         let mut d = bench_items(BENCH_CORPUS);
         mark(&format!("items-ready items={} pool_kib={}", d.items.len(), d.pool.len() / 1024));
@@ -515,7 +516,7 @@
             let path = format!("C:\\d{:04}\\{}", i % 1000, name);
             corpus.push((name, path));
         }
-        println!("\n=== push_item x{} under reserve strategies ===", BENCH_CORPUS);
+        bench_print!("\n=== push_item x{} under reserve strategies ===", BENCH_CORPUS);
         // (label, items.reserve, pool.reserve per item)
         let plans: [(&str, usize, usize); 4] = [
             ("legacy guess=16384", 16_384, 110),
@@ -533,7 +534,7 @@
                 }
                 black_box(d.items.len());
             });
-            println!("{label:<22} median={med:>8} us");
+            bench_print!("{label:<22} median={med:>8} us");
         }
     }
 
@@ -548,7 +549,7 @@
         let tmp = std::env::temp_dir()
             .join(format!("zenfile-index-bench-{}.bin", std::process::id()));
         let _ = fs::remove_file(&tmp);
-        println!("\n=== save/load: {} items / pool {} KiB ===",
+        bench_print!("\n=== save/load: {} items / pool {} KiB ===",
                  db.items.len(), db.pool.len() / 1024);
         let mut sv: Vec<u128> = Vec::new();
         let mut ld: Vec<u128> = Vec::new();
@@ -580,11 +581,11 @@
         sv.sort_unstable();
         ld.sort_unstable();
         let mib = bytes as f64 / 1048576.0;
-        println!("snapshot {} KiB ({:.1} MiB)", bytes / 1024, mib);
-        println!("save median={:>9} us  ({:.0} MiB/s)",
+        bench_print!("snapshot {} KiB ({:.1} MiB)", bytes / 1024, mib);
+        bench_print!("save median={:>9} us  ({:.0} MiB/s)",
                  sv[1], mib / (sv[1] as f64 / 1_000_000.0));
         // load 含 build_grams（生产路径如此）。
-        println!("load median={:>9} us  ({:.0} MiB/s)",
+        bench_print!("load median={:>9} us  ({:.0} MiB/s)",
                  ld[1], mib / (ld[1] as f64 / 1_000_000.0));
     }
 
@@ -599,7 +600,7 @@
             black_box(status_json());
         }
         let e = t.elapsed();
-        println!("\n=== status_json x1000: {:?} 中位单次 {:?} ===",
+        bench_print!("\n=== status_json x1000: {:?} 中位单次 {:?} ===",
                  e, e / 1000);
     }
 
@@ -769,7 +770,7 @@
     //      就永久卡死。
     // 所以下面的压测同时断言「不阻塞」与「不死锁（看门狗）」。
 
-    /// 压测语料：`n` 条文件，路径形如 `C:\stress\dirXXXX\报告_00001.txt`。
+    /// 压测语料：`n` 条文件，路径形如 `stress/dirXXXX/报告_00001.txt`。
     fn stress_db(n: usize) -> Db {
         let mut d = Db::default();
         d.items.reserve(n);
@@ -783,6 +784,150 @@
         d.built_ms = 1;
         d.build_grams();
         d
+    }
+
+    fn ui_poll_loop(
+        rt: &'static Runtime,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        step: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hb: std::sync::mpsc::Sender<u8>,
+        done: std::sync::mpsc::Sender<u8>,
+        pause_ms: u64,
+    ) {
+        use std::sync::atomic::Ordering;
+        while !stop.load(Ordering::Relaxed) {
+            step.store(1, Ordering::Relaxed);
+            let js = status_json_with(rt);
+            assert!(js.starts_with("{\"state\":"), "status 坏 JSON: {js}");
+            let _ = hb.send(0);
+            step.store(2, Ordering::Relaxed);
+            let js = dir_stats_json_with(rt, "stress/dir0000");
+            assert!(js.starts_with("{\"state\":"), "dir_stats 坏 JSON: {js}");
+            let _ = hb.send(0);
+            if pause_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            }
+        }
+        let _ = done.send(0);
+    }
+
+    fn spawn_ui_poll(
+        rt: &'static Runtime,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        step: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hb: &std::sync::mpsc::Sender<u8>,
+        done: &std::sync::mpsc::Sender<u8>,
+        pause_ms: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let (hb, done) = (hb.clone(), done.clone());
+        let (stop, step) = (std::sync::Arc::clone(stop), std::sync::Arc::clone(step));
+        std::thread::spawn(move || ui_poll_loop(rt, &stop, &step, hb, done, pause_ms))
+    }
+
+    fn spawn_query_thread(
+        rt: &'static Runtime,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        step: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hb: &std::sync::mpsc::Sender<u8>,
+        done: &std::sync::mpsc::Sender<u8>,
+    ) -> std::thread::JoinHandle<()> {
+        let (hb, done) = (hb.clone(), done.clone());
+        let (stop, step) = (std::sync::Arc::clone(stop), std::sync::Arc::clone(step));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                step.store(3, Ordering::Relaxed);
+                let js = query_json_with(rt, "报告_0000", 50);
+                assert!(js.starts_with('['), "query 坏 JSON: {js}");
+                let _ = hb.send(1);
+            }
+            let _ = done.send(1);
+        })
+    }
+
+    fn spawn_scan_thread(
+        rt: &'static Runtime,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        step: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hb: &std::sync::mpsc::Sender<u8>,
+        done: &std::sync::mpsc::Sender<u8>,
+        cfg: Config,
+        snap: PathBuf,
+    ) -> std::thread::JoinHandle<()> {
+        let (hb, done) = (hb.clone(), done.clone());
+        let (stop, step) = (std::sync::Arc::clone(stop), std::sync::Arc::clone(step));
+        std::thread::spawn(move || {
+            let write = |p: &std::path::Path, db: &Db| save_to(p, db);
+            let plan = test_plan(&snap, &write);
+            while !stop.load(Ordering::Relaxed) {
+                let gen = rt.clear_gen.load(Ordering::SeqCst);
+                step.store(4, Ordering::Relaxed);
+                let res = do_scan(&cfg, rt);
+                let _ = hb.send(2);
+                step.store(5, Ordering::Relaxed);
+                let _ = finish_scan(rt, res, gen, &plan);
+                let _ = hb.send(2);
+            }
+            let _ = done.send(2);
+        })
+    }
+
+    fn spawn_roots_scan_thread(
+        rt: &'static Runtime,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        step: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hb: &std::sync::mpsc::Sender<u8>,
+        done: &std::sync::mpsc::Sender<u8>,
+        roots: Vec<PathBuf>,
+        snap: PathBuf,
+    ) -> std::thread::JoinHandle<()> {
+        let (hb, done) = (hb.clone(), done.clone());
+        let (stop, step) = (std::sync::Arc::clone(stop), std::sync::Arc::clone(step));
+        std::thread::spawn(move || {
+            let write = |p: &std::path::Path, db: &Db| save_to(p, db);
+            let plan = test_plan(&snap, &write);
+            while !stop.load(Ordering::Relaxed) {
+                let cfg = Config { roots: roots.clone(), max_depth: 2, ..Config::default() };
+                step.store(3, Ordering::Relaxed);
+                let gen = rt.clear_gen.load(Ordering::SeqCst);
+                let res = do_scan(&cfg, rt);
+                step.store(4, Ordering::Relaxed);
+                let _ = finish_scan(rt, res, gen, &plan);
+                step.store(5, Ordering::Relaxed);
+                if hb.send(1).is_err() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _ = done.send(1);
+        })
+    }
+
+    fn run_status_stress_rounds(
+        rt: &'static Runtime,
+        snap: &std::path::Path,
+        hb_rx: &std::sync::mpsc::Receiver<u8>,
+        deadline: Instant,
+        steps: [&std::sync::atomic::AtomicUsize; 3],
+        names: [&str; 3],
+    ) -> usize {
+        let write = |p: &std::path::Path, db: &Db| save_to(p, db);
+        let plan = test_plan(snap, &write);
+        let mut rounds = 0usize;
+        for _ in 0..6 {
+            let gen = rt.clear_gen.load(Ordering::SeqCst);
+            let committed = finish_scan(rt, Ok(stress_db(2_000)), gen, &plan);
+            let _ = committed;
+            watchdog_wait(hb_rx, 3, deadline, steps, names);
+            let n = load_with(rt, snap, &load_from);
+            assert!(n >= -1, "load 只能返回条目数或 -1，得到 {n}");
+            watchdog_wait(hb_rx, 3, deadline, steps, names);
+            clear_with(rt, snap);
+            assert!(!snap.exists(), "清空后快照必须不存在");
+            watchdog_wait(hb_rx, 3, deadline, steps, names);
+            let n = load_with(rt, snap, &load_from);
+            assert_eq!(n, -1, "快照已被删，载入必须失败");
+            watchdog_wait(hb_rx, 3, deadline, steps, names);
+            rounds += 1;
+        }
+        rounds
     }
 
     /// 测试用 `SnapPlan`：正式路径 = `snap`，临时文件 = `snap.tmp`。
@@ -861,7 +1006,7 @@
                     if js.contains("\"state\":\"busy\"") { busy += 1; }
 
                     let t = Instant::now();
-                    let js = dir_stats_json_with(&rt, "C:\\stress\\dir0000");
+                    let js = dir_stats_json_with(&rt, "stress/dir0000");
                     worst_dir = worst_dir.max(t.elapsed());
                     if js.contains("\"state\":\"busy\"") { busy += 1; }
 
@@ -1002,89 +1147,13 @@
         let deadline = Instant::now() + WATCHDOG;
 
         // A：UI 线程的两个轮询入口。
-        let a = {
-            let (hb, done) = (hb.clone(), done.clone());
-            let (stop, step) = (Arc::clone(&stop), Arc::clone(&step_a));
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    step.store(1, Ordering::Relaxed);
-                    let js = status_json_with(rt);
-                    assert!(js.starts_with("{\"state\":"), "status 坏 JSON: {js}");
-                    let _ = hb.send(0);
-                    step.store(2, Ordering::Relaxed);
-                    let js = dir_stats_json_with(rt, "C:\\stress\\dir0000");
-                    assert!(js.starts_with("{\"state\":"), "dir_stats 坏 JSON: {js}");
-                    let _ = hb.send(0);
-                }
-                let _ = done.send(0);
-            })
-        };
-        // B：搜索框击键（查询线程）。
-        let b = {
-            let (hb, done) = (hb.clone(), done.clone());
-            let (stop, step) = (Arc::clone(&stop), Arc::clone(&step_b));
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    step.store(3, Ordering::Relaxed);
-                    let js = query_json_with(rt, "报告_0000", 50);
-                    assert!(js.starts_with('['), "query 坏 JSON: {js}");
-                    let _ = hb.send(1);
-                }
-                let _ = done.send(1);
-            })
-        };
-        // C：真实扫描 + 收尾（与真机扫描线程同一条代码路径）。
-        let c = {
-            let (hb, done) = (hb.clone(), done.clone());
-            let (stop, step) = (Arc::clone(&stop), Arc::clone(&step_c));
-            let snap = snap.clone();
-            std::thread::spawn(move || {
-                let write = |p: &std::path::Path, db: &Db| save_to(p, db);
-                let plan = test_plan(&snap, &write);
-                while !stop.load(Ordering::Relaxed) {
-                    let gen = rt.clear_gen.load(Ordering::SeqCst);
-                    step.store(4, Ordering::Relaxed);
-                    let res = do_scan(&cfg, rt);
-                    let _ = hb.send(2);
-                    step.store(5, Ordering::Relaxed);
-                    // 主线程随时可能刚清空过：世代不符时这里必须整体丢弃。
-                    let _ = finish_scan(rt, res, gen, &plan);
-                    let _ = hb.send(2);
-                }
-                let _ = done.send(2);
-            })
-        };
+        let a = spawn_ui_poll(rt, &stop, &step_a, &hb, &done, 0);
+        let b = spawn_query_thread(rt, &stop, &step_b, &hb, &done);
+        let c = spawn_scan_thread(rt, &stop, &step_c, &hb, &done, cfg, snap.clone());
 
         let names = ["线程A/UI轮询", "线程B/查询", "线程C/扫描"];
         let steps = [&*step_a, &*step_b, &*step_c];
-        let write = |p: &std::path::Path, db: &Db| save_to(p, db);
-        let plan = test_plan(&snap, &write);
-        let mut rounds = 0usize;
-        // 6 轮 × 4 个阶段 = 24 次交错；实测（8 核独占 / 单核满载）耗时
-        // 0.4–2.5 s，离 10 s 看门狗有充足余量，不会被机器负载误伤。
-        for _ in 0..6 {
-            // ① 扫描结果提交（可能被并发清空作废）
-            let gen = rt.clear_gen.load(Ordering::SeqCst);
-            let committed = finish_scan(rt, Ok(stress_db(2_000)), gen, &plan);
-            let _ = committed; // 结果取决于交错，两种都必须能收敛
-            watchdog_wait(&hb_rx, 3, deadline, steps, names);
-
-            // ② 载入快照（提交成功时能读到，失败时返回 -1）
-            let n = load_with(rt, &snap, &load_from);
-            assert!(n >= -1, "load 只能返回条目数或 -1，得到 {n}");
-            watchdog_wait(&hb_rx, 3, deadline, steps, names);
-
-            // ③ 清空（真机里就是点「清空索引」）；扫描线程可能正在收尾
-            clear_with(rt, &snap);
-            assert!(!snap.exists(), "清空后快照必须不存在");
-            watchdog_wait(&hb_rx, 3, deadline, steps, names);
-
-            // ④ 清空后立刻再载入（必须拿不到）
-            let n = load_with(rt, &snap, &load_from);
-            assert_eq!(n, -1, "快照已被删，载入必须失败");
-            watchdog_wait(&hb_rx, 3, deadline, steps, names);
-            rounds += 1;
-        }
+        let rounds = run_status_stress_rounds(rt, &snap, &hb_rx, deadline, steps, names);
         assert_eq!(rounds, 6);
 
         stop.store(true, Ordering::Relaxed);
@@ -1134,49 +1203,11 @@
 
         // UI 线程：`status_json`（真机 500 ms）+ `dir_stats_json`（700 ms）。
         // 这里压到 5 ms 一次，把交错密度放大两个数量级。
-        let ui_t = {
-            let (hb, done) = (hb.clone(), done.clone());
-            let (stop, step) = (Arc::clone(&stop), Arc::clone(&step_ui));
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    step.store(1, Ordering::Relaxed);
-                    let js = status_json_with(rt);
-                    assert!(js.starts_with("{\"state\":"), "status 坏 JSON: {js}");
-                    let _ = hb.send(0);
-                    step.store(2, Ordering::Relaxed);
-                    let js = dir_stats_json_with(rt, "C:\\stress\\dir0000");
-                    assert!(js.starts_with("{\"state\":"), "dir_stats 坏 JSON: {js}");
-                    let _ = hb.send(0);
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                let _ = done.send(0);
-            })
-        };
+        let ui_t = spawn_ui_poll(rt, &stop, &step_ui, &hb, &done, 5);
         // 扫描线程：`rebuild()` 起的那条（`do_scan` + `finish_scan`）。
-        let scan_t = {
-            let (hb, done) = (hb.clone(), done.clone());
-            let (stop, step) = (Arc::clone(&stop), Arc::clone(&step_scan));
-            let roots = vec![tree_a.clone(), tree_b.clone()];
-            // 并发扫描用自己的临时快照，避免与主线程的 `snap` 抢同一个文件名。
-            let snap_scan = snap.with_extension("scan.bin");
-            std::thread::spawn(move || {
-                let write = |p: &std::path::Path, db: &Db| save_to(p, db);
-                let plan = test_plan(&snap_scan, &write);
-                while !stop.load(Ordering::Relaxed) {
-                    let cfg = Config {
-                        roots: roots.clone(), max_depth: 2, ..Config::default() };
-                    step.store(3, Ordering::Relaxed);
-                    let gen = rt.clear_gen.load(Ordering::SeqCst);
-                    let res = do_scan(&cfg, rt);
-                    step.store(4, Ordering::Relaxed);
-                    let _ = finish_scan(rt, res, gen, &plan);
-                    step.store(5, Ordering::Relaxed);
-                    if hb.send(1).is_err() { break; }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                let _ = done.send(1);
-            })
-        };
+        let scan_t = spawn_roots_scan_thread(
+            rt, &stop, &step_scan, &hb, &done,
+            vec![tree_a.clone(), tree_b.clone()], snap.with_extension("scan.bin"));
 
         let steps = [&*step_ui, &*step_scan, &*step_main];
         let names = ["UI轮询", "并发扫描", "主线程 roots→rebuild→clear"];

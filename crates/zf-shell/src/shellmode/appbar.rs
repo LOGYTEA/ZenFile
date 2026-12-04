@@ -20,11 +20,15 @@
 //! 降级：注册失败（Shell 不可用、远程会话等）时不影响任务栏本身——它仍然
 //! 是置顶浮层，只是最大化窗口会盖住它。设置页需要如实标注这一点。
 
-/// AppBar 在屏幕的哪条边。
+/// AppBar 在屏幕的哪条边。四条边都要支持：`bar_rect_for` 按边算矩形，
+/// 当前只注册 Bottom，其余三条由单元测试覆盖。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
+    #[cfg_attr(not(test), allow(dead_code))]
     Left,
+    #[cfg_attr(not(test), allow(dead_code))]
     Top,
+    #[cfg_attr(not(test), allow(dead_code))]
     Right,
     Bottom,
 }
@@ -62,6 +66,7 @@ impl BarRect {
         self.bottom - self.top
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn is_valid(&self) -> bool {
         self.right > self.left && self.bottom > self.top
     }
@@ -189,11 +194,6 @@ impl AppBar {
     /// 任务栏厚度或显示器变化时重新定位。
     pub fn reposition(&mut self, thickness: i32, monitor: BarRect) -> Option<BarRect> {
         self.set_pos(thickness, monitor)
-    }
-
-    /// 当前是否处于已注册状态。
-    pub fn is_registered(&self) -> bool {
-        self.registered
     }
 
     fn uninstall(&mut self) {

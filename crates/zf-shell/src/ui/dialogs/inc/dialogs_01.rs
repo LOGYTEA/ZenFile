@@ -75,8 +75,8 @@ fn dbutton_danger(
 ) -> bool {
     let t = d.theme;
     let resp = ui.interact(r, did(ns, key), Sense::click());
-    let hov = anim::fade(d.ctx, (ns, "dbg-hov", key), resp.hovered(), anim::HOVER);
-    let press = anim::pressed_scale(d.ctx, (ns, "dbg-prs", key), resp.is_pointer_button_down_on());
+    let hov = anim::fade(d.ctx, (ns, "hover", key), resp.hovered(), anim::HOVER);
+    let press = anim::pressed_scale(d.ctx, (ns, "press", key), resp.is_pointer_button_down_on());
     let rr = anim::scale(r, press);
     p.rect_filled(rr, CornerRadius::same(6),
                   anim::mix(anim::dim(t.danger, 0.10), t.control_hover, hov * 0.6));
@@ -385,9 +385,7 @@ fn show_dialog(
     )
 }
 
-// ---------------------------------------------------------------------------
 // Rename-failure feedback: an independent, fixed-size OS viewport
-// ---------------------------------------------------------------------------
 
 const RF_PAD: f32 = 20.0;
 const RF_TITLE_H: f32 = 40.0;
@@ -508,9 +506,7 @@ fn draw_rename_failure_content(
     actions
 }
 
-// ---------------------------------------------------------------------------
 // Properties
-// ---------------------------------------------------------------------------
 
 const PROP_TABS: [&str; 4] = ["常规", "共享", "安全", "个性化"];
 const PROP_TAB_ICONS: [MonoIcon; 4] =
@@ -1501,7 +1497,5 @@ fn draw_hash_verify(
     actions
 }
 
-// ---------------------------------------------------------------------------
 // 格式化 / 磁盘清理 cards (drives only)
-// ---------------------------------------------------------------------------
 

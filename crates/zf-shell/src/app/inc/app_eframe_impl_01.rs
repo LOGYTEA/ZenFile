@@ -1,18 +1,8 @@
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // 独立菜单窗/子菜单窗的圆角走「借背景」：窗口隐藏帧把
-        // 背后的真实桌面抓成贴图，显示时铺满整窗，卡片自绘细弧叠上去 ——
-        // 所以清屏色在那些窗口里只会出现在「贴图与卡片都没盖到」的角落，
-        // 这里统一给不透明底色兜底。清屏色留全透明没用：`clear_color` 拿不到
-        // 当前 viewport（eframe 在 `update` 之前调用它），而且 Win10 的 glow
-        // 交换链本就按不透明窗合成（实测 `with_transparent` + alpha=0 仍黑）。
-        // 默认**永远不透明**：Win10 的 glow 交换链没有逐像素 alpha，
-        // `with_transparent` 会被 DWM 合成成纯黑（用户实测主界面全黑）。
-        // 窗口/菜单模糊都走「自研」：窗口底是真实壁纸的模糊切片，菜单底
-        // 回读主窗口自己的画面，两者都不需要透明清屏。只有用户显式选择
-        // 「系统 DWM」且它真的启用成功时才透明——那是唯一能透出 DWM 背板
-        // 的场景，失败即回退不透明（自研菜单回读要求不透明，否则回读到
-        // 的是黑）。
+        // 透明清屏仅在「系统 DWM」背板启用成功时使用：Win10 的 glow 交换链
+        // 无逐像素 alpha，`with_transparent` 会被 DWM 合成为黑色，其余场景
+        // 一律回退不透明底色。
         let on = self.cfg.menu_backdrop == 0
             && self.sys_backdrop_ok
             && self.sys_backdrop.map(|s| s.0)
@@ -108,10 +98,7 @@ impl eframe::App for App {
         // 可用性才会跟着另一个窗口的 Ctrl+C 更新。
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.window_focused {
-            if let Some((paths, cut)) = crate::native_drag::read_file_clipboard() {
-                self.clipboard.paths = paths;
-                self.clipboard.cut = cut;
-            }
+            self.sync_system_clipboard();
         }
         self.window_focused = focused;
         // A command may only hand off a hot window after its first transparent
@@ -274,7 +261,11 @@ impl eframe::App for App {
                 let leaf = self.active_leaf;
                 self.apply_one(ctx, Action::NewTab { leaf, path: Some(path) });
             }
-            if ipc_collect_commands(std::process::id()).iter().any(|c| c == "settings") {
+            if let Some(cmd) = ipc_collect_commands(std::process::id()).into_iter()
+                .find(|c| c == "settings" || c.starts_with("settings:")) {
+                // 命令可带分区：settings:taskbar 直接落到任务栏分组。
+                #[cfg(all(windows, feature = "shell"))]
+                if cmd.ends_with(":taskbar") { self.settings_section = crate::ui::SEC_SHELL; }
                 self.apply_one(ctx, Action::OpenSettings);
             }
         }
@@ -545,9 +536,9 @@ impl eframe::App for App {
             }
         }
         let dark = self.theme.dark;
-        // 系统 DWM 背板只在用户显式选「系统 DWM」时才尝试：Win10 的 glow
-        // 交换链没有逐像素 alpha，`with_transparent` 会被 DWM 合成成纯黑
-        // （用户实测主界面全黑）。默认走自研的「抓屏 + 模糊」实时路径。
+        // 系统 DWM 背板仅在配置选择「系统 DWM」时尝试：Win10 的 glow 交换链
+        // 无逐像素 alpha，`with_transparent` 会被 DWM 合成为黑色，默认走
+        // 自研的「抓屏 + 模糊」实时路径。
         let want = if self.cfg.menu_backdrop == 1
             || backdrop_conf.window == Material::None {
             crate::sysbackdrop::Kind::None
@@ -858,7 +849,6 @@ impl eframe::App for App {
                 fallback_split_target: None,
                 plugins: &self.plugin_registry,
                 ai: &mut self.ai,
-                hwnd: self.hwnd,
                 archive_status: self.archive_status.clone(),
                 marquee_active: false,
                 focus_search: self.focus_search,

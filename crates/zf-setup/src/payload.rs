@@ -100,7 +100,6 @@ const CORE: Component = Component {
 
 /// 插件宿主与系统集成的载体。mini 版不随包发 zenfile_plugins.dll，因此
 /// 这个组件在精简版里不存在（下拉列表里也不会出现）。
-#[cfg_attr(feature = "mini", allow(dead_code))]
 const PLUGINS: Component = Component {
     key: "plugins",
     name: "插件与系统集成套件",

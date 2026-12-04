@@ -142,6 +142,53 @@ fn run_copy_task(p: &Arc<Progress>, task: &CopyTask, abort: &AtomicBool) -> Resu
     Ok(())
 }
 
+/// 统计整棵源树的字节总量。`DirEntry::metadata` 在 Windows 上取自枚举缓存，
+/// 不额外发系统调用，因此这次遍历几乎不花钱。
+fn count_tree(p: &Arc<Progress>, root: &Path) -> Result<(), String> {
+    const FLUSH: u64 = 64 * 1024 * 1024;
+    let mut pending = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        control(p)?;
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
+        for de in rd.flatten() {
+            match de.file_type() {
+                Ok(ft) if ft.is_dir() => { stack.push(de.path()); continue; }
+                Ok(ft) if ft.is_file() => {}
+                _ => continue,
+            }
+            if let Ok(md) = de.metadata() { pending = pending.saturating_add(md.len()); }
+            if pending >= FLUSH {
+                p.total_live.fetch_add(pending, Ordering::Relaxed);
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 { p.total_live.fetch_add(pending, Ordering::Relaxed); }
+    Ok(())
+}
+
+/// 建分母：只有真正要复制的源才计数。同卷移动由 rename 短路，多遍历一棵
+/// 大树会让本该 O(1) 的移动退化，所以跳过。
+fn count_sources(p: &Arc<Progress>, sources: &[PathBuf], dest: &Path,
+                 is_move: bool) -> Result<(), String> {
+    for src in sources {
+        control(p)?;
+        if is_move && same_volume(src, dest) { continue; }
+        let Ok(md) = std::fs::metadata(src) else { continue; };
+        if md.is_dir() { count_tree(p, src)?; }
+        else { p.total_live.fetch_add(md.len(), Ordering::Relaxed); }
+    }
+    Ok(())
+}
+
+/// 跳过项要从分母里扣掉，否则带跳过的任务永远到不了 100%。
+fn discount_total(p: &Progress, bytes: u64) {
+    if bytes == 0 { return; }
+    let _ = p.total_live.try_update(Ordering::Relaxed, Ordering::Relaxed,
+                                    |v| Some(v.saturating_sub(bytes)));
+}
+
 /// Iterative bounded walk + bounded parallel copy. The producer (this thread)
 /// serialises path allocation and directory creation, so two workers can never
 /// race for the same destination name; workers only touch disjoint files.
@@ -158,6 +205,10 @@ fn copy_or_move(p: &Arc<Progress>, sources: &[PathBuf], dest: Option<&Path>, is_
                     .unwrap_or_else(|| src.to_string_lossy().into_owned())));
         }
     }
+    // 先把真正要复制的树数清，分母一次到位。生产者受有界队列背压，边数边拷
+    // 时分母永远只比 done 大几 MB，比例被钳在 99%，大量文件的进度就此不动。
+    count_sources(p, sources, dest, is_move)?;
+    p.counting.store(false, Ordering::Relaxed);
     // Single file: no worker thread and no queue. For a 1 KiB file a thread
     // spawn plus a channel hop would be a large fraction of the whole copy.
     if sources.len() == 1 {
@@ -168,9 +219,9 @@ fn copy_or_move(p: &Arc<Progress>, sources: &[PathBuf], dest: Option<&Path>, is_
                 let Some(to) = resolve_top(&sources[0], dest, conflict, is_move,
                                            &mut used, p) else { return Ok(()); };
                 let size = md.len();
-                p.total_live.fetch_add(size, Ordering::Relaxed);
-                p.counting.store(false, Ordering::Relaxed);
+                // 同卷移动走 rename 短路，不计入统计，命中时分子分母同时补齐。
                 if is_move && loader::core_rename(&sources[0], &to).is_ok() {
+                    p.total_live.fetch_add(size, Ordering::Relaxed);
                     p.done.fetch_add(size, Ordering::Relaxed);
                     p.files_done.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
@@ -298,6 +349,7 @@ fn produce_tasks(
                         continue;
                     }
                     let mut to = to;
+                    let size = de.metadata().map(|m| m.len()).unwrap_or(0);
                     // 冲突检测只需针对「目标目录已存在」的层级：ensure_dir
                     // 刚新建的目录（made 含 target）里不可能有同名项，直接
                     // 跳过 exists() 探测。
@@ -307,6 +359,7 @@ fn produce_tasks(
                             ConflictPolicy::Skip => {
                                 p.skipped.fetch_add(1, Ordering::Relaxed);
                                 p.files_done.fetch_add(1, Ordering::Relaxed);
+                                discount_total(p, size);
                                 continue;
                             }
                             ConflictPolicy::KeepBoth => {
@@ -319,8 +372,6 @@ fn produce_tasks(
                             }
                         }
                     }
-                    let size = de.metadata().map(|m| m.len()).unwrap_or(0);
-                    p.total_live.fetch_add(size, Ordering::Relaxed);
                     let task = CopyTask { from: path, to, move_after: is_move };
                     auto_probe(p, size, &task.from, &task.to);
                     if !dispatch(senders, task) { return Ok(()); }
@@ -333,10 +384,13 @@ fn produce_tasks(
                 moved_trees.push(src.clone());
             }
         } else {
-            let Some(to) = resolve_top(src, dest, conflict, is_move, &mut used, p) else { continue };
-            p.total_live.fetch_add(size, Ordering::Relaxed);
+            let Some(to) = resolve_top(src, dest, conflict, is_move, &mut used, p) else {
+                discount_total(p, size);
+                continue;
+            };
             // Same-volume rename: no bytes are read at all.
             if is_move && loader::core_rename(src, &to).is_ok() {
+                p.total_live.fetch_add(size, Ordering::Relaxed);
                 p.done.fetch_add(size, Ordering::Relaxed);
                 p.files_done.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1363,6 +1417,26 @@ mod tests {
         })
     }
 
+    /// 造一棵 `dirs` 个目录、每目录 `per_dir` 个 `size` 字节文件的源树。
+    fn make_tree(root: &Path, dirs: usize, per_dir: usize, size: u64) -> (usize, u64) {
+        use std::io::Write;
+        let buf = vec![0x5Au8; 1024];
+        for d in 0..dirs {
+            let dir = root.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..per_dir {
+                let mut f = std::fs::File::create(dir.join(format!("f{i:03}.bin"))).unwrap();
+                let mut left = size;
+                while left > 0 {
+                    let n = (left as usize).min(buf.len());
+                    f.write_all(&buf[..n]).unwrap();
+                    left -= n as u64;
+                }
+            }
+        }
+        (dirs * per_dir, dirs as u64 * per_dir as u64 * size)
+    }
+
     #[cfg(windows)]
     fn make_bench_files(dir: &Path, count: usize, size: u64) -> Vec<PathBuf> {
         use std::io::Write;
@@ -1419,7 +1493,7 @@ mod tests {
                 let t = Instant::now();
                 let r = copy_or_move(&p, &src, Some(&dst), false,
                                      ConflictPolicy::Replace, fsize);
-                let e = t.elapsed();
+                let _e = t.elapsed();
                 let copied = std::fs::read_dir(&dst).map(|it| it.count()).unwrap_or(0);
                 std::fs::remove_dir_all(&dst).ok();
                 assert!(r.is_ok(), "{sname}/{plabel} failed: {r:?}");
@@ -1452,7 +1526,7 @@ mod tests {
             let _ = std::fs::remove_file(dst);
             let t = Instant::now();
             let r = f();
-            let e = t.elapsed();
+            let _e = t.elapsed();
             let ok = r.is_ok();
             let removed = std::fs::remove_file(dst).is_ok();
             assert!(ok, "{name} failed: {r:?}");
@@ -1496,6 +1570,7 @@ mod tests {
             let elapsed = t.elapsed();
             let effective = *p.effective_policy.lock().unwrap();
             let removed = std::fs::remove_file(dst).is_ok();
+            let _ = (elapsed, effective);
             assert!(r.is_ok(), "{name} failed: {r:?}");
             assert!(removed, "{name} left a copy behind");
         }
@@ -1504,6 +1579,102 @@ mod tests {
             .join("ZenFile").join("op_bench.json");
         let txt = std::fs::read_to_string(&bench).expect("bench file must exist");
         assert!(txt.contains("same_aligned"), "auto bench must record wall-clock timings");
+    }
+
+    /// 建分母必须发生在复制之前：生产者受有界队列背压，边数边拷时分母只比
+    /// `done` 大几 MB，比例被钳在 99%，大量文件的进度就此凝固。
+    #[cfg(windows)]
+    #[test]
+    fn many_file_copy_knows_the_whole_total_before_dispatching() {
+        let root = std::env::temp_dir().join(format!("zf-manyfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let (files, expected) = make_tree(&src, 8, 250, 4096);
+        assert_eq!(files, 2000);
+
+        let mut q = OpQueue::new();
+        q.submit(OpKind::Copy, vec![src], Some(dst));
+        q.tick();
+        let p = q.active[0].clone();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while p.counting.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(p.effective_total(), expected,
+                   "分母必须一次到位，不能随背压慢慢长");
+        assert!(p.files_done.load(Ordering::Relaxed) < files,
+                "统计必须发生在任何文件复制之前");
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !p.finished.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.finished.load(Ordering::Relaxed), "批量复制未结束");
+        assert_eq!(p.files_done.load(Ordering::Relaxed), files);
+        assert_eq!(p.done.load(Ordering::Relaxed), expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn count_tree_sums_every_nested_file() {
+        let root = std::env::temp_dir().join(format!("zf-counttree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (files, expected) = make_tree(&root.join("src"), 3, 4, 1024);
+        assert_eq!(files, 12);
+        let p = progress(1, 0);
+        p.counting.store(true, Ordering::Relaxed);
+        assert!(count_tree(&p, &root.join("src")).is_ok());
+        assert_eq!(p.total_live.load(Ordering::Relaxed), expected);
+        assert_eq!(p.done.load(Ordering::Relaxed), 0, "统计不能推进已处理量");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 分母为 0 时（元数据读不到尺寸）百分比会永远停在 0.0%：内核上报的
+    /// 文件尺寸必须补上，已有分母时不得覆盖。
+    #[cfg(windows)]
+    #[test]
+    fn engine_reported_size_supplies_a_missing_denominator() {
+        let p = progress(1, 0);
+        assert_eq!(p.effective_total(), 0);
+        fast_copy::credit_engine_total(&p, 7_411_269_632);
+        assert_eq!(p.effective_total(), 7_411_269_632);
+        fast_copy::credit_engine_total(&p, 1024);
+        assert_eq!(p.effective_total(), 7_411_269_632, "已有分母不能被覆盖");
+        fast_copy::credit_engine_total(&p, 0);
+        assert_eq!(p.effective_total(), 7_411_269_632);
+    }
+
+    /// 跳过项必须从分母里扣掉，否则带冲突跳过的任务永远停在 99%。
+    #[cfg(windows)]
+    #[test]
+    fn skipped_conflicts_are_removed_from_the_total() {
+        let root = std::env::temp_dir().join(format!("zf-skipdiscount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut sources = Vec::new();
+        for i in 0..20 {
+            let name = format!("f{i:03}.bin");
+            let path = src.join(&name);
+            std::fs::write(&path, vec![0x5Au8; 4096]).unwrap();
+            if i < 10 {
+                std::fs::write(dst.join(&name), vec![0u8; 4096]).unwrap();
+            }
+            sources.push(path);
+        }
+        let p = multi_progress(1, 20, 0, CopyPolicy::Single, 4);
+        p.counting.store(true, Ordering::Relaxed);
+        let r = copy_or_move(&p, &sources, Some(&dst), false, ConflictPolicy::Skip, 4096);
+        assert!(r.is_ok(), "skip copy failed: {r:?}");
+        assert_eq!(p.skipped.load(Ordering::Relaxed), 10);
+        assert_eq!(p.done.load(Ordering::Relaxed), 10 * 4096);
+        assert_eq!(p.effective_total(), 10 * 4096, "跳过项必须从分母里扣除");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Second probe: is the ~1 GiB/s ceiling the filesystem/software path or
@@ -1520,7 +1691,6 @@ mod tests {
         let src = std::path::Path::new(
             r"E:\download\zh-cn_windows_11_enterprise_ltsc_2026_x64_dvd.iso");
         assert!(src.is_file(), "benchmark ISO missing");
-        let size = std::fs::metadata(src).unwrap().len();
         let same = std::path::Path::new(r"E:\zh-cn_windows_11_enterprise_ltsc_2026_x64_dvd.iso");
         let cross = std::path::Path::new(r"D:\zf_bench_copy.iso");
         const NO_BUFFERING: u32 = 0x1000;
@@ -1540,8 +1710,10 @@ mod tests {
             let _ = std::fs::remove_file(to);
             let t = Instant::now();
             let r = raw_copy(src, to, flags);
-            let e = t.elapsed();
+            let _e = t.elapsed();
             let removed = std::fs::remove_file(to).is_ok();
+            assert!(r.is_ok(), "{name} failed: {r:?}");
+            assert!(removed, "{name} left a copy behind");
         };
 
         run("E->E serial", same, 0);

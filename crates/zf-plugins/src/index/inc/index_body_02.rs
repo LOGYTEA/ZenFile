@@ -10,25 +10,16 @@ fn db_path() -> PathBuf {
 
 fn snapshot_file() -> PathBuf { db_path().join("zenfile-index.bin") }
 
-/// 快照的临时伴生文件路径（`X` → `X.tmp`）。
-///
-/// 扫描收尾把 26 MB **写到这里（锁外）**，然后在 `stage` 闸门内 `rename`
-/// 到正式路径。派生自正式路径（而不是固定放在 `db_path()` 里）是为了让单测
-/// 用一份临时路径就能得到完全隔离的临时文件，不会互相踩。
+/// 快照临时文件路径：锁外写入，随后在 `stage` 闸门内改名发布。
+/// 派生自正式路径，便于单测隔离临时文件。
 fn snapshot_tmp(snap: &std::path::Path) -> PathBuf {
     let mut n = snap.file_name().map(|s| s.to_os_string()).unwrap_or_default();
     n.push(".tmp");
     snap.with_file_name(n)
 }
 
-/// 一次「扫描收尾」的落盘方案。
-///
-/// 三件事拆开，各自跑在**不同的临界区级别**上：
-///   * `write`：真正写数据（几十 MB、几秒）。只能在**锁外**调用，写 `tmp_path`；
-///   * `tmp_path`：锁外写完的临时文件；
-///   * `final_path`：正式快照，只在 `stage` 闸门内通过一次 `rename` 发布。
-///
-/// 单测注入自己的临时路径 + 写闭包，绝不碰真实 `%APPDATA%\ZenFile\index`。
+/// 扫描收尾的落盘方案：`write` 锁外写临时文件，`final_path` 在 `stage` 闸门内改名发布。
+/// 单测注入临时路径与写闭包，不触碰真实快照目录。
 struct SnapPlan<'a> {
     final_path: PathBuf,
     tmp_path: PathBuf,
@@ -59,21 +50,8 @@ fn write_snapshot(path: &std::path::Path, db: &Db) -> std::io::Result<()> {
 /// 1 MiB 只要 ~30 次。
 const SNAP_BUF: usize = 1 << 20;
 
-/// 把快照写到任意路径（`save` 的临时文件、基准测试的 `%TEMP%` 文件共用）。
-///
-/// 每条记录先在复用缓冲里拼好再 `write_all` 一次；旧实现每条要 6 次小
-/// write（2+len+2+len+1+8+8 字节），每次都走一遍 BufWriter 的容量检查与
-/// copy，50 万条就是 300 万次调用。
-///
-/// 布局（v2）：
-/// ```text
-/// MAGIC(8) built_ms(8) cnt(8) root_cnt(4)
-/// root_cnt × [ path_len(2) path(…) first(4) count(4) ]
-/// cnt      × [ name_len(2) name(…) path_len(2) path(…) parent_flags(4) size(8) mtime(8) ]
-/// ```
-/// 每条只多 4 字节（`parent_flags`）；子项块的 `child_first`/`child_count`
-/// 不落盘，载入时用 `derive_children` 一趟 O(n) 反推。目录表（几十条）
-/// 随头一起写，所以 `load()` 之后 `zf_index_dir_stats` 立刻可用。
+/// 快照写盘：先写头 + 根目录表，再写定长记录；子项块载入时反推。
+/// 每条记录先在复用缓冲里拼好再 `write_all`，减少小写入次数。
 fn save_to(path: &std::path::Path, db: &Db) -> std::io::Result<()> {
     let f = File::create(path)?;
     let mut w = BufWriter::with_capacity(SNAP_BUF, f);
@@ -537,6 +515,8 @@ struct ProgSnapshot {
     dirty: bool,
 }
 
+// 阻塞版快照只被单测使用，生产路径一律走下面的 `_try` 非阻塞版。
+#[cfg_attr(not(test), allow(dead_code))]
 fn prog_snapshot(rt: &Runtime) -> ProgSnapshot {
     match rt.prog.lock() {
         Ok(p) => ProgSnapshot {
@@ -551,6 +531,7 @@ fn prog_snapshot(rt: &Runtime) -> ProgSnapshot {
 }
 
 /// 进度里的 `state` 一个字段（同样拷完就放锁）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn prog_state(rt: &Runtime) -> &'static str {
     rt.prog.lock().map(|p| p.state).unwrap_or("error")
 }
@@ -570,6 +551,7 @@ fn prog_snapshot_try(rt: &Runtime) -> Option<ProgSnapshot> {
 }
 
 /// 索引条数与构建耗时。读锁只罩住两次字段读取，不罩住任何格式化。
+#[cfg_attr(not(test), allow(dead_code))]
 fn db_snapshot(rt: &Runtime) -> (u64, u64) {
     match rt.db.read() {
         Ok(d) => (d.items.len() as u64, d.built_ms),
@@ -847,14 +829,8 @@ fn consider(db: &Db, mode: MatchMode, search_path: bool, needle: &str,
     }
 }
 
-/// 薄包装：给单测用（走全局运行时读锁）。
-#[allow(dead_code)]
-fn rank(q: &str, limit: usize, cfg: &Config) -> Vec<u32> {
-    let Ok(db) = runtime().db.read() else { return Vec::new() };
-    rank_in(&db, q, limit, cfg)
-}
-
 /// 纯函数版本：便于在单测里验证倒排完备性，不触碰全局运行时。
+#[cfg_attr(not(test), allow(dead_code))]
 fn rank_in(db: &Db, q: &str, limit: usize, cfg: &Config) -> Vec<u32> {
     rank_with(db, q, limit, cfg.match_mode, cfg.search_path)
 }
@@ -912,15 +888,13 @@ fn rank_with(db: &Db, q: &str, limit: usize,
             let first = db.path_posting(grams[0]);
             // 有 bigram 在整份路径语料里都不存在时 `first` 为空 → 不可能有
             // path 命中，整条通道直接跳过。
-            if !first.is_empty() {
-                'cand: for &id in first {
-                    for k in &grams[1..] {
-                        if db.path_posting(*k).binary_search(&id).is_err() {
-                            continue 'cand;
-                        }
+            'cand: for &id in first {
+                for k in &grams[1..] {
+                    if db.path_posting(*k).binary_search(&id).is_err() {
+                        continue 'cand;
                     }
-                    consider(db, mode, search_path, &needle, id, seen.as_mut(), &mut hits);
                 }
+                consider(db, mode, search_path, &needle, id, seen.as_mut(), &mut hits);
             }
         } else {
             // Index not built (disabled, or over the posting budget):
@@ -993,27 +967,7 @@ fn query_json_with(rt: &Runtime, q: &str, limit: usize) -> String {
 
 /// 极简 JSON 字符串转义，直接追加到输出缓冲（避免 serde_json 依赖与堆分配）。
 fn push_jstr(out: &mut String, s: &str) {
-    use std::fmt::Write as _;
-    out.push('"');
-    // 常见路径：没有需要转义的字节就整段 memcpy。需要转义的只有
-    // `"`、`\` 和 <0x20 的控制字符，全是单字节 ASCII；多字节 UTF-8 序列
-    // 的每个字节都 >=0x80，因此这个字节判断与逐 char 分支完全等价。
-    if !s.as_bytes().iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
-        out.push_str(s);
-    } else {
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
-                c => out.push(c),
-            }
-        }
-    }
-    out.push('"');
+    crate::push_json_string(out, s);
 }
 
 pub fn jstr(s: &str) -> String {

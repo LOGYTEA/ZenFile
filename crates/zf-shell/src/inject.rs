@@ -12,9 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-// ---------------------------------------------------------------------------
 // 全局钩子
-// ---------------------------------------------------------------------------
 
 /// 装上 / 卸下全局钩子。返回是否处于「已装」状态。
 pub fn ensure_hook(on: bool) -> bool {
@@ -57,15 +55,11 @@ pub fn set_hook_active(v: bool) {
     FLAG.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-// ---------------------------------------------------------------------------
 // 组件探测：读 PE 导入表
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct Component {
     pub path: PathBuf,
-    /// 命中的导入（例如 `comdlg32.dll!GetOpenFileNameW`）。
-    pub hooks: Vec<String>,
 }
 
 /// 扫一个文件夹（只看这一层），返回真正会弹文件对话框的组件。
@@ -77,10 +71,8 @@ pub fn scan(dir: &Path) -> Vec<Component> {
         let p = e.path();
         let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext != "exe" && ext != "dll" && ext != "ocx" && ext != "cpl" { continue; }
-        let hooks = dialog_imports(&p);
-        if !hooks.is_empty() {
-            out.push(Component { path: p, hooks });
-        }
+        if dialog_imports(&p).is_empty() { continue; }
+        out.push(Component { path: p });
     }
     out.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
     out
@@ -235,9 +227,7 @@ pub fn imports(data: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-// ---------------------------------------------------------------------------
 // 选文件夹（系统原生）
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 pub fn choose_folder() -> Option<PathBuf> {
@@ -300,7 +290,6 @@ mod real_scan_tests {
         if !p.is_file() { return; }
         let hits = super::dialog_imports(p);
         assert!(!hits.is_empty(), "notepad.exe 应被识别：{hits:?}");
-        println!("notepad hits: {hits:?}");
         // charmap 不弹文件框，不应被误判
         let cm = std::path::Path::new(r"C:\Windows\System32\charmap.exe");
         if cm.is_file() {

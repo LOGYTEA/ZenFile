@@ -146,8 +146,7 @@ fn embed_image(url: &str, doc_dir: &Path) -> String {
     }
 }
 
-/// Markdown -> 单文件 HTML。
-pub fn html(text: &str, doc_dir: &Path, title: &str) -> String {
+fn html_head(title: &str) -> String {
     let mut out = String::new();
     out.push_str("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
@@ -169,14 +168,42 @@ img{max-width:100%;border-radius:6px;margin:8px 0}\
 a{color:#2c5ca8}hr{border:0;border-top:1px solid #e3e5e8;margin:24px 0}\
 footer{margin-top:48px;color:#888;font-size:12px;border-top:1px solid #eee;padding-top:12px}\
 </style></head><body>");
+    out
+}
+
+fn close_lists(out: &mut String, ul: &mut bool, ol: &mut bool) {
+    if *ul { out.push_str("</ul>"); *ul = false; }
+    if *ol { out.push_str("</ol>"); *ol = false; }
+}
+
+fn html_table(lines: &[&str], i: &mut usize, doc_dir: &Path, out: &mut String) {
+    let cells = |s: &str| -> Vec<String> {
+        s.trim().trim_matches('|').split('|')
+            .map(|x| x.trim().to_owned()).collect()
+    };
+    let head = cells(lines[*i]);
+    *i += 2;
+    out.push_str("<table><thead><tr>");
+    for c in &head { out.push_str(&format!("<th>{}</th>", inline_html(c, doc_dir))); }
+    out.push_str("</tr></thead><tbody>");
+    while *i < lines.len() && lines[*i].trim().starts_with('|') {
+        out.push_str("<tr>");
+        for c in cells(lines[*i].trim()) {
+            out.push_str(&format!("<td>{}</td>", inline_html(&c, doc_dir)));
+        }
+        out.push_str("</tr>");
+        *i += 1;
+    }
+    out.push_str("</tbody></table>");
+}
+
+/// Markdown -> 单文件 HTML。
+pub fn html(text: &str, doc_dir: &Path, title: &str) -> String {
+    let mut out = html_head(title);
     let lines: Vec<&str> = text.split('\n').collect();
     let mut i = 0usize;
     let mut in_ul = false;
     let mut in_ol = false;
-    let close_lists = |out: &mut String, ul: &mut bool, ol: &mut bool| {
-        if *ul { out.push_str("</ul>"); *ul = false; }
-        if *ol { out.push_str("</ol>"); *ol = false; }
-    };
     while i < lines.len() {
         let t = lines[i].trim();
         if t.is_empty() { close_lists(&mut out, &mut in_ul, &mut in_ol); i += 1; continue; }
@@ -216,23 +243,7 @@ footer{margin-top:48px;color:#888;font-size:12px;border-top:1px solid #eee;paddi
             && lines[i + 1].trim().chars().all(|c| matches!(c, '-' | ':' | '|' | ' '))
             && lines[i + 1].contains('-') {
             close_lists(&mut out, &mut in_ul, &mut in_ol);
-            let cells = |s: &str| -> Vec<String> {
-                s.trim().trim_matches('|').split('|')
-                    .map(|x| x.trim().to_owned()).collect()
-            };
-            let head = cells(t);
-            i += 2;
-            out.push_str("<table><thead><tr>");
-            for c in &head { out.push_str(&format!("<th>{}</th>", inline_html(c, doc_dir))); }
-            out.push_str("</tr></thead><tbody>");
-            while i < lines.len() && lines[i].trim().starts_with('|') {
-                out.push_str("<tr>");
-                for c in cells(lines[i].trim()) {
-                    out.push_str(&format!("<td>{}</td>", inline_html(&c, doc_dir)));
-                }
-                out.push_str("</tr>"); i += 1;
-            }
-            out.push_str("</tbody></table>");
+            html_table(&lines, &mut i, doc_dir, &mut out);
             continue;
         }
         if t.starts_with('>') {

@@ -27,9 +27,7 @@ fn open_menu(d: &mut Draw, menu: MenuId, pos: Pos2) {
                 && !crate::cloud::path::cloud_namespace_candidate(p)) {
             let ctx_now = d.ctx.clone();
             let probed = crate::lockprobe::cached(&path, move || ctx_now.request_repaint());
-            // 首次查询（还没有缓存）时先按「未占用」渲染：菜单必须立刻出来，
-            // 占用状态由后台探测补上后重绘。旧实现在这一帧同步跑 Restart
-            // Manager，右键会卡住数百毫秒甚至更久。
+            // 首次查询按未占用渲染，后台探测完成后重绘。
             if let Some((locked, hs)) = probed {
                 d.press.context_locked = locked;
                 d.press.context_holders = hs;
@@ -627,6 +625,7 @@ fn paint_name_ext(p: &Painter, r: Rect, name: &str, is_dir: bool,
 /// 新建「文本文档.txt」后直接打字应该得到「我的文档.txt」，而不是把
 /// `.txt` 一起打掉。目录名没有扩展名语义（「my.folder」是完整名字），
 /// 前导点（「.gitignore」）也不是扩展名分隔符，这两种都整名选中。
+#[cfg_attr(not(test), allow(dead_code))]
 fn rename_seed_len(name: &str, is_dir: bool) -> usize {
     if is_dir {
         return name.chars().count();
@@ -926,19 +925,6 @@ fn mono_button(
     r
 }
 
-fn color_button(d: &mut Draw, ui: &Ui, rect: Rect, icon: ColorIcon, label: &str, key: &str) -> Response {
-    let r = ui.interact(rect, ui.id().with(key), Sense::click());
-    let t = d.theme;
-    let p = ui.painter();
-    let hover = anim::fade(d.ctx, ("cb-hover", key), r.hovered(), anim::HOVER);
-    if hover > 0.001 { p.rect_filled(rect, CornerRadius::same(4), anim::dim(t.control_hover, hover)); }
-    paint_icon(d, p, icon, Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.center().y - 8.0), egui::vec2(16.0, 16.0)));
-    text(p, egui::pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, label, 12.5, t.text);
-    let cr = Rect::from_min_size(egui::pos2(rect.right() - 15.0, rect.center().y - 5.0), egui::vec2(10.0, 10.0));
-    mono_icon(d, p, MonoIcon::ChevronDown, cr, t.text_sub);
-    r
-}
-
 fn separator(p: &Painter, x: f32, y0: f32, y1: f32, color: Color32) {
     p.line_segment([egui::pos2(x, y0), egui::pos2(x, y1)], Stroke::new(1.0_f32, color));
 }
@@ -999,9 +985,7 @@ fn top_radius(r: u8) -> CornerRadius {
     CornerRadius { nw: r, ne: r, sw: 0, se: 0 }
 }
 
-// ---------------------------------------------------------------------------
 // shell frame
-// ---------------------------------------------------------------------------
 
 /// A blueprinted strip: one kind, plus the ORDERED buttons that live inside
 /// it. Bars carry their own chip list; a run of standalone button bricks is
@@ -1242,6 +1226,7 @@ fn command_row_fits_labelled(n_chips: usize, width: f32, draw_full_right: bool) 
 }
 
 /// 紧凑模式下这一排的实际宽度：新建永远 78，其余 30。
+#[cfg_attr(not(test), allow(dead_code))]
 fn command_row_compact_width(n_chips: usize) -> f32 {
     if n_chips == 0 { return 0.0; }
     let lead = CHIP_W_LABEL + CHIP_GAP;                 // 新建（永远带文字）
@@ -1249,15 +1234,8 @@ fn command_row_compact_width(n_chips: usize) -> f32 {
     lead + rest
 }
 
-/// 紧凑模式（纯图标）是否也放得下；放不下就要继续压缩（当前退化为允许
-/// 轻微重叠，但至少优先选紧凑而不是带文字）。
-fn command_row_fits_compact(n_chips: usize, width: f32) -> bool {
-    command_row_compact_width(n_chips) + PLUGIN_W_LABEL + 4.0 + 8.0 <= width - 8.0
-}
-
 /// 这一排按钮。**新建永远带文字**，其余按钮在 `labelled=false`（窗口放不下）
-/// 时退化成纯图标——和内置命令栏的规则一致。之前整排共用一个开关，新建
-/// 也被一起缩成图标，用户明确要求「除了新建按钮」。
+/// 时退化成纯图标——和内置命令栏的规则一致，整排共用开关但新建例外。
 /// 命令栏按钮排的**唯一**布局规则：前 `n-3` 个贴左排，最后 3 个贴右排
 /// （与设置里「布局」预览的参考图槽位一致：删除 / 视图 / 更多 在右侧）。
 /// 真实命令栏只调这一个函数，不再自己算坐标。

@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::coloricons::ColorIcon;
 
-// ---------------------------------------------------------------------------
 // Drive classes
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveClass {
@@ -83,15 +81,14 @@ impl DriveClass {
     }
 
     /// Whether this class is a physical, user-pluggable storage device.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_external(self) -> bool {
         matches!(self, DriveClass::UsbFlash | DriveClass::UsbDisk
             | DriveClass::Floppy | DriveClass::Optical | DriveClass::Removable)
     }
 }
 
-// ---------------------------------------------------------------------------
 // Volume identity + device-specific capabilities
-// ---------------------------------------------------------------------------
 
 /// Explorer-style caption for a drive root: the volume's own label is king.
 /// `MyUSB (E:)`, `备份盘 (F:)`, and only when there is no label at all do we
@@ -223,10 +220,6 @@ pub fn format_fs_options(_class: DriveClass) -> &'static [(&'static str, &'stati
 pub fn default_fs(class: DriveClass) -> String {
     class.format_profile().map(|p| p.default_fs().to_owned())
         .unwrap_or_default()
-}
-
-pub fn format_profile(class: DriveClass) -> Option<FormatProfile> {
-    class.format_profile()
 }
 
 pub fn format_profile_label(class: DriveClass) -> &'static str {
@@ -466,9 +459,7 @@ pub fn invalidate_drive_cache() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Drive capacity (总容量 / 可用空间)
-// ---------------------------------------------------------------------------
 //
 // 容量查询**绝不能**在绘制线程上做：`GetDiskFreeSpaceExW` 打到离线的网络
 // 盘或正在掉线的移动盘时，单次可以阻塞数十秒（系统先把该卷标成不可用才
@@ -622,9 +613,7 @@ pub fn classify(path: &Path) -> DriveClass {
     v
 }
 
-// ---------------------------------------------------------------------------
 // Portable devices (MTP / PTP phones and cameras)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortableKind { Phone, Camera, MediaPlayer, Generic }
@@ -668,6 +657,7 @@ pub struct PortableDevice {
     pub kind: PortableKind,
     /// Always a live, physically connected device. Offline / previously-paired
     /// entries are never returned, so the UI never shows a "可能已断开" tile.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub connected: bool,
 }
 
@@ -700,6 +690,21 @@ struct WpdManagerVtbl {
 
 #[cfg(windows)]
 type Guid = windows_sys::core::GUID;
+
+#[cfg(windows)]
+unsafe fn wpd_friendly_name(vt: &WpdManagerVtbl, raw: *mut std::ffi::c_void, id: &str) -> String {
+    let wid: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cch: u32 = 0;
+    if (vt.get_friendly_name)(raw, wid.as_ptr(), std::ptr::null_mut(), &mut cch) < 0 || cch == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; cch as usize];
+    let mut len = cch;
+    if (vt.get_friendly_name)(raw, wid.as_ptr(), buf.as_mut_ptr(), &mut len) < 0 {
+        return String::new();
+    }
+    pwstr_to_string(buf.as_ptr())
+}
 
 #[cfg(windows)]
 fn wpd_connected() -> Vec<PortableDevice> {
@@ -735,18 +740,7 @@ fn wpd_connected() -> Vec<PortableDevice> {
                     for p in ids.iter().copied().take(got as usize) {
                         if p.is_null() { continue; }
                         let id = pwstr_to_string(p);
-                        let wid: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                        let mut cch: u32 = 0;
-                        let mut name = String::new();
-                        if (vt.get_friendly_name)(raw, wid.as_ptr(),
-                                                  std::ptr::null_mut(), &mut cch) >= 0 && cch > 0 {
-                            let mut buf = vec![0u16; cch as usize];
-                            let mut len = cch;
-                            if (vt.get_friendly_name)(raw, wid.as_ptr(),
-                                                      buf.as_mut_ptr(), &mut len) >= 0 {
-                                name = pwstr_to_string(buf.as_ptr());
-                            }
-                        }
+                        let mut name = wpd_friendly_name(vt, raw, &id);
                         if name.is_empty() { name = id.clone(); }
                         out.push(PortableDevice {
                             kind: PortableKind::from_name(&name),
@@ -765,12 +759,6 @@ fn wpd_connected() -> Vec<PortableDevice> {
 
 #[cfg(not(windows))]
 fn wpd_connected() -> Vec<PortableDevice> { Vec::new() }
-
-/// 供单测拿真实 WPD ID（不经过 3 秒缓存 / 后台线程）。
-#[cfg(test)]
-pub(crate) fn wpd_connected_for_test() -> Vec<(String, String)> {
-    wpd_connected().into_iter().map(|d| (d.id, d.name)).collect()
-}
 
 /// 供单测拿与 UI 完全一致的合并结果（COM + SetupAPI 双路）。
 #[cfg(test)]
@@ -1017,7 +1005,6 @@ pub fn open_device(id: &str) -> bool {
 #[cfg(not(windows))]
 pub fn open_device(_id: &str) -> bool { false }
 
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,7 +1038,7 @@ mod tests {
 
     #[test]
     fn portable_kind_from_friendly_name() {
-        assert_eq!(PortableKind::from_name("Xiaomi 17 Pro Max"), PortableKind::Phone);
+        assert_eq!(PortableKind::from_name("Test Phone"), PortableKind::Phone);
         assert_eq!(PortableKind::from_name("Redmi K70"), PortableKind::Phone);
         assert_eq!(PortableKind::from_name("Canon EOS R6"), PortableKind::Camera);
         assert_eq!(PortableKind::from_name("Nikon 相机"), PortableKind::Camera);

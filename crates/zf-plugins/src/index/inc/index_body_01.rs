@@ -31,19 +31,8 @@ const ITEM_DIR_BIT: u32 = 0x8000_0000;
 /// 产出的真实上界 —— 这也是加载侧必须另有一个独立常量的原因。
 const MAX_ENTRIES_CFG_CAP: usize = 4_000_000;
 
-/// 加载快照时接受的条目数横向上限，与 `MAX_ENTRIES_CFG_CAP` 解耦。
-///
-/// 关系与理由：
-///   * 配置上限是「用户愿意索引进内存多少条」，可以关掉（`max_entries = 0`
-///     表示不限制），此时扫描条数只受磁盘上真实文件数约束，扫出 > 4,000,000
-///     条并成功落盘是完全合法的；
-///   * 旧实现直接拿配置上限（4,000,000）当加载上限，于是「能写出、读不回」：
-///     索引在下次启动时整个被拒收，界面显示 0 条；
-///   * 这里取值 = 配置上限 × 8（32,000,000 条）。32M 条快照本身约 1 GB、
-///     常驻内存约 2 GB，已经远超任何真实机器，因此实际起作用的防线是
-///     `snapshot_cnt_ok` 里的**文件长度自洽性检查**（见该函数），这个常量
-///     只是最后一道有限的安全网，防止一个「文件确实很大且 cnt 越界」的
-///     垃圾文件把加载拖进几十秒的逐条读取。
+/// 加载条目上限：配置上限的 8 倍，容纳 `max_entries = 0` 时合法写出的更大快照。
+/// 实际防线是 `snapshot_cnt_ok` 的文件长度自洽性检查；此常量只兜住越界计数。
 const MAX_ENTRIES_LOAD_CAP: u64 = MAX_ENTRIES_CFG_CAP as u64 * 8;
 
 // 配置
@@ -351,6 +340,8 @@ struct RootSpan {
 #[derive(Default)]
 struct PathGrams {
     keys: Vec<u64>,
+    // 只为随结构体一起在锁外析构，从不读取。
+    #[allow(dead_code)]
     offsets: Vec<u32>,
     post: Vec<u32>,
 }
@@ -694,6 +685,8 @@ impl Db {
     }
 
     /// Release the optional structures when `search_path` is turned off.
+    // 生产路径走 `take_path_grams`（锁外析构），这里只被单测调用。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn drop_path_grams(&mut self) {
         self.path_keys = Vec::new();
         self.path_offsets = Vec::new();
@@ -992,14 +985,27 @@ fn parts_eq(a: &[&str], b: &[&str]) -> bool {
             || a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y)))
 }
 
-fn do_scan(cfg: &Config, r: &'static Runtime) -> Result<Db, String> {
-    let mut db = Db::default();
-    let roots = if cfg.roots.is_empty() { auto_roots(cfg) } else { cfg.roots.clone() };
-    let mut stack: Vec<ScanDir> = Vec::with_capacity(256);
-    let mut dirs = 0u64;
-    let mut scanned = 0u64;
+fn add_root_file(db: &mut Db, p: PathBuf, md: std::fs::Metadata, scanned: &mut u64) {
+    let path_lossy = p.to_string_lossy().into_owned();
+    let name = match p.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => path_lossy.clone(),
+    };
+    if name.is_empty() { return; }
+    let mtime = md.modified().ok()
+        .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    db.push_item(&name, &path_lossy, false, md.len(), mtime);
+    *scanned += 1;
+}
+
+fn seed_roots(
+    cfg: &Config, roots: &[PathBuf], db: &mut Db,
+    stack: &mut Vec<ScanDir>, scanned: &mut u64,
+) {
     for p in roots {
         if cfg.max_entries > 0 && db.items.len() >= cfg.max_entries { break; }
+        let p = p.clone();
         match fs::metadata(&p) {
             Ok(md) if md.is_dir() => {
                 let slot = db.root_spans.len();
@@ -1011,36 +1017,95 @@ fn do_scan(cfg: &Config, r: &'static Runtime) -> Result<Db, String> {
                     parent: NO_PARENT, root_slot: Some(slot),
                 });
             }
-            Ok(md) => {
-                // 根就是一个文件：直接收录这一条（is_dir = false、无父），
-                // 不让「根不是目录」把整次扫描判成「没有可索引的根」。
-                // 用户点名要的根不做隐藏过滤 —— 排除表只按目录名作用在
-                // 递归里的目录上。
-                let path_lossy = p.to_string_lossy().into_owned();
-                let name = match p.file_name() {
-                    Some(n) => n.to_string_lossy().into_owned(),
-                    // `C:` / `..` 这类没有文件名的根：退化成用整条路径当名字，
-                    // 至少保证它可被搜到。
-                    None => path_lossy.clone(),
-                };
-                if name.is_empty() { continue; }
-                let mtime = md.modified().ok()
-                    .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64).unwrap_or(0);
-                db.push_item(&name, &path_lossy, false, md.len(), mtime);
-                scanned += 1;
-            }
-            // 根不存在 / 无权限：跳过这个根，其它根照常扫。
+            Ok(md) => add_root_file(db, p, md, scanned),
             Err(_) => continue,
         }
     }
+}
+
+fn update_scan_progress(r: &'static Runtime, scanned: u64, dirs: u64) -> Result<(), String> {
+    if r.cancel.load(Ordering::Relaxed) { return Err("已取消".to_owned()); }
+    if let Ok(mut p) = r.prog.lock() {
+        p.scanned = scanned;
+        p.dirs = dirs;
+        p.elapsed_ms = p.started.elapsed().as_millis() as u64;
+    }
+    Ok(())
+}
+
+fn scan_one_dir(
+    cfg: &Config, r: &'static Runtime, cur: ScanDir, db: &mut Db,
+    stack: &mut Vec<ScanDir>, dirs: &mut u64, scanned: &mut u64, pb: &mut String,
+) -> Result<(), String> {
+    let rd = match fs::read_dir(&cur.path) { Ok(x) => x, Err(_) => return Ok(()) };
+    *dirs += 1;
+    let child_first = db.items.len() as u32;
+    let dir_lossy = cur.path.to_string_lossy();
+    let can_descend = cfg.max_depth == 0 || cur.depth < cfg.max_depth;
+    for de in rd {
+        let de = match de { Ok(x) => x, Err(_) => continue };
+        let fname = de.file_name();
+        let name = fname.to_string_lossy();
+        if name.is_empty() { continue; }
+        let is_dir = de.file_type().map(|f| f.is_dir()).unwrap_or(false);
+        let md = de.metadata().ok();
+        if !cfg.include_hidden
+            && (name.starts_with('.') || md.as_ref().map(hidden_meta).unwrap_or(false)) {
+            continue;
+        }
+        if is_dir && excluded(name.as_ref(), cfg) { continue; }
+        join_lossy_into(pb, &dir_lossy, &name);
+        if is_dir && !cfg.index_dirs {
+            if can_descend {
+                stack.push(ScanDir {
+                    path: de.path(), depth: cur.depth + 1, self_id: None,
+                    parent: cur.parent, root_slot: None,
+                });
+            }
+            continue;
+        }
+        let (size, mtime) = md.map(|m| {
+            let t = m.modified().ok()
+                .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64).unwrap_or(0);
+            (m.len(), t)
+        }).unwrap_or((0, 0));
+        let id = db.push_child(name.as_ref(), pb.as_str(), is_dir,
+            if is_dir { 0 } else { size }, mtime, cur.parent);
+        *scanned += 1;
+        if is_dir && can_descend {
+            stack.push(ScanDir {
+                path: de.path(), depth: cur.depth + 1, self_id: Some(id),
+                parent: id, root_slot: None,
+            });
+        }
+        if *scanned & 1023 == 0 { update_scan_progress(r, *scanned, *dirs)?; }
+    }
+    let produced = db.items.len() as u32 - child_first;
+    if let Some(id) = cur.self_id {
+        if let Some(it) = db.items.get_mut(id as usize) {
+            it.child_first = child_first;
+            it.child_count = produced;
+        }
+    } else if let Some(slot) = cur.root_slot {
+        if let Some(sp) = db.root_spans.get_mut(slot) {
+            sp.first = child_first;
+            sp.count = produced;
+        }
+    }
+    Ok(())
+}
+
+fn do_scan(cfg: &Config, r: &'static Runtime) -> Result<Db, String> {
+    let mut db = Db::default();
+    let roots = if cfg.roots.is_empty() { auto_roots(cfg) } else { cfg.roots.clone() };
+    let mut stack: Vec<ScanDir> = Vec::with_capacity(256);
+    let mut dirs = 0u64;
+    let mut scanned = 0u64;
+    seed_roots(cfg, &roots, &mut db, &mut stack, &mut scanned);
     if stack.is_empty() && db.items.is_empty() {
         return Err("没有可索引的根目录".to_owned());
     }
-    // 一次预留到上限：50 万条时旧的 `min(16_384)` 预留在 items / pool 上各要
-    // 反复 grow + memcpy（实测 34.8 ms → 27.4 ms，见 perf_push_items_reserve_strategy）。
-    // 预留只是提交虚拟内存，未触碰的页不占物理内存；上限 1M 条 / 128 MiB 挡住
-    // 用户把 max_entries 调到 4M 时的过度预留。
     let guess = if cfg.max_entries > 0 {
         cfg.max_entries.clamp(16_384, 1_000_000)
     } else {
@@ -1048,99 +1113,14 @@ fn do_scan(cfg: &Config, r: &'static Runtime) -> Result<Db, String> {
     };
     db.items.reserve(guess);
     db.pool.reserve(guess.saturating_mul(110).min(128 << 20));
-    // 复用的输出缓冲：扫描是每个条目一次的循环，不能每条都 `de.path()`
-    // （一次 PathBuf 分配 + 一次 lossy 转换）。目录各自的 lossy 前缀每目录
-    // 只算一次。
     let mut pb = String::with_capacity(512);
     while let Some(cur) = stack.pop() {
         if r.cancel.load(Ordering::Relaxed) { return Err("已取消".to_owned()); }
         if cfg.max_entries > 0 && db.items.len() >= cfg.max_entries { break; }
-        let rd = match fs::read_dir(&cur.path) { Ok(x) => x, Err(_) => continue };
-        dirs += 1;
-        // 本目录的子项块起点：枚举循环里 push 的每一条都是它的子项，
-        // 而且是**连续** push 的 —— 循环期间不会有别的目录插进来。
-        let child_first = db.items.len() as u32;
-        let dir_lossy = cur.path.to_string_lossy();
-        for de in rd {
-            let de = match de { Ok(x) => x, Err(_) => continue };
-            let fname = de.file_name();
-            let name = fname.to_string_lossy();
-            if name.is_empty() { continue; }
-            let is_dir = de.file_type().map(|f| f.is_dir()).unwrap_or(false);
-            // 一次 metadata 同时供隐藏判断、size、mtime 使用。
-            // 实测（perf_dir_entry_metadata_cost，20k 条目）：多取一次
-            // `metadata()` + hidden 位 + mtime 只多约 12 ns/条，而 `file_type()`
-            // 本来就免费 —— 说明 std 用的是 DirEntry 里缓存的目录枚举数据，
-            // 不是逐条 stat。所以这里保持原调用形态，不做「省 metadata」的改动。
-            let md = de.metadata().ok();
-            if !cfg.include_hidden
-                && (name.starts_with('.')
-                    || md.as_ref().map(hidden_meta).unwrap_or(false)) {
-                continue;
-            }
-            if is_dir && excluded(name.as_ref(), cfg) {
-                // 排除判定只看名字，先判再拼路径 —— 被排除的目录不用付拼接成本。
-                continue;
-            }
-            // 与 `dir.join(name).to_string_lossy()` 逐字节相同
-            // （见 `scan_path_join_matches_path_join`）。
-            join_lossy_into(&mut pb, &dir_lossy, &name);
-            if is_dir && !cfg.index_dirs {
-                // 不索引目录名，但仍然递归进去收文件（历史行为）。
-                if cfg.max_depth == 0 || cur.depth < cfg.max_depth {
-                    stack.push(ScanDir {
-                        path: de.path(), depth: cur.depth + 1, self_id: None,
-                        parent: cur.parent, root_slot: None,
-                    });
-                }
-                continue;
-            }
-            let (size, mtime) = md.map(|m| {
-                let t = m.modified().ok()
-                    .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64).unwrap_or(0);
-                (m.len(), t)
-            }).unwrap_or((0, 0));
-            // 目录大小只由 `aggregate_sizes` 决定，这里必须传 0：
-            // `metadata().len()` 对目录没有意义，混进来会重复计数。
-            let id = db.push_child(name.as_ref(), pb.as_str(), is_dir,
-                                   if is_dir { 0 } else { size }, mtime, cur.parent);
-            scanned += 1;
-            if is_dir && (cfg.max_depth == 0 || cur.depth < cfg.max_depth) {
-                // 递归用的仍然是无损 PathBuf，非 UTF-8 目录名照旧能扫。
-                stack.push(ScanDir {
-                    path: de.path(), depth: cur.depth + 1, self_id: Some(id),
-                    parent: id, root_slot: None,
-                });
-            }
-            if scanned & 1023 == 0 {
-                if r.cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".to_owned());
-                }
-                if let Ok(mut p) = r.prog.lock() {
-                    p.scanned = scanned; p.dirs = dirs;
-                    p.elapsed_ms = p.started.elapsed().as_millis() as u64;
-                }
-            }
-        }
-        // 枚举结束，登记「本目录的子项块」。0 个子项时 `child_first` 落在
-        // 块尾、`child_count` 为 0，对 `zf_index_dir_stats` 等价于「没有子项」。
-        let produced = db.items.len() as u32 - child_first;
-        if let Some(id) = cur.self_id {
-            if let Some(it) = db.items.get_mut(id as usize) {
-                it.child_first = child_first;
-                it.child_count = produced;
-            }
-        } else if let Some(slot) = cur.root_slot {
-            if let Some(sp) = db.root_spans.get_mut(slot) {
-                sp.first = child_first;
-                sp.count = produced;
-            }
-        }
+        scan_one_dir(cfg, r, cur, &mut db, &mut stack, &mut dirs, &mut scanned, &mut pb)?;
     }
     if r.cancel.load(Ordering::Relaxed) { return Err("已取消".to_owned()); }
     db.built_ms = now_ms();
-    // 目录大小 = 子树内全部文件字节和（自底向上一趟，见 `aggregate_sizes`）。
     aggregate_sizes(&mut db.items);
     db.build_grams();
     if cfg.search_path { db.build_path_grams(); }

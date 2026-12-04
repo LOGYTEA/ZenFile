@@ -516,9 +516,7 @@ fn draw_plugin_fx(d: &mut Draw, ctx: &Context) {
 }
 
 
-// ---------------------------------------------------------------------------
 // titlebar / tab strip (Windows Terminal inspired)
-// ---------------------------------------------------------------------------
 
 fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
     // One shared duration for every tab-strip transition. The exit replay used
@@ -682,10 +680,10 @@ fn draw_titlebar(d: &mut Draw, ui: &Ui, tree: &mut Node, role: u8) {
     } else if down && !gestures_busy {
         if let (Some(o), Some(pos)) = (drag_origin, latest) {
             if pos.distance(o) > 9.0 {
-                for (i, tab) in tabs.iter().enumerate().take(drawn) {
+                for (i, _tab) in tabs.iter().enumerate().take(drawn) {
                     if tab_rect(i).contains(o) && !close_rect(i).contains(o) {
                         let td = TabDrag {
-                            leaf: d.active_leaf, index: i, tab_id: tab.0,
+                            index: i,
                             origin: o, pos, to: i, out: false,
                         };
                         ghost = Some(td);
@@ -1037,15 +1035,10 @@ fn ui_customize_active(d: &Draw<'_>, tree: &Node) -> zenfile_core::plugins::UiCu
         &page)
 }
 
-// ---------------------------------------------------------------------------
 // command bar
-// ---------------------------------------------------------------------------
 
 /// 命令栏右侧簇：排序 / 查看 / 更多 + 插件 AI 按钮。
-///
-/// 关键：自定义按钮（用户改过顺序的栏）走 `native_chip_row`，旧实现只画那排
-/// 按钮就 return，右侧簇和 AI 按钮整段丢失，于是右边一大块空白、AI 键也
-/// 不见了。抽出这个函数，内置分支和自定义分支都调用它。
+/// 内置分支与自定义分支共用此入口，保证右侧簇始终绘制。
 fn draw_command_right_cluster(
     d: &mut Draw, ui: &Ui, _p: &Painter, t: Theme,
     rect: Rect, y: f32, h: f32, compact: bool, only_ai: bool,
@@ -1059,9 +1052,7 @@ fn draw_command_right_cluster(
         // 「更多」点开的也是菜单，箭头不能少（和左边自定义排同一规则）。
         (MonoIcon::More, "", MenuId::More, "cmd-more", true),
     ];
-    // 自定义按钮排里已经含排序 / 查看 / 更多时，不再重复画右侧簇——否则
-    // 会出现两份并叠在一起（用户实测「全挤成一坨」）。AI 按钮不在可拖拽
-    // 的 LayoutButton 枚举里，所以永远只由这里补画。
+    // 自定义排已含排序 / 查看 / 更多时跳过右侧簇；AI 按钮始终由此补画。
     for (g, label, menu, key, arrow) in right.into_iter().filter(|_| !only_ai) {
         let w = if label.is_empty() { 34.0 } else { rw };
         let r = Rect::from_min_size(egui::pos2(rx, y), egui::vec2(w, h));
@@ -1175,9 +1166,7 @@ fn draw_command_bar(d: &mut Draw, ui: &Ui, tree: &Node,
       if let Some(list) = custom {
         let h = COMMAND_H - 14.0;
         let y = rect.top() + 7.0;
-        // 紧凑与否按「左侧这排按钮排完后还剩多少空间」决定，而不是只看窗口
-        // 总宽：自定义排每格 78pt，10 项就 800pt，窗口 1200 时按总宽判不算
-        // 紧凑，右侧簇也带文字，两者直接叠在一起（用户实测「全挤成一坨」）。
+        // 紧凑判定按左侧按钮排完后的剩余空间计算，并考虑右侧簇占用。
         // 自定义排自带排序/查看/更多时，右侧只补 AI，不需要为整簇留位。
         let has_own_right = list.iter().any(|b| matches!(
             b, LayoutButton::Sort | LayoutButton::View | LayoutButton::More));
@@ -1252,7 +1241,7 @@ fn draw_command_bar(d: &mut Draw, ui: &Ui, tree: &Node,
                 if let Some(q) = d.ctx.input(|i| i.pointer.latest_pos()) {
                     if (q - o).length() > 6.0 {
                         d.press.radial_new = Some(RadialNew {
-                            leaf: d.active_leaf, center: main_r.center(), origin: o,
+                            leaf: d.active_leaf, center: main_r.center(),
                         });
                     }
                 }
@@ -1343,9 +1332,7 @@ fn draw_command_bar(d: &mut Draw, ui: &Ui, tree: &Node,
     // window; a 2px line here showed "0" for drags that never enqueued work.
 }
 
-// ---------------------------------------------------------------------------
 // address bar + search
-// ---------------------------------------------------------------------------
 
 /// 地址栏联想下拉。条目：图标 + 文本 + 右侧目标路径提示。
 /// 键盘上下键由调用方处理，这里只负责绘制与点击。

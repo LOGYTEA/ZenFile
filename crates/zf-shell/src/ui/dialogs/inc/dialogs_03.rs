@@ -154,9 +154,7 @@ fn draw_properties_content(
     actions.extend(draw_prop_tabs(d, ui, p, tabs_r, view.tab, flip_secs));
 
     // Compression-panel transitions keep the shorter vertical slide + veil.
-    // 按窗口实例隔离：旧代码用固定 key 在根 ctx 上共享 since_change 状态，
-    // 多开属性窗口时一个窗口切页就会让另一个窗口也蒙上半透明遮罩（整体变灰）。
-    // 用 page_gen 把动画状态限定到本窗口。
+    // 动画状态按窗口实例隔离，避免多窗口共享。
     let reveal = anim::since_change(d.ctx, ("prop-page-reveal", view.page_gen),
                                     (view.tab, view.compact.open), anim::SLOW);
     let vertical = if flipping { 1.0 } else { reveal };
@@ -267,16 +265,13 @@ pub(super) fn draw_properties_window(d: &mut Draw, ctx: &Context) {
     d.properties = views;
 }
 
-// ---------------------------------------------------------------------------
 // File-operation progress
-// ---------------------------------------------------------------------------
 
 struct OpSnap {
     id: u64,
     kind: OpKind,
     label: String,
     detail: String,
-    frac: f32,
     done: u64,
     total: u64,
     counting: bool,
@@ -326,6 +321,13 @@ fn op_status(error: Option<&str>, cancelled: bool, paused: bool,
     else if paused { "已暂停" }
     else if counting { "正在统计…" }
     else { "正在处理" }
+}
+
+/// 百分比按量级选精度。分母是几百 GB 时 0.1% 要等很久才跳一格，读起来就是
+/// 「进度不动」；低于 1% 用两位小数，让每一次真实写入都能被看见。
+fn fmt_pct(frac: f32) -> String {
+    let p = (frac * 100.0).clamp(0.0, 100.0);
+    if p < 1.0 { format!("{p:.2}%") } else { format!("{p:.1}%") }
 }
 
 /// 剩余时间的人话写法。
@@ -379,13 +381,7 @@ fn op_eta(secs: f32, remaining: f32, speed: f32,
 }
 
 /// 每帧送给 `opchart::record` 的系统侧数据，同时承载连续进度模型。
-///
-/// 旧实现用 50ms 窗口对 u64 计数器做差分求速率：计数器只在「完成一项」时
-/// 才动，窗口内的增量因此是一串 0 / 1 / 3 / 12 的整数跳变，算出来的速率
-/// 天然是方块波，再经过 EMA 也只是方块波的低频版本——这就是「一帧一帧
-/// 更新」的来源。现在改由 `opchart::ProgressView`（临界阻尼二阶跟随）
-/// 每帧推进：位置与速率都是时间上连续的，即使这一帧真值没变，曲线也在
-/// 按当前速率继续前进，视觉上等同于垂直同步下的连续更新。
+/// 进度位置与速率由 `ProgressView` 每帧推进，不依赖计数器跳变。
 #[derive(Clone, Default)]
 struct OpSampleState {
     view: opchart::ProgressView,
@@ -427,16 +423,8 @@ fn op_sample(d: &Draw, o: &OpSnap, sampling: bool) -> (opchart::Sample, f32) {
         m.get_temp_mut_or_default::<OpSampleState>(key)
             .advance(now, o.done, o.total, o.files_done as u64, sampling)
     });
-    // 系统侧指标只在真正采样时驱动，而且**不再每帧驱动**。
-    //
-    // 旧代码每帧都调一次 `procman::refresh`：它每次都会新建线程、拍一遍全系统
-    // 进程快照、给每个进程开句柄读 CPU / IO / 内存，还要做最多 32 次 Shell
-    // 图标提取。那是整帧里最重的调用，每秒 60 次地在文件操作期间和 worker
-    // 抢 CPU——用户感受到的「清空回收站卡一会儿」就是这么来的。
-    //
-    // 曲线本身已经由 `ProgressView` 逐帧插值，系统指标的原始采样频率根本
-    // 不需要跟帧率走：两者各自 800ms 内部节流，这里再加一道 250ms 的调用
-    // 间隔，把「每秒 60 次判断」压到「每秒 4 次」。
+    // 系统侧指标按采样节流驱动，避免逐帧刷新占用 CPU。
+    // 曲线插值由 ProgressView 负责；原始采样按内部节流与 250ms 间隔执行。
     if sampling {
         let tick = Id::new(("zf-op-sysmon-tick", o.id));
         let due = d.ctx.data_mut(|m| {
@@ -522,6 +510,7 @@ struct OpLegendLayout {
     mode: OpLegendMode,
     folded: usize,
     /// 图例块左端的硬下界（标题右边界 + 8），绘制与单测都按它判合规。
+    #[cfg_attr(not(test), allow(dead_code))]
     left_lim: f32,
 }
 
@@ -804,6 +793,7 @@ const OP_BLOCKS: [f32; 4] = [48.0, 34.0, 60.0, 122.0];
 /// 曲线卡与页脚之间留的呼吸间隙，从最后一个块里扣除。
 const OP_CHART_GAP: f32 = 8.0;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn op_content_bottom() -> f32 {
     OP_TITLE_H + OP_PAD_TOP + OP_BLOCKS.iter().sum::<f32>()
 }
@@ -904,13 +894,9 @@ fn draw_op_content(
                      else { t.text_sub };
     text(p, egui::pos2(x0, y + 14.0), Align2::LEFT_CENTER,
          status, 11.0, status_col);
-    // 大号百分比直接取连续进度值，不再套第二层缓动。
-    // 旧代码在连续值外面又走了一遍 `anim::number`：它的目标每帧都在变，
-    // 于是每帧都重置起点、`p` 永远接近 0，输出被钉在上一帧的值上，看起来
-    // 就是「百分比不动、只偶尔跳一格」。连续模型本身已经是 C¹ 的，再缓动
-    // 一次只会引入滞后，两处读数（百分比与曲线末端）也就对不上了。
+    // 大号百分比直接取连续进度值，避免二次缓动造成滞后。
     let pct_raw = cur.frac.clamp(0.0, 1.0);
-    let pct = format!("{:.1}%", pct_raw * 100.0);
+    let pct = fmt_pct(pct_raw);
     let pct_col = if o.cancelled { warn_col }
                   else if failed { t.danger }
                   else if o.finished { done_col }
@@ -1002,7 +988,6 @@ pub(super) fn draw_operations_window(d: &mut Draw, ctx: &Context) {
         kind: p.kind,
         label: p.label.clone(),
         detail: p.detail.clone(),
-        frac: p.fraction(),
         done: p.done.load(Ordering::Relaxed),
         total: p.effective_total(),
         counting: p.counting.load(Ordering::Relaxed),
@@ -1045,9 +1030,7 @@ pub(super) fn draw_operations_window(d: &mut Draw, ctx: &Context) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 格式化向导：独立 OS 视窗
-// ---------------------------------------------------------------------------
 
 /// 下拉选项：value 为写回 App 的值，label 为主标题，desc 为完整说明。
 /// 说明单独占一行，菜单宽度按卡片铺满，不再用省略号截断。
@@ -1429,7 +1412,5 @@ fn draw_format_content(
     actions
 }
 
-// ---------------------------------------------------------------------------
 // 空间占用分析：SpaceSniffer 风格独立视窗
-// ---------------------------------------------------------------------------
 

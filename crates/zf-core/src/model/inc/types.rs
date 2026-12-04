@@ -62,7 +62,7 @@ pub struct ColumnConfig {
     #[serde(default = "default_widths")]
     pub widths: [f32; 6],
     /// 名称列是否被用户手动调过宽。false = 弹性吸收剩余；true = 固定宽度，
-    /// 剩余转给最后一列。这样拖窄名称列也立即跟手。
+    /// 剩余转给最后一列。
     #[serde(default)]
     pub name_fixed: bool,
 }
@@ -576,6 +576,35 @@ impl SearchOptions {
     pub fn is_default(self) -> bool { self == Self::default() }
 }
 
+fn entry_matches(e: &Entry, needle: &str, needle_lower: &str, opt: SearchOptions) -> bool {
+    let name_ok = if opt.case_sensitive {
+        e.name.contains(needle)
+    } else {
+        e.name.to_ascii_lowercase().contains(needle_lower)
+    };
+    name_ok && opt.kind.is_none_or(|k| e.kind == k)
+        && (!opt.dirs_only || e.is_dir)
+        && (opt.min_kb == 0 || e.size >= opt.min_kb as u64 * 1024)
+        && (opt.max_kb == 0 || e.size <= opt.max_kb as u64 * 1024)
+}
+
+fn compare_by_key(
+    key: SortKey, a: &Entry, b: &Entry, a_key: &[char], b_key: &[char],
+) -> std::cmp::Ordering {
+    match key {
+        SortKey::Name => name_cmp_prepared(a_key, b_key, &a.name, &b.name),
+        SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Type => a.kind.label().cmp(b.kind.label()).then_with(|| {
+            name_cmp_prepared(a_key, b_key, &a.name, &b.name)
+        }),
+        SortKey::Size => a.size.cmp(&b.size),
+    }
+}
+
+fn position_of_path(visible: &[usize], entries: &[Entry], target: &std::path::Path) -> Option<usize> {
+    visible.iter().position(|&i| entries.get(i).map(|e| e.path == target).unwrap_or(false))
+}
+
 /// Bounded recursive search used by the advanced-search "递归搜索" switch.
 /// The current directory's own entries are already in the view, so this walks
 /// only SUB-directories. Hard caps keep a deep tree from stalling the shell.
@@ -604,19 +633,9 @@ pub fn recursive_search(root: &std::path::Path, needle: &str, opt: SearchOptions
             let Ok(ft) = de.file_type() else { continue; };
             if ft.is_dir() && depth < MAX_DEPTH { queue.push_back((de.path(), depth + 1)); }
             let Some(e) = Entry::from_dir_entry(&de) else { continue; };
-            let name_ok = if opt.case_sensitive {
-                e.name.contains(needle.trim())
-            } else {
-                e.name.to_ascii_lowercase().contains(&needle_lc)
-            };
-            let kind_ok = opt.kind.is_none_or(|k| e.kind == k);
-            let dir_ok = !opt.dirs_only || e.is_dir;
-            let min_ok = opt.min_kb == 0 || e.size >= opt.min_kb as u64 * 1024;
-            let max_ok = opt.max_kb == 0 || e.size <= opt.max_kb as u64 * 1024;
-            if name_ok && kind_ok && dir_ok && min_ok && max_ok {
-                out.push(e);
-                if out.len() >= MAX_RESULTS { break; }
-            }
+            if !entry_matches(&e, needle.trim(), &needle_lc, opt) { continue; }
+            out.push(e);
+            if out.len() >= MAX_RESULTS { break; }
         }
     }
     out
@@ -738,29 +757,12 @@ impl DirView {
         let opt = self.search;
         let needle = self.filter.trim().to_string();
         let needle_lower = needle.to_ascii_lowercase();
-        // `name_cmp` used to allocate two lowercase Strings, two Vec<char>
-        // and up to two numeric Strings on EVERY comparison. Streaming
-        // enumeration marks the view dirty on nearly every frame, so a large
-        // folder paid O(n log n) allocations on the UI thread. Build the
-        // lowercase char keys once (O(n)) and keep the comparator allocation
-        // free; the ordering is byte-for-byte identical.
+        // 预先生成小写字符键，避免每次比较重复分配；排序结果保持不变。
         let keys: Vec<Vec<char>> = entries.iter()
             .map(|e| e.name.to_ascii_lowercase().chars().collect())
             .collect();
         let mut idx: Vec<usize> = (0..entries.len())
-            .filter(|&i| {
-                let e = &entries[i];
-                let name_ok = needle.is_empty() || if opt.case_sensitive {
-                    e.name.contains(&needle)
-                } else {
-                    e.name.to_ascii_lowercase().contains(&needle_lower)
-                };
-                let kind_ok = opt.kind.is_none_or(|k| e.kind == k);
-                let dir_ok = !opt.dirs_only || e.is_dir;
-                let min_ok = opt.min_kb == 0 || e.size >= opt.min_kb as u64 * 1024;
-                let max_ok = opt.max_kb == 0 || e.size <= opt.max_kb as u64 * 1024;
-                name_ok && kind_ok && dir_ok && min_ok && max_ok
-            })
+            .filter(|&i| entry_matches(&entries[i], &needle, &needle_lower, opt))
             .collect();
         idx.sort_unstable_by(|&a, &b| {
             let ea = &entries[a];
@@ -768,14 +770,7 @@ impl DirView {
             let ord = match (ea.is_dir, eb.is_dir) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                _ => match key {
-                    SortKey::Name => name_cmp_prepared(&keys[a], &keys[b], &ea.name, &eb.name),
-                    SortKey::Modified => ea.modified.cmp(&eb.modified),
-                    SortKey::Type => ea.kind.label().cmp(eb.kind.label()).then_with(|| {
-                        name_cmp_prepared(&keys[a], &keys[b], &ea.name, &eb.name)
-                    }),
-                    SortKey::Size => ea.size.cmp(&eb.size),
-                },
+                _ => compare_by_key(key, ea, eb, &keys[a], &keys[b]),
             };
             if desc { ord.reverse() } else { ord }
         });
@@ -789,9 +784,9 @@ impl DirView {
     /// 找不到就保持 `reveal` 不变，等下一批流式条目或下一次加载再试。
     pub fn apply_reveal(&mut self, row_h: f32, per_row: usize) -> bool {
         let Some(target) = self.reveal.clone() else { return false };
-        let Some(pos) = self.visible.iter().position(|&ei| {
-            self.entries.get(ei).map(|e| e.path == target).unwrap_or(false)
-        }) else { return false };
+        let Some(pos) = position_of_path(&self.visible, &self.entries, &target) else {
+            return false;
+        };
         self.selection.clear();
         self.selection.insert(target);
         self.anchor = Some(pos);
@@ -804,9 +799,7 @@ impl DirView {
     pub fn apply_restore_selection(&mut self) -> bool {
         let Some(target) = self.restore_selection.clone() else { return false };
         if !self.complete { return false; }
-        let Some(pos) = self.visible.iter().position(|&ei| {
-            self.entries.get(ei).map(|e| e.path == target).unwrap_or(false)
-        }) else {
+        let Some(pos) = position_of_path(&self.visible, &self.entries, &target) else {
             self.restore_selection = None;
             return false;
         };
@@ -834,8 +827,18 @@ impl DirView {
     }
 }
 
-/// Natural-ish comparison so "file2" precedes "file10". The caller supplies
-/// the precomputed lowercase char keys, so a comparison allocates nothing.
+/// 比较 ASCII 数字段。
+fn compare_digit_runs(na: &[char], nb: &[char]) -> Option<std::cmp::Ordering> {
+    match (parse_u128_chars(na), parse_u128_chars(nb)) {
+        (Some(x), Some(y)) if x != y => Some(x.cmp(&y)),
+        _ => {
+            let o = na.cmp(nb);
+            (o != std::cmp::Ordering::Equal).then_some(o)
+        }
+    }
+}
+
+/// 自然序比较；大写转小写键由调用方预生成。
 fn name_cmp_prepared(ac: &[char], bc: &[char], a: &str, b: &str) -> std::cmp::Ordering {
     let mut i = 0;
     let mut j = 0;
@@ -845,17 +848,7 @@ fn name_cmp_prepared(ac: &[char], bc: &[char], a: &str, b: &str) -> std::cmp::Or
             let sj = j;
             while i < ac.len() && ac[i].is_ascii_digit() { i += 1; }
             while j < bc.len() && bc[j].is_ascii_digit() { j += 1; }
-            let na = &ac[si..i];
-            let nb = &bc[sj..j];
-            match (parse_u128_chars(na), parse_u128_chars(nb)) {
-                (Some(x), Some(y)) if x != y => return x.cmp(&y),
-                // Equal numbers (e.g. "01" vs "1") or an overflow still fall
-                // through to the lexicographic tie-break, exactly as before.
-                _ => {
-                    let o = na.cmp(nb);
-                    if o != std::cmp::Ordering::Equal { return o; }
-                }
-            }
+            if let Some(o) = compare_digit_runs(&ac[si..i], &bc[sj..j]) { return o; }
         } else {
             let o = ac[i].cmp(&bc[j]);
             if o != std::cmp::Ordering::Equal { return o; }

@@ -106,8 +106,6 @@ const FORMATS: &[FormatInfo] = &[
     FormatInfo { ext: "tar.lzma",name: "TAR.LZMA",   family: F::Other,    writable: false },
 ];
 
-pub fn formats() -> Vec<FormatInfo> { FORMATS.to_vec() }
-
 fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -168,13 +166,13 @@ pub fn volume_group(path: &str) -> Option<(String, u32)> {
 pub enum ArchiveClass {
     NotArchive,
     Single(String),
-    VolumePart { base: String, index: u32, format: String },
+    VolumePart { index: u32, format: String },
 }
 
 pub fn classify(path: &str) -> ArchiveClass {
     if let Some((base, index)) = volume_group(path) {
         let format = format_of(&base).unwrap_or_else(|| "auto".to_owned());
-        return ArchiveClass::VolumePart { base, index, format };
+        return ArchiveClass::VolumePart { index, format };
     }
     match format_of(path) {
         Some(format) => ArchiveClass::Single(format),
@@ -222,6 +220,22 @@ fn delete_volume_group(src: &Path) {
 
 // 7-Zip 后端
 
+#[cfg(windows)]
+fn first_existing<I: IntoIterator<Item = PathBuf>>(paths: I) -> Option<PathBuf> {
+    paths.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let Ok(path) = std::env::var("PATH") else { return None };
+    for dir in std::env::split_paths(&path) {
+        if let Some(p) = first_existing(names.iter().map(|name| dir.join(name))) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn sevenzip() -> Option<PathBuf> {
     if let Ok(g) = CUSTOM_7Z.lock() {
         if let Some(p) = g.as_ref() {
@@ -237,27 +251,16 @@ pub fn sevenzip() -> Option<PathBuf> {
         // 发行包内随附的组件优先（tools/deploy_7zip.py 会放到 exe 同目录）。
         if let Some(dir) = std::env::current_exe().ok()
             .and_then(|p| p.parent().map(Path::to_path_buf)) {
-            for exe in ["7za.exe", "7z.exe"] {
-                let q = dir.join(exe);
-                if q.is_file() { return Some(q); }
+            if let Some(p) = first_existing(["7za.exe", "7z.exe"].iter().map(|e| dir.join(e))) {
+                return Some(p);
             }
         }
-        for p in [
+        if let Some(p) = first_existing([
             r"C:\Program Files\7-Zip\7z.exe",
             r"C:\Program Files\7-Zip\7za.exe",
             r"C:\Program Files (x86)\7-Zip\7z.exe",
-        ] {
-            let q = PathBuf::from(p);
-            if q.is_file() { return Some(q); }
-        }
-        if let Ok(path) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path) {
-                for exe in ["7z.exe", "7za.exe"] {
-                    let q = dir.join(exe);
-                    if q.is_file() { return Some(q); }
-                }
-            }
-        }
+        ].iter().map(PathBuf::from)) { return Some(p); }
+        if let Some(p) = find_in_path(&["7z.exe", "7za.exe"]) { return Some(p); }
     }
     None
 }
@@ -309,19 +312,11 @@ pub fn bandizip() -> Option<PathBuf> {
         let q = PathBuf::from(p);
         if q.is_file() { return Some(q); }
     }
-    for p in [
+    if let Some(p) = first_existing([
         r"C:\Program Files\Bandizip\bz.exe",
         r"C:\Program Files (x86)\Bandizip\bz.exe",
-    ] {
-        let q = PathBuf::from(p);
-        if q.is_file() { return Some(q); }
-    }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let q = dir.join("bz.exe");
-            if q.is_file() { return Some(q); }
-        }
-    }
+    ].iter().map(PathBuf::from)) { return Some(p); }
+    if let Some(p) = find_in_path(&["bz.exe"]) { return Some(p); }
     None
 }
 
@@ -460,17 +455,6 @@ fn parse_central_dir(data: &[u8], start: usize, count: usize) -> Vec<ZipEntry> {
         if pos >= data.len() { break; }
     }
     out
-}
-
-/// 内存缓冲区版本，供写入后的自测与内建 GZip 路径复用。
-fn zip_entries(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
-    // EOCD 固定 22 字节，无注释时签名恰好位于 len-22；范围必须包含它。
-    let eocd = (0..=data.len().saturating_sub(22)).rev()
-        .find(|&i| read_u32(data, i) == Some(0x0605_4b50))
-        .ok_or_else(|| "不是有效的 ZIP 文件（未找到 EOCD）".to_owned())?;
-    let count = read_u32(data, eocd + 10).unwrap_or(0) as usize;
-    let start = read_u32(data, eocd + 16).unwrap_or(0) as usize;
-    Ok(parse_central_dir(data, start, count))
 }
 
 /// 只读 ZIP 的尾部（EOCD 最多 22 + 65535 字节）与中央目录。旧实现把整个

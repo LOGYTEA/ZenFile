@@ -67,8 +67,7 @@ fn column_layout(rect: Rect, zoom: f32, cfg: ColumnConfig, recycle_page: bool) -
         if !cfg.name_fixed {
             widths[ni] = (avail - others).max(120.0 * zoom);
         }
-        // 名称列永远留够图标 + 名字的位置：用户手动拖窄过（name_fixed）时也
-        // 不能窄到让文字压到图标上（截图里的「鬼探头」就是宽度被拖到很小）。
+        // 名称列保留图标与文字的最小宽度，避免文字压到图标上。
         widths[ni] = widths[ni].max(180.0 * zoom);
     } else if !widths.is_empty() {
         // 名称列被隐藏（正常不会发生）：最后一列吃掉剩余空间。
@@ -183,7 +182,6 @@ fn draw_header(d: &mut Draw, ui: &Ui, rect: Rect, sort: SortKey, desc: bool,
                         } else {
                             submitted.widths[c.id.index()]
                         },
-                        active: true,
                     });
                 }
             }
@@ -242,7 +240,7 @@ fn draw_header(d: &mut Draw, ui: &Ui, rect: Rect, sort: SortKey, desc: bool,
                         .unwrap_or(c.id.index());
                     d.press.column_drag = Some(ColumnDrag {
                         from: from_slot, to: from_slot, id: c.id,
-                        origin, active: true, order: cfg.order,
+                        order: cfg.order,
                         grab_dx: origin.x - c.x,
                     });
                     // 新的拖动从原槽位起步，不要继承上次拖动残留的跟随值。
@@ -617,9 +615,7 @@ fn paint_special_markers(d: &mut Draw, p: &Painter, e: &Entry, ir: Rect, lift: f
     }
 }
 
-// ---------------------------------------------------------------------------
 // 「大小」列的占用条：索引驱动的霓虹条 / 扫光（未索引时的缓冲动画）
-// ---------------------------------------------------------------------------
 
 /// 占用条的高度（视觉比例与行高都不动，只在这里微调）。
 const SIZE_BAR_H: f32 = 3.0;
@@ -760,10 +756,7 @@ fn size_bar_model(
             let size = if e.is_dir { child.map(|c| c.size).unwrap_or(0) } else { e.size };
             SizeBar::Solid(share_of(size, total))
         }
-        // 未收录。**文件不能退化成空轨道**：目录已经进了索引、但这个文件因为
-        // 刚新建 / 刚改名 / 被 exclude 挡住而 k=2 时，旧实现（索引未启用）画的
-        // 是比例条，这里用宿主自己手里的 `e.size` 补回同一条普通蓝条。
-        // 目录没有可信的子树字节和，只剩极淡的轨道。
+        // 未收录文件仍按自身 size 画普通比例条；目录无可信字节和时只画轨道。
         _ => if e.is_dir { SizeBar::Track } else { SizeBar::Plain(share_of(e.size, total)) },
     }
 }
@@ -929,8 +922,7 @@ fn paint_row(
     let cells = if d.pane_cells.is_empty() {
         animated_column_cells(d.ctx, rect, zoom, effective_column_cfg(d), recycle_page, d.pane_anim_salt)
     } else { d.pane_cells.clone() };
-    // 名称列被拖动重排后不一定在第一列：图标、文件名都必须落在它自己的
-    // 单元格里，否则表头变了、数据行的名字还钉在最左边（截图里的错位）。
+    // 图标与文件名按各自单元格定位，避免列重排后名称仍停在首列。
     let name_cell = cells.iter().find(|c| c.id == ColumnId::Name);
     // `name_x` 是单元格左缘，图标自己再内缩 ROW_ICON_INSET；回退值不能
     // 预先加上这个内缩，否则名称列缺席时整组会右移 10pt。
@@ -1184,9 +1176,7 @@ fn row_actions(d: &mut Draw, ui: &Ui, rect: Rect, name_end: f32, e: &Entry, resp
     }
 }
 
-// ---------------------------------------------------------------------------
 // 文件预览：按键遮罩层 + 悬停贴边浮层
-// ---------------------------------------------------------------------------
 
 /// 预览内容。图片 / 文档给纹理，文本给字符串，都不行就说明原因。
 enum PreviewBody {

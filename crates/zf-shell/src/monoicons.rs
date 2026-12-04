@@ -14,7 +14,14 @@ use std::sync::{Mutex, OnceLock};
 pub enum MonoIcon {
     Add, Subtract, Cut, Copy, Paste, Rename, Share, Delete,
     Sort, View, More, Grid, AppsList, AppsListDetail, ChevronDown,
-    Open, Refresh, Info, ChevronRight, FolderAdd,
+    Open, Refresh, Info,
+    /// 通知中心铃铛。
+    Alert,
+    /// 控制中心推子。
+    Options,
+    ChevronRight, FolderAdd,
+    /// 勾选标记：表示已启用，不表示收藏。
+    Checkmark,
     FolderOpen, Settings, Dismiss, Document, Clock, Tag, Filter, Link, Pin,
     PanelLeft, PanelRight, Navigation, Text, NumberRow, Apps, Question,
     Shield, Puzzle, Color, Moon, Sun, Eye, EyeOff, HardDrive, Cloud,
@@ -27,6 +34,17 @@ pub enum MonoIcon {
     Spark,
     /// 语音输入。
     Mic,
+    /// 设置页语义图标。
+    Speaker2, SpeakerMute, Wifi1, Bluetooth, Print, Camera, Desktop,
+    Battery10, PlugConnected, Cursor, XboxController, Accessibility, Location,
+    Image, LockClosed, Person, People, History, Pause, ZoomIn, Globe, Megaphone,
+    Calendar, Video, Key, Record,
+    /// 处理器 / 主板。
+    Board,
+    /// 数据曲线、清空回收站、发布、关机。
+    DataLine, BinFull, Rocket, Power,
+    /// 逆时针箭头：撤销、恢复。
+    ArrowCounterclockwise,
     /// 品牌标志（模型提供商目录用）。
     BrandDeepseek, BrandOllama, BrandOpenrouter, BrandAnthropic, BrandQwen,
     BrandKimi, BrandMinimax, BrandMistral, BrandBaidu, BrandBytedance,
@@ -54,8 +72,11 @@ impl MonoIcon {
         (MonoIcon::Open, "open"),
         (MonoIcon::Refresh, "refresh"),
         (MonoIcon::Info, "info"),
+        (MonoIcon::Alert, "alert"),
+        (MonoIcon::Options, "options"),
         (MonoIcon::ChevronRight, "chevron_right"),
         (MonoIcon::FolderAdd, "folder_add"),
+        (MonoIcon::Checkmark, "checkmark"),
         (MonoIcon::FolderOpen, "folder_open"),
         (MonoIcon::Settings, "settings"),
         (MonoIcon::Dismiss, "dismiss"),
@@ -94,6 +115,38 @@ impl MonoIcon {
         (MonoIcon::StarFill, "star_fill"),
         (MonoIcon::Spark, "spark"),
         (MonoIcon::Mic, "mic"),
+        (MonoIcon::Speaker2, "speaker_2"),
+        (MonoIcon::SpeakerMute, "speaker_mute"),
+        (MonoIcon::Wifi1, "wifi_1"),
+        (MonoIcon::Bluetooth, "bluetooth"),
+        (MonoIcon::Print, "print"),
+        (MonoIcon::Camera, "camera"),
+        (MonoIcon::Desktop, "desktop"),
+        (MonoIcon::Battery10, "battery_10"),
+        (MonoIcon::PlugConnected, "plug_connected"),
+        (MonoIcon::Cursor, "cursor"),
+        (MonoIcon::XboxController, "xbox_controller"),
+        (MonoIcon::Accessibility, "accessibility"),
+        (MonoIcon::Location, "location"),
+        (MonoIcon::Image, "image"),
+        (MonoIcon::LockClosed, "lock_closed"),
+        (MonoIcon::Person, "person"),
+        (MonoIcon::People, "people"),
+        (MonoIcon::History, "history"),
+        (MonoIcon::Pause, "pause"),
+        (MonoIcon::ZoomIn, "zoom_in"),
+        (MonoIcon::Globe, "globe"),
+        (MonoIcon::Megaphone, "megaphone"),
+        (MonoIcon::Calendar, "calendar"),
+        (MonoIcon::Video, "video"),
+        (MonoIcon::Key, "key"),
+        (MonoIcon::Record, "record"),
+        (MonoIcon::Board, "board"),
+        (MonoIcon::DataLine, "data_line"),
+        (MonoIcon::BinFull, "bin_full"),
+        (MonoIcon::Rocket, "rocket"),
+        (MonoIcon::Power, "power"),
+        (MonoIcon::ArrowCounterclockwise, "arrow_counterclockwise"),
         (MonoIcon::BrandDeepseek, "deepseek"),
         (MonoIcon::BrandOllama, "ollama"),
         (MonoIcon::BrandOpenrouter, "openrouter"),
@@ -176,7 +229,6 @@ pub struct MonoIconCache {
     clock: u64,
 }
 
-
 impl MonoIconCache {
     pub fn get(
         &mut self, ctx: &Context, icon: MonoIcon, px: u32, color: Color32,
@@ -217,5 +269,32 @@ impl MonoIconCache {
         Some(tex)
     }
 
+    /// 单色图标缓存占用字节；状态栏统计暂未接入读取方。
+    #[allow(dead_code)]
     pub fn used_bytes(&self) -> usize { self.used }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{recolor, MonoIcon};
+
+    /// 只替换 6 位色值；8 位带 alpha 的色值会被压成 6 位，资源里不许出现。
+    #[test]
+    fn recolor_replaces_only_supported_colours() {
+        let src = r##"<path fill="#FF0000" stroke="currentColor" data="#12345" opacity="#ABCDEF10"/>"##;
+        let expected = r##"<path fill="#112233" stroke="#112233" data="#12345" opacity="#112233"/>"##;
+        assert_eq!(recolor(src, "#112233"), expected);
+    }
+
+    /// 资源缺失时 svg() 静默返回 None，图标会画成空白，只能靠这条测试兜住。
+    #[test]
+    fn every_registered_icon_has_its_asset() {
+        let root = crate::loader::asset("fluent-mono");
+        assert!(root.is_dir(), "图标资源目录不存在: {}", root.display());
+        for (icon, key) in MonoIcon::ALL {
+            let dir = if *key == "ft-win" { "filetypes" } else { "fluent-mono" };
+            let path = crate::loader::asset(dir).join(format!("{key}.svg"));
+            assert!(path.is_file(), "{icon:?} 缺少资源 {}", path.display());
+        }
+    }
 }

@@ -305,9 +305,7 @@ pub fn pulse(ctx: &Context, key: impl Hash, token: impl Hash, secs: f32) -> f32 
     1.0 - since_change(ctx, key, token, secs)
 }
 
-// ---------------------------------------------------------------------------
 // colour / geometry helpers
-// ---------------------------------------------------------------------------
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -322,8 +320,6 @@ pub fn dim(c: Color32, t: f32) -> Color32 {
     let a = (c.a() as f32 * t.clamp(0.0, 1.0)).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
-
-pub fn over(under: Color32, above: Color32, t: f32) -> Color32 { mix(under, above, t) }
 
 pub fn shift(r: Rect, dx: f32, dy: f32) -> Rect { r.translate(Vec2::new(dx, dy)) }
 

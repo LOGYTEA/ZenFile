@@ -6,7 +6,7 @@ mod extras {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-        DeleteDC, DrawTextW, FillRect, GetDC, ReleaseDC,
+        DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC,
         SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
         BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_NOPREFIX,
         DT_SINGLELINE, DT_VCENTER, HBRUSH, HBITMAP, HDC, HGDIOBJ, HFONT,
@@ -191,6 +191,21 @@ mod extras {
         }
         fn hide(&self) { unsafe { ShowWindow(self.hwnd, SW_HIDE); } }
     }
+    impl Drop for TabGhost {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.dc.is_null() {
+                    if !self.old_bmp.is_null() { SelectObject(self.dc, self.old_bmp); }
+                    if !self.old_font.is_null() { SelectObject(self.dc, self.old_font); }
+                }
+                if !self.bmp.is_null() { DeleteObject(self.bmp); }
+                if !self.font.is_null() { DeleteObject(self.font); }
+                if !self.brush.is_null() { DeleteObject(self.brush); }
+                if !self.dc.is_null() { DeleteDC(self.dc); }
+                if !self.hwnd.is_null() { DestroyWindow(self.hwnd); }
+            }
+        }
+    }
     unsafe impl Send for TabGhost {}
 
     pub fn tab_ghost_show(text: &str, x: i32, y: i32) {
@@ -202,6 +217,12 @@ mod extras {
     }
     pub fn tab_ghost_hide() {
         if let Some(gt) = GHOST.lock().unwrap().as_ref() { gt.hide(); }
+        tab_ghost_dispose();
+    }
+    /// static 永不析构，Drop 不会自己跑：显式置 None 才真正释放 GDI 句柄。
+    /// 下次 show 会走 `TabGhost::new()` 重建，因此隐藏时释放是安全的。
+    pub fn tab_ghost_dispose() {
+        if let Ok(mut g) = GHOST.lock() { *g = None; }
     }
 
     pub fn file_flags(path: &std::path::Path) -> (bool, bool) {
@@ -311,6 +332,20 @@ pub fn read_file_clipboard() -> Option<(Vec<PathBuf>, bool)> {
     { None }
 }
 
+/// 系统剪贴板的变更序号：每次有程序改内容它都会变。0 表示查询失败。
+pub fn clipboard_sequence() -> u32 {
+    #[cfg(windows)]
+    { win::clipboard_sequence() }
+    #[cfg(not(windows))]
+    { 0 }
+}
+
+/// 系统剪贴板自 `last`（本窗口写入后记下的序号）之后是否被别人改过。
+/// 查询失败按「改过」处理，沿用旧的同步行为。
+pub fn clipboard_changed(last: Option<u32>, now: u32) -> bool {
+    now == 0 || last != Some(now)
+}
+
 /// True when the physical cursor has left ZenFile's main window. The UI uses
 /// this to hand a drag over to Windows OLE.
 pub fn cursor_outside_window() -> bool {
@@ -366,4 +401,21 @@ pub fn pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
     // `outer_rect` is in logical points on the virtual screen; the cursor is
     // in physical pixels. Convert both into the same logical window space.
     Some(egui::pos2(x as f32 / ppp - r.left(), y as f32 / ppp - r.top()))
+}
+
+#[cfg(test)]
+mod clipboard_seq_tests {
+    use super::clipboard_changed;
+
+    #[test]
+    fn own_write_is_not_superseded_by_the_system_clipboard() {
+        // 本窗口写完剪贴板后序号记成 7：序号没变就不能让系统内容盖掉。
+        assert!(!clipboard_changed(Some(7), 7));
+        // 别的程序改过（序号跳了）就要改用它的内容。
+        assert!(clipboard_changed(Some(7), 8));
+        // 从没写过：系统内容可以直接用。
+        assert!(clipboard_changed(None, 8));
+        // 查询失败按「被改过」处理，保持旧的同步行为。
+        assert!(clipboard_changed(Some(7), 0));
+    }
 }

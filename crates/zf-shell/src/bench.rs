@@ -36,6 +36,7 @@ pub fn mark(stage: &'static str) {
     if let Ok(mut g) = MARKS.lock() { g.push(Mark { stage, us }); }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn reset() {
     if let Ok(mut g) = MARKS.lock() { g.clear(); }
 }
@@ -64,9 +65,7 @@ pub fn dump_to(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-// ---------------------------------------------------------------------------
 // 传输吞吐测量
-// ---------------------------------------------------------------------------
 
 use std::path::Path;
 

@@ -832,9 +832,7 @@ fn draw_tasks_bar(d: &mut Draw, ui: &Ui, r: Rect) {
     if released_r(d, &resp) { emit(d, Action::RefreshTaskManager); }
 }
 
-/// 右键拖拽在空白处起手时的目标。真实目录 / 盘符直接用；虚拟页
-/// （此电脑 / 设置 / 任务 / 回收站）返回它自己——分屏里照样能把这一页
-/// 开成新窗格，否则在这种页面上整条手势会看起来「没反应」。
+/// 右键拖拽起手目标；虚拟页返回自身，支持在分屏中打开。
 fn split_fallback_target(path: &Path) -> Option<PathBuf> {
     if crate::cloud::path::cloud_namespace_candidate(path) {
         return is_cloud(path).then(|| path.to_path_buf());
@@ -954,10 +952,7 @@ fn marquee_band(d: &mut Draw, ui: &Ui, leaf: u64, body: Rect) {
         i.pointer.latest_pos(),
         i.modifiers.ctrl || i.modifiers.command,
     ));
-    // 快速单击时「按下」和「松开」可能落在同一帧：那一帧 `primary_down()`
-    // 已经是 false。起手判定必须也认这个松开帧，否则会话根本没建立，后面的
-    // 「空白单击取消选中」就被 `let Some(m) = ... else` 直接跳过（用户实测
-    // 手速快时点空白取消不掉）。
+    // 快速按下与松开同帧时也要建立会话，否则空白单击取消选中失效。
     if d.press.marquee.is_none() && marquee_frame_armed(down, rel)
         && d.press.file_drag.is_none() && d.press.layout_drag.is_none()
         && d.press.radial_new.is_none() {
@@ -1142,9 +1137,7 @@ fn right_drag_split(d: &mut Draw, leaf: u64, body: Rect) {
     // 起点：App 在右键按下时记录的 `secondary_origin` 与 egui 的
     // press_origin 应当是同一帧同一个点，取先有的那个。
     let mut origin = d.press.secondary_origin.or(egui_origin);
-    // 兜底：某些输入路径下（行内控件先吃掉了按下事件）两个来源都可能为空，
-    // 但 `secondary_down()` 已经是 true。这时把**本轮按住后第一次看到的光标**
-    // 当作起点，否则手势永远起不来（实测这正是「完全没反应」的原因）。
+    // 两个来源都为空时，用本轮首次看到的光标作为起点。
     if down && origin.is_none() {
         if d.press.secondary_seen.is_none() {
             d.press.secondary_seen = latest;
@@ -1222,7 +1215,6 @@ fn right_drag_split(d: &mut Draw, leaf: u64, body: Rect) {
             d.press.split_drag = Some(SplitDrag {
                 leaf,
                 paths: vec![path],
-                origin: o,
                 side,
                 body,
             });
@@ -1274,7 +1266,7 @@ fn split_half_rect(body: Rect, side: u8) -> Rect {
 fn draw_split_drag_preview(d: &mut Draw) {
     let Some(sd) = d.press.split_drag.as_ref() else { return; };
     let side = sd.side;
-    // 进入死区时照样推进淡出，回到边缘圈才不会「啪」地弹出来。
+    // 进入死区时继续推进淡出，回到边缘圈平滑恢复。
     let a = anim::fade(d.ctx, "zf-split-drag", side.is_some(), anim::FAST);
     let Some(side) = side else { return; };
     if a < 0.001 { return; }
@@ -1342,7 +1334,7 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
         Open(PathBuf, bool),
         Properties(PathBuf),
         Rename(PathBuf),
-        Drag(Vec<PathBuf>, Pos2, bool),
+        Drag(Vec<PathBuf>, bool),
         /// 行右键：选中该行并弹出上下文菜单（回收站页换成 Recycle 菜单）。
         Context(PathBuf, Pos2),
     }
@@ -1363,17 +1355,13 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
     // 名称列就会和表头错开几十像素。
     d.pane_cells = column_layout(rect, z, effective_column_cfg(d), recycle_page);
 
-    // 分屏时这一块必须裁在自己的矩形里：`new_child` 只改布局区，不裁绘制，
-    // 两栏的内容会互相画到对方身上（第一版就是这样叠成一团的）。
+    // 绘制必须裁剪到自身矩形，避免两栏互相覆盖。
     let mut pane_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     pane_ui.set_clip_rect(rect);
     let ui = &mut pane_ui;
-    // 分屏时每个窗格顶上一条自己的标题栏：左边是这一栏的目录名，右边是
-    // 「交换 / 关闭」。之前把两个图标浮在列表右上角，既压住列头也关不掉。
     let mut top = rect.top();
     if d.leaf_count > 1 {
-        // 标题栏入场：跟着窗格一起淡入并轻微上滑，分屏裂开时不是「啪」地
-        // 多出一条灰条。token 用 leaf id，只在窗格首次出现时播一次。
+        // 每个窗格独立标题栏；入场动画按 leaf id 只播一次。
         let bar_in = anim::since_change(d.ctx, ("pane-bar-in", leaf), leaf, 0.20);
         if bar_in < 1.0 { d.ctx.request_repaint(); }
         let bar = Rect::from_min_size(
@@ -1589,9 +1577,7 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
                                 Vec::new()
                             };
                             if paths.is_empty() { paths.push(e.path.clone()); }
-                            let origin = d.ctx.input(|i| i.pointer.latest_pos())
-                                .unwrap_or(item_rect.center());
-                            intents.push(RowIntent::Drag(paths, origin, drag_copy));
+                            intents.push(RowIntent::Drag(paths, drag_copy));
                         } else if alt_double_release(d, item_rect, d.cfg.rename_click_ms) {
                             intents.push(RowIntent::Properties(e.path.clone()));
                         } else if double_released_within(d, item_rect, d.cfg.rename_click_ms) {
@@ -1723,14 +1709,14 @@ fn draw_dir_body(d: &mut Draw, ui: &mut Ui, pane: &mut Pane, rect: Rect) {
             RowIntent::Rename(path) => {
                 emit(d, Action::RenameStart { leaf, path: Some(path) });
             }
-            RowIntent::Drag(paths, origin, copy) => {
+            RowIntent::Drag(paths, copy) => {
                 if !crate::cloud::path::local_paths_allowed(&paths) {
                     crate::notify::push(crate::cloud::path::CLOUD_LOCAL_OPERATION_MESSAGE.into(), true);
                     continue;
                 }
                 d.press.marquee = None;
                 d.press.file_drag = Some(FileDrag {
-                    leaf, paths, origin, active: true, copy, stage: false,
+                    leaf, paths, active: true, copy, stage: false,
                 });
                 d.ctx.request_repaint();
             }

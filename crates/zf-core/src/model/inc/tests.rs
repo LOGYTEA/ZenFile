@@ -77,7 +77,6 @@ mod archive_view_tests {
         assert_eq!(v.iter().find(|x| x.rel == "目录一/子目录A/更深层/最深层.txt")
                    .unwrap().name, "目录一/子目录A/更深层/最深层.txt");
         assert!(v.iter().find(|x| x.rel == "目录一/子目录A/更深层").unwrap().is_dir);
-        // 无重复
         let mut uniq = std::collections::HashSet::new();
         assert!(v.iter().all(|x| uniq.insert(x.rel.as_str())));
     }
@@ -148,7 +147,6 @@ mod reader_path_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod drive_name_tests {
     use super::*;
@@ -261,7 +259,6 @@ mod column_serde_tests {
         assert!(s.contains("widths"), "序列化必须含 widths: {s}");
         let back: ColumnConfig = serde_json::from_str(&s).unwrap();
         assert!((back.widths[1] - 200.0).abs() < 0.01);
-        // 老配置无 widths 也能读，走默认宽度。
         let old = r#"{"order":["Name","Modified","Type","Size","Extension","Location"],"visible":[true,true,true,true,false,false]}"#;
         let migrated: ColumnConfig = serde_json::from_str(old).unwrap();
         assert!((migrated.widths[1] - 152.0).abs() < 0.01);
@@ -291,12 +288,10 @@ mod split_tree_tests {
     fn swap_flips_the_two_halves() {
         let mut n = two_panes();
         assert_eq!(order(&n), vec![1, 2]);
-        // 从任一半发起都能换
         assert!(n.swap_children_containing(1));
         assert_eq!(order(&n), vec![2, 1]);
         assert!(n.swap_children_containing(2));
         assert_eq!(order(&n), vec![1, 2]);
-        // 单窗格没有可换的
         assert!(!leaf(9).swap_children_containing(9));
     }
 
@@ -309,15 +304,12 @@ mod split_tree_tests {
 
     #[test]
     fn either_side_can_be_closed() {
-        // 右边（b）关掉 → 剩左
         let mut n = two_panes();
         assert_eq!(n.close_leaf(2), Some(1));
         assert_eq!(order(&n), vec![1]);
-        // 左边（a）关掉 → 剩右
         let mut n = two_panes();
         assert_eq!(n.close_leaf(1), Some(2));
         assert_eq!(order(&n), vec![2]);
-        // 只剩一个窗格时不能再关
         let mut single = leaf(1);
         assert_eq!(single.close_leaf(1), None);
     }
@@ -364,7 +356,6 @@ mod reveal_tests {
         v.reveal = Some(PathBuf::from("C:/d/late.txt"));
         assert!(!v.apply_reveal(20.0, 1), "目标还没到，不能消费");
         assert!(v.reveal.is_some());
-        // 流式枚举补上目标之后应命中
         v.push_batch(vec![entry("C:/d/late.txt", false)]);
         v.reindex();
         assert!(v.apply_reveal(20.0, 1));
@@ -458,26 +449,22 @@ mod bar_button_edit_tests {
     #[test]
     fn move_and_remove_keep_the_expected_order() {
         let mut c = LayoutConfig::default();
-        // 文件操作栏默认有 10 个按钮。
         let bar = c.blocks(LayoutDock::Top).into_iter()
             .find(|b| b.kind == LayoutKind::CommandBar).map(|b| b.id).expect("命令栏");
         let orig: Vec<LayoutButton> = c.bar_buttons(bar).iter().map(|x| x.btn).collect();
         assert!(orig.len() >= 3);
 
-        // 上移第二个按钮到第一位。
         let second_id = c.bar_buttons(bar)[1].id;
         assert!(c.move_bar_button(second_id, bar, 0));
         let after_up: Vec<LayoutButton> = c.bar_buttons(bar).iter().map(|x| x.btn).collect();
         assert_eq!(after_up[0], orig[1], "第二个应上移到首位");
         assert_eq!(after_up[1], orig[0], "原来的第一个后移");
 
-        // 下移：现在第一位（是原第二个）下移一格，回到原位。
         let first_id = c.bar_buttons(bar)[0].id;
         assert!(c.move_bar_button(first_id, bar, 2));
         let back: Vec<LayoutButton> = c.bar_buttons(bar).iter().map(|x| x.btn).collect();
         assert_eq!(back, orig, "上移再下移应回到原顺序");
 
-        // 删除一项。
         let del_id = c.bar_buttons(bar)[0].id;
         let removed = c.remove_bar_button(del_id);
         assert!(removed.is_some());

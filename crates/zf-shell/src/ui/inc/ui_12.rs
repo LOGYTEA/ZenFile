@@ -1,3 +1,22 @@
+/// 云盘弹层的统一遮罩与卡片底板。
+fn paint_cloud_shell(p: &Painter, t: Theme, screen: Rect, a: f32, card: Rect, shadow: bool) {
+    p.rect_filled(screen, CornerRadius::ZERO,
+                  Color32::from_black_alpha((78.0 * a) as u8));
+    if shadow {
+        for i in (1..=3).rev() {
+            let sh = card
+                .expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
+                .translate(egui::vec2(0.0, i as f32 * 2.0));
+            p.rect_filled(sh, CornerRadius::same(14),
+                          Color32::from_black_alpha((9.0 * a) as u8));
+        }
+    }
+    p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
+    p.rect_stroke(card, CornerRadius::same(12),
+                  Stroke::new(1.0_f32, anim::dim(t.border, a)),
+                  egui::StrokeKind::Inside);
+}
+
 /// 粘贴冲突卡片：目标目录已有同名项。四个动作「取消 / 跳过 / 保留两者 /
 /// 替换」，Enter 默认「替换」（与 Explorer 回车语义一致）。
 fn draw_confirm_paste_conflict(d: &mut Draw, ctx: &Context) {
@@ -18,18 +37,7 @@ fn draw_confirm_paste_conflict(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(sr, CornerRadius::ZERO,
-                          Color32::from_black_alpha((86.0 * a) as u8));
-            for i in (1..=3).rev() {
-                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
-                    .translate(egui::vec2(0.0, i as f32 * 2.0));
-                p.rect_filled(sh, CornerRadius::same(14),
-                              Color32::from_black_alpha((9.0 * a) as u8));
-            }
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
-            p.rect_stroke(card, CornerRadius::same(12),
-                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
-                          egui::StrokeKind::Inside);
+            paint_confirm_card_shell(p, t, sr, a, card);
 
             let inner = card.shrink(22.0);
             let badge = Rect::from_min_size(inner.min, egui::vec2(38.0, 38.0));
@@ -127,18 +135,7 @@ fn draw_confirm_folder_verb(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(sr.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(sr, CornerRadius::ZERO,
-                          Color32::from_black_alpha((86.0 * a) as u8));
-            for i in (1..=3).rev() {
-                let sh = card.expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
-                    .translate(egui::vec2(0.0, i as f32 * 2.0));
-                p.rect_filled(sh, CornerRadius::same(14),
-                              Color32::from_black_alpha((9.0 * a) as u8));
-            }
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, a));
-            p.rect_stroke(card, CornerRadius::same(12),
-                          Stroke::new(1.0_f32, anim::dim(t.border, a)),
-                          egui::StrokeKind::Inside);
+            paint_confirm_card_shell(p, t, sr, a, card);
 
             let inner = card.shrink(22.0);
             let badge = Rect::from_min_size(inner.min, egui::vec2(38.0, 38.0));
@@ -281,20 +278,7 @@ fn draw_cloud_login(d: &mut Draw, ctx: &Context) {
     let descriptor = crate::cloud::PROVIDERS
         .iter()
         .find(|descriptor| descriptor.id == provider);
-    let fallback_name = {
-        #[cfg(debug_assertions)]
-        {
-            if provider == "mock" {
-                "mock（调试）"
-            } else {
-                "云盘"
-            }
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            "云盘"
-        }
-    };
+    let fallback_name = "云盘";
     let provider_name = descriptor
         .map(|descriptor| descriptor.display_name)
         .unwrap_or(fallback_name);
@@ -324,28 +308,7 @@ fn draw_cloud_login(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(screen.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_black_alpha((78.0 * open) as u8),
-            );
-            for i in (1..=3).rev() {
-                let shadow = card
-                    .expand2(egui::vec2(i as f32 * 2.0, i as f32 * 2.0))
-                    .translate(egui::vec2(0.0, i as f32 * 2.0));
-                p.rect_filled(
-                    shadow,
-                    CornerRadius::same(14),
-                    Color32::from_black_alpha((9.0 * open) as u8),
-                );
-            }
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, open));
-            p.rect_stroke(
-                card,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, anim::dim(t.border, open)),
-                egui::StrokeKind::Inside,
-            );
+            paint_cloud_shell(p, t, screen, open, card, true);
 
             let inner = card.shrink(20.0);
             paint_icon(
@@ -704,18 +667,7 @@ fn draw_cloud_logout_confirm(d: &mut Draw, ctx: &Context) {
             let (_, _full) = ui.allocate_exact_size(screen.size(), Sense::click());
             let p = ui.painter().clone();
             let p = &p;
-            p.rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_black_alpha((78.0 * open) as u8),
-            );
-            p.rect_filled(card, CornerRadius::same(12), anim::dim(t.popup, open));
-            p.rect_stroke(
-                card,
-                CornerRadius::same(12),
-                Stroke::new(1.0_f32, anim::dim(t.border, open)),
-                egui::StrokeKind::Inside,
-            );
+            paint_cloud_shell(p, t, screen, open, card, false);
 
             let inner = card.shrink(20.0);
             text(
@@ -1336,25 +1288,10 @@ fn draw_search_panel(d: &mut Draw, ctx: &Context, tree: &Node) {
         });
 }
 
-// ---------------------------------------------------------------------------
 // popup menus
-// ---------------------------------------------------------------------------
 
-/// 独立菜单窗口的显隐闸门：保证「圆角区域」与窗口**当前的真实尺寸**一致。
-///
-/// 为什么必须有这一步：Win10 的 glow 交换链没有逐像素 alpha，独立窗口的
-/// 清屏色是不透明黑，卡片圆角之外的像素就是纯黑楔形（用户说的「边角黑色
-/// 不明物」）。唯一能让那圈像素真透明的手段是 `SetWindowRgn` 圆角裁剪。
-/// 因此每次区域都按 OS 窗口的真实客户区重建，尺寸一变就重装，重装成功才
-/// 允许显示；实测装区域这一帧窗口都还处在隐藏的预热帧里。
-/// 返回这一帧真正要传给 `ViewportBuilder` 的显隐。
-/// 弹层窗口的「借背景」底：抓窗口背后（弹层还在隐藏时）的真实屏幕像素，
-/// 铺成整窗底层贴图，卡片自绘的圆角抗锯齿边叠在它上面。
-///
-/// Win10 的 glow 交换链没有逐像素 alpha，`SetWindowRgn` 只能给出像素级锯齿
-/// 的硬边 —— 这就是「右上角脏、坑坑洼洼」。改用背景贴图后，卡片圆角的
-/// 抗锯齿像素混的是**真实背景色**，肉眼与真透明一致。抓不到就返回 `None`，
-/// 调用点退回整窗纯色铺底（旧行为，不会出现黑角）。
+/// 独立菜单窗口的显隐闸门与背景贴图。
+/// 按当前客户区尺寸重建圆角区域，并把隐藏帧抓取的背景像素铺成整窗底层。
 fn menu_patch(ctx: &Context, title: &str, slot: Id, hidden: bool) -> Option<egui::TextureHandle> {
     let cached = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(slot));
     if !hidden {
@@ -1393,7 +1330,7 @@ fn menu_window_vis(ctx: &Context, title: &str, slot: Id, _wsz: [f32; 2], want_vi
     }
     st.want = want_vis;
     // 必须以 OS 窗口的**真实客户区**为准，不能拿请求尺寸当依据：eframe 会在
-    // 显示过程中把窗口改成内容实际需要的高度（实测子菜单窗口比请求高 8px）。
+    // 显示过程中按内容实际高度调整窗口尺寸。
     // 尺寸收敛后停掉枚举：`EnumWindows` 要遍历全系统的顶层窗口。
     if st.settle < 20 {
         match crate::tray::viewport_client_size(title) {

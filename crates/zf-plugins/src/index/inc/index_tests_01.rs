@@ -1,20 +1,23 @@
 
+    fn finalize_db(d: &mut Db, path_grams: bool) {
+        d.built_ms = 1;
+        d.build_grams();
+        if path_grams { d.build_path_grams(); }
+    }
+
     fn db_with(names: &[&str]) -> Db {
         let mut d = Db::default();
         for n in names {
             d.push_item(n, &format!("C:\\dir\\{n}"), false, 10, 100);
         }
-        d.built_ms = 1;
-        d.build_grams();
+        finalize_db(&mut d, false);
         d
     }
 
     fn db_with_paths(rows: &[(&str, &str)]) -> Db {
         let mut d = Db::default();
         for (n, p) in rows { d.push_item(n, p, false, 10, 100); }
-        d.built_ms = 1;
-        d.build_grams();
-        d.build_path_grams();
+        finalize_db(&mut d, true);
         d
     }
 
@@ -430,9 +433,7 @@
             let path = format!("C:\\p{}\\{}", i % 4, n); // 路径长度也相同
             d.push_item(n, &path, false, 100, 1_000);
         }
-        d.built_ms = 1;
-        d.build_grams();
-        d.build_path_grams();
+        finalize_db(&mut d, true);
         d
     }
 
@@ -1534,35 +1535,45 @@
         }
     }
 
-    /// `items` 的条目上界：超过 `DIR_STATS_MAX_ITEMS` 就截断 + `truncated:true`，
-    /// 截断点稳定（按子项 id 升序取前 N 个），并且最坏一档的 JSON 体积远小于
-    /// 宿主 4 MiB 的 FFI 缓冲 —— 否则那一次「序列化 + 传输 + 解析」全白干，
-    /// 扫描期间每 ~700 ms 还要再来一次。
+    fn wide_db(n: usize) -> Db {
+        let mut db = Db::default();
+        for i in 0..n {
+            let name = format!("f{i:06}.bin");
+            db.push_child(&name, &format!("C:\\宽\\{name}"), false, 1024, 5, NO_PARENT);
+        }
+        derive_children(&mut db.items);
+        aggregate_sizes(&mut db.items);
+        db.root_spans.push(RootSpan {
+            path: "C:\\宽".to_owned(), first: 0, count: n as u32,
+        });
+        db
+    }
+
+    fn long_name_db(n: usize) -> Db {
+        let mut db = Db::default();
+        for i in 0..n {
+            let name = format!("{i:06}-{}.txt", "x".repeat(190));
+            db.push_child(&name, &format!("C:\\长\\{name}"), false, 1 << 40, 5, NO_PARENT);
+        }
+        derive_children(&mut db.items);
+        aggregate_sizes(&mut db.items);
+        db.root_spans.push(RootSpan {
+            path: "C:\\长".to_owned(), first: 0, count: n as u32,
+        });
+        db
+    }
+
+    /// items 条目上界与截断稳定性；JSON 体积必须装进宿主 FFI 缓冲。
     #[test]
     fn dir_stats_items_are_capped_and_flag_truncation() {
-        /// 造一个「根下恰好 n 个文件」的索引。
-        fn wide(n: usize) -> Db {
-            let mut db = Db::default();
-            for i in 0..n {
-                let name = format!("f{i:06}.bin");
-                db.push_child(&name, &format!("C:\\宽\\{name}"), false, 1024, 5, NO_PARENT);
-            }
-            derive_children(&mut db.items);
-            aggregate_sizes(&mut db.items);
-            db.root_spans.push(RootSpan {
-                path: "C:\\宽".to_owned(), first: 0, count: n as u32,
-            });
-            db
-        }
-
         // 恰好等于上界：不截断。
-        let exact = dir_stats_in(&wide(DIR_STATS_MAX_ITEMS), "ready", "C:\\宽");
+        let exact = dir_stats_in(&wide_db(DIR_STATS_MAX_ITEMS), "ready", "C:\\宽");
         let ev = Jp::new(&exact).parse();
         assert!(!truncated_of(&ev), "正好 {} 条不该标截断", DIR_STATS_MAX_ITEMS);
         assert_eq!(items_of(&ev).len(), DIR_STATS_MAX_ITEMS);
 
         // 超出 5 条：截到 20,000，尾巴按 id 顺序砍掉。
-        let js = dir_stats_in(&wide(DIR_STATS_MAX_ITEMS + 5), "ready", "C:\\宽");
+        let js = dir_stats_in(&wide_db(DIR_STATS_MAX_ITEMS + 5), "ready", "C:\\宽");
         assert_key_order(&js);
         let v = Jp::new(&js).parse();
         assert_eq!(state_of(&v), ("ready", true));
@@ -1580,20 +1591,10 @@
         assert!(js.len() < 2 * 1024 * 1024,
                 "20,000 条的 JSON 应 < 2 MiB，实际 {} B", js.len());
         assert!(js.len() > 512 * 1024, "体积异常偏小，按估算应在 1 MB 量级: {} B", js.len());
-        println!("dir_stats 20,000 条实测 JSON = {} B", js.len());
 
         // 真·最坏一档：名字 ~200 B（Windows 允许 255 字符）→ 光名字就 4 MB，
         // 条数上界管不住，靠 `DIR_STATS_MAX_BYTES` 这条字节硬线兜住。
-        let mut long = Db::default();
-        for i in 0..DIR_STATS_MAX_ITEMS + 1 {
-            let name = format!("{i:06}-{}.txt", "x".repeat(190));
-            long.push_child(&name, &format!("C:\\长\\{name}"), false, 1 << 40, 5, NO_PARENT);
-        }
-        derive_children(&mut long.items);
-        aggregate_sizes(&mut long.items);
-        long.root_spans.push(RootSpan {
-            path: "C:\\长".to_owned(), first: 0, count: (DIR_STATS_MAX_ITEMS + 1) as u32,
-        });
+        let long = long_name_db(DIR_STATS_MAX_ITEMS + 1);
         let worst = dir_stats_in(&long, "ready", "C:\\长");
         let wv = Jp::new(&worst).parse();
         assert!(truncated_of(&wv), "200 B 名字必须被字节兜底截断");
@@ -1602,8 +1603,6 @@
                 "字节兜底应先于条数上界生效，实际 {} 条", wgot.len());
         assert_eq!(wgot[0].0, format!("000000-{}.txt", "x".repeat(190)),
                    "字节兜底同样按 id 升序保留前缀");
-        println!("dir_stats 最坏一档（200 B 名字 × 20,000）= {} B（{} 条）",
-                 worst.len(), wgot.len());
         assert!(worst.len() < 4 * 1024 * 1024,
                 "最坏一档也必须装进宿主 4 MiB 的 FFI 缓冲，实际 {} B", worst.len());
         // 硬线本身也不能被一条条目顶穿太多：最后一次检查后才写的那条最多

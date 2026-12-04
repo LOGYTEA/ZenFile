@@ -181,6 +181,8 @@ pub struct SpaceView {
     pub progress: crate::space::ScanProgress,
     pub error: Option<String>,
     pub pos: Option<[f32; 2]>,
+    /// 入场动画重播计数；由 `SpaceState::gen` 透传，UI 侧尚未接消费方。
+    #[allow(dead_code)]
     pub gen: u64,
     pub can_back: bool,
     pub can_forward: bool,
@@ -816,15 +818,9 @@ pub struct PropStat {
     /// Local SMB shares and the item's DACL, both read off the UI thread.
     pub share: crate::sysinfo::ShareInfo,
     pub acl: crate::sysinfo::AclInfo,
+    /// 属性标签（只读/隐藏/压缩…）；常规页读上面的布尔值，标签列表尚无消费方。
+    #[allow(dead_code)]
     pub flags: Vec<String>,
-    /// True when the target is a real directory. Icon customization is a
-    /// folder-only feature and must never be inferred from a translated kind
-    /// string or from a stat snapshot that has not arrived yet.
-    pub is_dir: bool,
-    /// True when the target is exactly a drive root (e.g. `D:\`). Drives get a
-    /// disk type label, a disk icon and the 格式化 / 磁盘清理 cards instead of
-    /// the 属性 / 文件检验 cards.
-    pub is_drive: bool,
     /// File-system name of the volume (NTFS / FAT32 / exFAT / ReFS), if known.
     pub fs_type: Option<String>,
     /// Current per-folder icon and the share published for exactly this folder.
@@ -1144,7 +1140,7 @@ fn compute_stat(path: &Path) -> PropStat {
     let icon = crate::foldericon::read(path);
     let own_share = crate::sysinfo::current_share_for(path);
     PropStat { kind, size, disk_size, files, dirs, created, modified, accessed,
-               readonly, hidden, system, share, acl, flags, is_dir, is_drive, fs_type, icon, own_share }
+               readonly, hidden, system, share, acl, flags, fs_type, icon, own_share }
 }
 
 fn spawn_stat(path: PathBuf, out: Arc<Mutex<Option<PropStat>>>) {
@@ -1180,7 +1176,6 @@ fn refresh_acl_only(app: &mut App, path: &Path, optimistic: Option<(&str, &str, 
                 name: principal.to_owned(),
                 rights: label.to_owned(),
                 allow,
-                inherited: false,
             });
         }
         info.error = None;

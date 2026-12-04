@@ -112,7 +112,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return code as LRESULT;
         }
     }
-    // winit 补投的 WM_NCLBUTTONDOWN 交给 DefWindowProc，进入 SC_MOVE 以保持拖动跟手。
+    // winit 补投的 WM_NCLBUTTONDOWN 交给 DefWindowProc，进入 SC_MOVE 后拖动期间与指针同步。
     if msg == WM_NCLBUTTONDOWN && wparam as u32 == HTCAPTION as u32 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }

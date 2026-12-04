@@ -19,7 +19,19 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
     ui.label(sub_of(t, &crate::identity::location_hint()));
     ui.add_space(16.0);
 
-    // 路径输入 + 浏览
+    path_row(app, ui, t, w);
+    ui.add_space(12.0);
+    disk_panel(app, ui, t, w);
+    ui.add_space(12.0);
+    shortcuts(app, ui, t, w);
+
+    if let Some(e) = &app.error {
+        ui.add_space(8.0);
+        ui.label(RichText::new(e).size(10.5).color(t.danger));
+    }
+}
+
+fn path_row(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let browse_w = 84.0;
@@ -51,10 +63,9 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
             }
         }
     });
+}
 
-    ui.add_space(12.0);
-
-    // 磁盘信息面板
+fn disk_panel(app: &Setup, ui: &mut Ui, t: &Pal, w: f32) {
     Frame::NONE
         .fill(t.bg)
         .stroke(Stroke::new(1.0_f32, t.border))
@@ -75,10 +86,9 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
             ui.add_space(6.0);
             row(ui, t, "安装模式", "当前用户 · 无需管理员权限", t.text);
         });
+}
 
-    ui.add_space(12.0);
-
-    // 快捷位置
+fn shortcuts(app: &mut Setup, ui: &mut Ui, t: &Pal, w: f32) {
     Frame::NONE
         .fill(t.bg)
         .stroke(Stroke::new(1.0_f32, t.border))
@@ -110,11 +120,6 @@ pub(super) fn page(app: &mut Setup, ui: &mut Ui, t: &Pal, _now: f64) {
                 });
             });
         });
-
-    if let Some(e) = &app.error {
-        ui.add_space(8.0);
-        ui.label(RichText::new(e).size(10.5).color(t.danger));
-    }
 }
 
 fn row(ui: &mut Ui, t: &Pal, k: &str, v: &str, c: Color32) {

@@ -19,7 +19,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
 
 /// 登录外壳所在的注册表键（按用户）。
@@ -230,24 +230,6 @@ pub fn restore() -> Result<(), String> {
         if let Some(bh) = open(BACKUP, true) {
             delete_value(bh, "Applied");
             RegCloseKey(bh);
-        }
-    }
-    Ok(())
-}
-
-/// 清掉备份键（卸载时用：还原之后连备份一起删，不留痕迹）。
-pub fn clear_backup() -> Result<(), String> {
-    unsafe {
-        let mut h: HKEY = std::ptr::null_mut();
-        let sw = wide(BACKUP);
-        // RegDeleteKeyW 需要 Win32_System_Registry 的写权限；这里用删除值 +
-        // 让键保留的方式：卸载场景下空键无害，且避免误删用户其它设置。
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sw.as_ptr(), 0, KEY_WRITE, &mut h) == ERROR_SUCCESS
-            && !h.is_null()
-        {
-            delete_value(h, "Previous");
-            delete_value(h, "Applied");
-            RegCloseKey(h);
         }
     }
     Ok(())

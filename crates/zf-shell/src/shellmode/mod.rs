@@ -24,7 +24,7 @@ pub mod registry;
 pub mod winlist;
 
 mod desktop;
-mod taskbar;
+pub(crate) mod taskbar;
 pub mod thumb;
 #[cfg(windows)]
 pub mod appbar;
@@ -170,6 +170,35 @@ pub fn set_density_compact(compact: bool) -> Result<(), String> {
         .map_err(|e| format!("写入密度配置失败：{e}"))?;
     if density_compact() != compact {
         return Err("密度配置回读不一致".into());
+    }
+    Ok(())
+}
+
+/// 任务栏图标间距的持久路径：与密度配置同目录，宿主与设置页读同一份事实。
+fn icon_gap_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir));
+    base.join(edition::PRODUCT).join("shell").join("taskbar_icon_gap.json")
+}
+
+/// 自绘任务栏是否使用紧档图标间距；配置缺失时按紧档处理。
+pub fn icon_spacing_tight() -> bool {
+    std::fs::read_to_string(icon_gap_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+        .unwrap_or(true)
+}
+
+/// 写入间距并回读一次，设置页显示的值始终等于任务栏下次启动读取的值。
+pub fn set_icon_spacing_tight(tight: bool) -> Result<(), String> {
+    let path = icon_gap_path();
+    let parent = path.parent().ok_or_else(|| "图标间距配置路径无效".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    std::fs::write(&path, serde_json::to_string(&tight).unwrap_or_else(|_| "true".into()))
+        .map_err(|e| format!("写入图标间距配置失败：{e}"))?;
+    if icon_spacing_tight() != tight {
+        return Err("图标间距配置回读不一致".into());
     }
     Ok(())
 }

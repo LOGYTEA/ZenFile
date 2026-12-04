@@ -67,6 +67,29 @@ fn cloud_can_logout(state: Option<&crate::cloud::ui::CloudAccountState>) -> bool
     )
 }
 
+/// 云盘卡片图标：有品牌单色字形的走品牌，其余按 provider 稳定映射，避免卡片同图。
+fn cloud_provider_brand(provider: &str) -> Option<MonoIcon> {
+    match provider {
+        "baidu" => Some(MonoIcon::BrandBaidu),
+        _ => None,
+    }
+}
+
+fn cloud_provider_color(provider: &str) -> ColorIcon {
+    match provider {
+        "pan123" => ColorIcon::Database,
+        "lanzou" => ColorIcon::Archive,
+        "lanzou-plus" => ColorIcon::Star,
+        "xunlei" => ColorIcon::Downloads,
+        "guangya" => ColorIcon::Disc,
+        "quark" => ColorIcon::Search,
+        "uc" => ColorIcon::Network,
+        "139" => ColorIcon::Phone,
+        "115" => ColorIcon::Library,
+        _ => ColorIcon::Cloud,
+    }
+}
+
 fn draw_cloud_provider_card(
     d: &mut Draw,
     ui: &mut Ui,
@@ -101,7 +124,10 @@ fn draw_cloud_provider_card(
         egui::pos2(rect.left() + 14.0, rect.top() + 12.0),
         egui::vec2(22.0, 22.0),
     );
-    paint_icon(d, p, ColorIcon::Cloud, icon);
+    match cloud_provider_brand(provider) {
+        Some(glyph) => mono_icon(d, p, glyph, icon, t.text),
+        None => paint_icon(d, p, cloud_provider_color(provider), icon),
+    }
     let text_x = rect.left() + 46.0;
     let text_w = (rect.width() - 60.0).max(20.0);
     text(
@@ -226,6 +252,21 @@ mod cloud_account_state_tests {
         assert_eq!(CLOUD_LOGOUT_ANIM_SECONDS, anim::FAST);
     }
 
+    /// 每张云盘卡片都要有自己的字形，不允许整页同图。
+    #[test]
+    fn cloud_provider_cards_use_distinct_glyphs() {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for descriptor in crate::cloud::PROVIDERS {
+            let key = match cloud_provider_brand(descriptor.id) {
+                Some(glyph) => glyph.key(),
+                None => cloud_provider_color(descriptor.id).key(),
+            };
+            assert!(!seen.contains(&key), "云盘卡片同形：{} → {}", descriptor.id, key);
+            seen.push(key);
+        }
+        assert_eq!(cloud_provider_brand("baidu"), Some(MonoIcon::BrandBaidu));
+    }
+
     #[test]
     fn cloud_logout_is_available_for_logged_in_and_failed_states_only() {
         use crate::cloud::ui::CloudAccountState;
@@ -311,32 +352,10 @@ fn draw_cloud_settings_page(
         card_y += height + 10.0;
         index += 1;
     }
-    #[cfg(debug_assertions)]
-    {
-        let card = Rect::from_min_size(
-            egui::pos2(x, card_y),
-            egui::vec2(width, 132.0),
-        );
-        draw_cloud_provider_card(
-            d,
-            ui,
-            p,
-            "mock",
-            "mock（调试）",
-            crate::cloud::ui::auth_methods("mock"),
-            Some("仅调试构建可用；不会出现在发布版本中。"),
-            card,
-            index,
-            clip,
-        );
-        card_y += 142.0;
-    }
     card_y - y
 }
 
-// ---------------------------------------------------------------------------
 // 设置 >「索引」：状态 / 操作 / 索引范围 / 自动索引时机
-// ---------------------------------------------------------------------------
 //
 // 这一页只负责「显示 + 发动作」：所有真实写入都走
 // `Action::SetPluginSetting { plugin: "zenfile.index", .. }`（插件设置的统一
@@ -381,33 +400,18 @@ enum IndexBtn { Primary, Plain, Danger }
 const ROOT_EXIT_ID: &str = "zf-index-root-exit";
 
 /// 「移除索引范围」行退场残影：把 (路径, 序号, 时刻) 写进临时槽。
-///
-/// 时刻由调用方先取好（`ctx.input`），本函数只加一次写锁 —— 见下面
-/// `index_clear_click` 之前那段锁纪律说明。
+/// 时刻由调用方先取好，避免 `data_mut` 闭包内嵌套 `ctx.input`。
 #[cfg(feature = "plugins")]
 fn index_mark_root_exit(ctx: &egui::Context, path: String, idx: usize, at: f64) {
     ctx.data_mut(|m| m.insert_temp(Id::new(ROOT_EXIT_ID), (path, idx, at)));
 }
 
 
-// ---------------------------------------------------------------------------
 // 「清空索引」的二次确认状态机
-//
-// 2026-11-30 真机根因（三轮复现 + trace 定位）：旧代码在
-// `ctx.data_mut(|m| m.insert_temp(id, ctx.input(|i| i.time)))` 里把
-// **`input()` 套在 `data_mut()` 的闭包中**。egui 0.31 的 `Context` 是
-// `Arc<RwLock<ContextImpl>>`，`data_mut` 取**写锁**、`input` 也取**写锁** ——
-// 同一个线程先后两次请求同一把写锁，直接自锁：
-//   * UI 线程永久停在绘制里 → 窗口「(未响应)」、CPU 不再增长、线程数不变；
-//   * 上膛标记（armed）永远写不进去 → 按钮文案永远不变「确认清空」；
-//   * `Action::ClearIndex` 从来没被发出 → 快照文件不会被删、也没有
-//     「正在清空…」，与真机现象逐条吻合。
-//
-// 现在的锁纪律：取时间、读状态、写状态各自是**一次独立加锁**，
-// 任何 `data_mut` 闭包里都不再调用 `ctx.input` / `ctx.memory` / `ctx.data`。
-// ---------------------------------------------------------------------------
+// 锁纪律：取时间、读状态、写状态各自独立加锁；`data_mut` 闭包内不调用
+// `ctx.input` / `ctx.memory` / `ctx.data`，避免同线程嵌套写锁。
 
-/// 「清空索引」二次确认的时间窗（秒）。与真机一致的 4 秒。
+/// 「清空索引」二次确认的时间窗（秒）。
 #[cfg(feature = "plugins")]
 const CLEAR_CONFIRM_WINDOW: f64 = 4.0;
 
@@ -426,9 +430,7 @@ pub(crate) enum ClearArmStep {
 }
 
 /// 二次确认状态机（纯函数）：`armed_at` = 上一次上膛时刻（`None`/`0.0` = 未上膛）。
-///
-/// 时间窗是**闭区间**：恰好 4.0 s 仍算确认（与真机的 450 ms 连点、
-/// 以及「手快点两下」都兼容）。
+/// 时间窗为闭区间，边界值仍算确认。
 #[cfg(feature = "plugins")]
 pub(crate) fn clear_arm_step(armed_at: Option<f64>, now: f64, window: f64) -> ClearArmStep {
     match armed_at {
@@ -514,12 +516,16 @@ fn index_button(
     enabled && released_r(d, &resp)
 }
 
-/// 设置页里的小节标题。与插件页 `section_title` 同一套观感（标题 + 右侧
+/// 设置页里的小节标题。与插件页 `section_title` 同一套观感（图标 + 标题 + 右侧
 /// 说明 + 1px divider），复制在这里是为了不动插件页的私有 helper。
 #[cfg(feature = "plugins")]
-fn index_section_title(p: &Painter, x: f32, y: f32, w: f32,
-                       title: &str, note: &str, t: Theme) {
-    text(p, egui::pos2(x, y + 10.0), Align2::LEFT_CENTER, title, 13.0, t.text);
+fn index_section_title(d: &mut Draw, p: &Painter, x: f32, y: f32, w: f32,
+                       icon: MonoIcon, title: &str, note: &str, t: Theme) {
+    // 14×14 与标题文字中线对齐，行高不变。
+    mono_icon(d, p, icon,
+              Rect::from_min_size(egui::pos2(x, y + 3.0), egui::vec2(14.0, 14.0)),
+              t.text_sub);
+    text(p, egui::pos2(x + 20.0, y + 10.0), Align2::LEFT_CENTER, title, 13.0, t.text);
     text(p, egui::pos2(x + w, y + 10.0), Align2::RIGHT_CENTER,
          &fit(p, note, 10.0, w * 0.5), 10.0, t.text_faint);
     p.line_segment([egui::pos2(x, y + 22.0), egui::pos2(x + w, y + 22.0)],
@@ -719,14 +725,8 @@ fn index_time_field(
     out
 }
 
-/// 索引页「清空索引 / 移除范围」的回归守卫。
-///
-/// 真机事故（2026-11-30，三轮复现 + trace 定位）：`ctx.data_mut(|m| … ctx.input(…) …)`
-/// 在同一线程里对 egui `Context` 的**同一把** RwLock 连取两次写锁 → UI 线程
-/// 自锁，窗口永久「(未响应)」、CPU 停涨、线程数不变。这里守两件事：
-///   1. 二次确认的**纯状态机**（上膛 → 确认 → 过期 → 重新上膛）；
-///   2. **真实 `egui::Context`** 上的锁纪律：所有调用都套看门狗线程，
-///      一旦自锁就把「挂住」变成**失败**，而不是把 CI 挂死。
+/// 索引页「清空索引 / 移除范围」的锁纪律与二次确认守卫。
+/// 纯状态机覆盖上膛、确认、过期；真实 Context 调用由看门狗防止自锁挂死。
 #[cfg(feature = "plugins")]
 #[cfg(test)]
 mod index_clear_confirm_tests {
@@ -741,7 +741,7 @@ mod index_clear_confirm_tests {
     fn clear_arm_needs_two_clicks_inside_the_window() {
         // 第一次点击：没有任何上膛 → 只上膛。
         assert_eq!(clear_arm_step(None, 100.0, CLEAR_CONFIRM_WINDOW), ClearArmStep::Arm);
-        // 450 ms 后（真机连点）：确认。
+        // 450 ms 后：确认。
         assert_eq!(clear_arm_step(Some(100.0), 100.45, CLEAR_CONFIRM_WINDOW),
                    ClearArmStep::Fire);
         // 恰好 4 s：仍算确认（闭区间）。
@@ -776,7 +776,7 @@ mod index_clear_confirm_tests {
             let _ = tx.send((first, second));
         });
         let got = rx.recv_timeout(WD).expect(
-            "「清空索引」的点击在真实 egui Context 上自锁了（真机表现：窗口永久未响应）");
+            "「清空索引」的点击在真实 egui Context 上自锁了（窗口永久未响应）");
         assert_eq!(got, (false, true), "第一次只上膛，第二次才真的清空");
     }
 
@@ -828,7 +828,7 @@ mod index_clear_confirm_tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(WD).expect(
-            "「移除范围」写退场残影时自锁了（真机表现：点移除即永久未响应）");
+            "「移除范围」写退场残影时自锁了（点移除即永久未响应）");
     }
 }
 
@@ -840,21 +840,20 @@ mod index_settings_field_tests {
 
     #[test]
     fn time_field_buffer_follows_external_changes_when_not_editing() {
-        // 「重置默认」/ 插件设置重新加载把 schedule_start 改回 02:00，而输入框里
-        // 还留着上次的 05:00 —— 非编辑态必须跟随设置值，否则永远显示旧文本。
+        // 非编辑态跟随设置值，忽略残留缓冲。
         assert_eq!(time_field_buf("02:00", Some("05:00"), false), "02:00");
-        // 从没填过缓冲（第一次渲染）也直接显示设置值。
+        // 无缓冲时直接显示设置值。
         assert_eq!(time_field_buf("06:00", None, false), "06:00");
-        // 失焦之后同样跟随（用户没提交成功的那份文本不该留在框里）。
+        // 失焦后不保留未提交的文本。
         assert_eq!(time_field_buf("06:00", Some("garbage"), false), "06:00");
     }
 
     #[test]
     fn time_field_buffer_keeps_user_input_while_editing() {
-        // 编辑态：用户正在敲，设置值（还是旧的）绝不能把半截输入冲掉。
+        // 编辑态保留缓冲输入，设置值不覆盖半截文本。
         assert_eq!(time_field_buf("02:00", Some("03"), true), "03");
         assert_eq!(time_field_buf("02:00", Some("25:99"), true), "25:99");
-        // 编辑态且还没有缓冲（刚点进来第一帧）：从设置值起跳，用户接着改。
+        // 首次进入编辑态时从设置值起跳。
         assert_eq!(time_field_buf("02:00", None, true), "02:00");
     }
 
@@ -980,9 +979,7 @@ fn draw_index_settings_page(
     let mut cy = card.bottom() + 12.0;
 
     // ---- 操作按钮 -------------------------------------------------------
-    // 四个按钮的状态机：禁用一律置灰，并把禁用原因写在旁边，避免用户反复点。
-    // 「清空索引」现在跑在后台线程里，进行中时按钮自身变成进度指示
-    // （文案「正在清空…」+ 下方扫光条），既不叠加点击也不让界面失去反馈。
+    // 操作按钮按忙态置灰并显示进度，禁用原因紧邻按钮。
     let clearing = d.index_ops.clearing;
     // 每帧只取一次时间：egui 的 `Context` 是一把 RwLock，`input()` 要写锁，
     // 所以「取时间」必须在任何 `data_mut` 闭包**之外**（见 `index_clear_click`）。
@@ -1032,12 +1029,8 @@ fn draw_index_settings_page(
             }
         }
     }
-    // 确认态的自动超时：4 秒不动就撤回，避免按钮长期停在「再点一次确认」。
-    //
-    // **必须重读一次**（不能用本帧开头那个 `armed_now`）：本帧刚发生的点击
-    // 会在上面把 `now` 写进槽里，而 `armed_now` 是本帧开头算的旧值（那时还没
-    // 上膛）—— 拿旧值判断就会在**同一帧**把刚上的膛清掉，第二次点击于是永远
-    // 读不到上膛状态（真机表现：文案永远不变「确认清空」、清空永远不触发）。
+    // 确认态超时需重读本帧状态，避免用帧首旧值清掉刚上的膛。
+    // 第二次点击必须能读到上膛状态，否则确认流程无法完成。
     if let Some(at) = index_clear_armed_at(d.ctx) {
         let live = clear_label_armed(Some(at), now, CLEAR_CONFIRM_WINDOW);
         if live {
@@ -1073,7 +1066,7 @@ fn draw_index_settings_page(
     cy += 28.0 + 14.0;
 
     // ---- 索引范围 -------------------------------------------------------
-    index_section_title(p, x, cy, width,
+    index_section_title(d, p, x, cy, width, MonoIcon::HardDrive,
                         "索引范围", "留空 = 自动包含本机固定磁盘", t);
     cy += 30.0;
     let roots: Vec<String> = index_cfg(d, "roots", "")
@@ -1107,8 +1100,7 @@ fn draw_index_settings_page(
     }
     cy = rows_y + roots.len() as f32 * (ROOT_H + 6.0);
 
-    // 行级退场：被移除的那一条在消失前淡出 + 下滑 10px（0.22s），并保留
-    // 它的路径文字 —— 用户得看清「刚被移掉的是哪一条」。
+    // 行级退场淡出并保留路径文字，便于确认移除目标。
     let exit_id = Id::new(ROOT_EXIT_ID);
     let exit: Option<(String, usize, f64)> = d.ctx.data(|m| m.get_temp(exit_id));
     if let Some((gone, idx, at)) = exit {
@@ -1139,9 +1131,7 @@ fn draw_index_settings_page(
         let keep: Vec<String> = roots.iter().enumerate()
             .filter(|(k, _)| *k != i)
             .map(|(_, p)| p.clone()).collect();
-        // 退场残影的起始时刻必须在 `data_mut` **之前**取：`input()` 与
-        // `data_mut()` 抢的是 egui `Context` 的同一把写锁，套在闭包里就是
-        // 同线程自锁（真机「移除范围」永久未响应的根因）。
+        // 退场起始时刻须在 `data_mut` 之前读取，避免 `input()` 与写锁嵌套。
         let at = d.ctx.input(|i| i.time);
         let gone = roots[i].clone();
         index_mark_root_exit(d.ctx, gone, i, at);
@@ -1223,7 +1213,7 @@ fn draw_index_settings_page(
     cy += 28.0 + 16.0;
 
     // ---- 自动索引时机 ---------------------------------------------------
-    index_section_title(p, x, cy, width, "自动索引时机",
+    index_section_title(d, p, x, cy, width, MonoIcon::Calendar, "自动索引时机",
                         "三个门全部满足才自动重建 · 手动按钮不受限制", t);
     cy += 30.0;
     // 两列：窄窗口退成一列（与设置页 3 列布局同一套思路）。
@@ -1388,18 +1378,20 @@ fn draw_settings_page(
     let nav = settings_nav_for(sec);
     // 分区内的当前子页下标：系统类是内容页，任务栏 / 右键菜单靠它区分高亮。
     let sub_page = settings_system_page(d.ctx);
+    let sys_tab = system_tab_token(d.ctx, sec, sub_page);
     // 切换标签时把滚动位置归零，避免上一个标签的偏移带过来。
     let last_id = Id::new("zf-settings-last-sec");
-    let last: usize = d.ctx.data(|m| m.get_temp(last_id).unwrap_or(sec));
-    if last != sec {
+    let last: (usize, usize, usize) = d.ctx.data(|m| m.get_temp(last_id))
+        .unwrap_or((sec, sub_page, sys_tab));
+    if last != (sec, sub_page, sys_tab) {
         d.press.settings_page_scroll = 0.0;
         // 保留上一帧测得的内容高度，切换后第一帧就能滚，不必等一次测量。
-        d.ctx.data_mut(|m| m.insert_temp(last_id, sec));
+        d.ctx.data_mut(|m| m.insert_temp(last_id, (sec, sub_page, sys_tab)));
         // 从面包屑 / 搜索跳进别的分区时，左侧跟着展开它，子项不会看不见。
-        set_settings_expanded(d.ctx, nav);
+        if last.0 != sec { set_settings_expanded(d.ctx, nav); }
     }
-    // 分类切换与同一分类内的子页切换都要重播入场，子页换了必须有动画。
-    let reveal = anim::since_change(d.ctx, "settings-page", (sec, sub_page), 0.30);
+    // 分类切换、子页切换与系统内嵌子页切换都要重播入场，换了必须有动画。
+    let reveal = anim::since_change(d.ctx, "settings-page", (sec, sub_page, sys_tab), 0.30);
 
     // 左侧分区栏与顶部目录栏并存：栏用于快速切换，目录栏显示当前层级。
     let rail_w = 216.0;
@@ -1419,8 +1411,7 @@ fn draw_settings_page(
          "设置", 10.5, t.text_sub);
 
     // ---- 分区栏顶部：设置搜索 -------------------------------------------
-    // 7 个分区、几十个开关，靠肉眼找不现实。这里输入即跨全部分区过滤，
-    // 结果点一下就跳到对应分区。
+    // 设置搜索跨全部分区过滤，结果点击后跳转到对应分区。
     let qid = egui::Id::new(SETTINGS_QUERY_ID);
     let mut query: String = d.ctx.data(|m| m.get_temp(qid).unwrap_or_default());
     let field = Rect::from_min_size(
@@ -1453,6 +1444,11 @@ fn draw_settings_page(
     }
     d.ctx.data_mut(|m| m.insert_temp(qid, query.clone()));
 
+    // 分区行文字左内距与行距：让开行首图标（父 18、子 14），节距固定。
+    const RAIL_TEXT_PAD: f32 = 38.0;
+    const RAIL_CHILD_TEXT_PAD: f32 = 28.0;
+    const RAIL_PITCH: f32 = 48.0;
+    const RAIL_CHILD_PITCH: f32 = 32.0;
     let mut ry = rail.top() + 96.0;
     let mut indicator_y = None;
 
@@ -1469,7 +1465,8 @@ fn draw_settings_page(
                 let scope = whole || child.label.contains(query.trim())
                     || child.desc.contains(query.trim());
                 let groups = if child.section == SEC_SYSTEM {
-                    system_page_groups(child.system_page.unwrap_or(0))
+                    // 搜索列标签本身；子页详情只在正文里出现。
+                    system_page_list(child.system_page.unwrap_or(0))
                 } else {
                     settings_groups(&*d, child.section, show_hidden, show_protected, mode, sort)
                 };
@@ -1486,7 +1483,7 @@ fn draw_settings_page(
                         search_count += rows.len();
                         search_groups.push((si, SetGroup {
                             title: g.title, desc: g.desc, icon: g.icon,
-                            rows, bare: g.bare,
+                            rows, bare: g.bare, ordered: g.ordered,
                         }));
                     }
                 }
@@ -1520,10 +1517,10 @@ fn draw_settings_page(
             egui::pos2(rr.left() + 12.0, rr.center().y - 9.0), egui::vec2(18.0, 18.0));
         mono_icon(d, p, *icon, ir, anim::mix(t.text_sub, t.accent, act));
         let nav_text = if internal == usize::MAX { t.text_faint } else { t.text };
-        text(p, egui::pos2(rr.left() + 38.0, rr.center().y - 7.0), Align2::LEFT_CENTER,
-             label, 12.5, nav_text);
-        text(p, egui::pos2(rr.left() + 38.0, rr.center().y + 9.0), Align2::LEFT_CENTER,
-             desc, 9.5, t.text_faint);
+        text(p, egui::pos2(rr.left() + RAIL_TEXT_PAD, rr.center().y - 7.0),
+             Align2::LEFT_CENTER, label, 12.5, nav_text);
+        text(p, egui::pos2(rr.left() + RAIL_TEXT_PAD, rr.center().y + 9.0),
+             Align2::LEFT_CENTER, desc, 9.5, t.text_faint);
         if !children.is_empty() {
             let chev = if open > 0.5 { MonoIcon::ChevronDown } else { MonoIcon::ChevronRight };
             mono_icon(d, p, chev,
@@ -1550,16 +1547,16 @@ fn draw_settings_page(
                 }
             }
         }
-        ry += 48.0;
+        ry += RAIL_PITCH;
 
         if open > 0.004 {
-            let total = children.len() as f32 * 32.0 * open;
+            let total = children.len() as f32 * RAIL_CHILD_PITCH * open;
             let clip = Rect::from_min_size(
                 egui::pos2(rail.left() + 16.0, ry),
                 egui::vec2(rail_w - 26.0, total));
             let cp = p.with_clip_rect(clip);
             for (ci, child) in children.iter().enumerate() {
-                let cy = ry + ci as f32 * 32.0;
+                let cy = ry + ci as f32 * RAIL_CHILD_PITCH;
                 if cy > clip.bottom() - 2.0 { break; }
                 let cr = Rect::from_min_size(
                     egui::pos2(rail.left() + 26.0, cy), egui::vec2(rail_w - 36.0, 30.0));
@@ -1583,7 +1580,7 @@ fn draw_settings_page(
                           Rect::from_min_size(egui::pos2(cr.left() + 8.0, cr.center().y - 7.0),
                                               egui::vec2(14.0, 14.0)),
                           anim::dim(anim::mix(t.text_sub, t.accent, ca), open));
-                text(&cp, egui::pos2(cr.left() + 28.0, cr.center().y),
+                text(&cp, egui::pos2(cr.left() + RAIL_CHILD_TEXT_PAD, cr.center().y),
                      Align2::LEFT_CENTER, child.label, 11.0,
                      anim::dim(anim::mix(t.text, t.accent, ca), open));
                 // 展开过半才接受点击：半截高的行不该被误点。
@@ -1618,8 +1615,13 @@ fn draw_settings_page(
                 .find(|m| m.id == id).map(|m| m.name.to_owned()))
     }) } else { None };
     let child = selected_child(sec, sub_page);
+    // 系统页的内嵌子页有自己的一档标题，面包屑跟着走才不会指错页。
+    let sys_tab_title = if sec == SEC_SYSTEM {
+        settings_system_tab(d.ctx, sub_page).map(system_tab_label)
+    } else { None };
     let title = if searching { "搜索结果".to_owned() }
         else if let Some(name) = detail_name.as_deref() { name.to_owned() }
+        else if let Some((name, _)) = sys_tab_title { name.to_owned() }
         else if let Some(c) = child { c.label.to_owned() }
         else { SETTINGS_SECTIONS[nav].0.to_owned() };
     text(p, egui::pos2(cx, hdr_y), Align2::LEFT_CENTER,
@@ -1632,6 +1634,8 @@ fn draw_settings_page(
         }
     } else if detail_name.is_some() {
         "插件设置 · 独立页面".to_string()
+    } else if let Some((_, hint)) = sys_tab_title {
+        format!("{hint} · 本机实时数据")
     } else if let Some(c) = child {
         c.desc.to_string()
     } else {
@@ -1781,6 +1785,59 @@ fn draw_settings_page(
     if reveal < 1.0 {
         p.rect_filled(content, CornerRadius::ZERO,
                       anim::dim(t.list_bg, 1.0 - reveal));
+    }
+}
+
+#[cfg(test)]
+mod settings_rail_icon_tests {
+    /// `draw_settings_page` 的函数体，用于源码级契约断言。
+    fn page_body() -> &'static str {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+                                       "/src/ui/inc/ui_08.rs"));
+        // 切到测试段之前：断言字面量不能来自本模块自身。
+        let impl_end = src.find("mod settings_rail_icon_tests")
+            .expect("缺少 settings_rail_icon_tests");
+        let src = &src[..impl_end];
+        let start = src.find("fn draw_settings_page").expect("缺少 draw_settings_page");
+        &src[start..]
+    }
+
+    /// 分区栏行首必须画图标：父项走 SETTINGS_SECTIONS、子项走 NavChild::icon。
+    #[test]
+    fn rail_rows_draw_icons() {
+        let body = page_body();
+        assert!(body.contains("let ir = Rect::from_min_size("), "父项图标矩形缺失");
+        assert!(body.contains("mono_icon(d, p, *icon, ir,"), "父项未画分区图标");
+        assert!(body.contains("mono_icon(d, &cp, child.icon,"), "子项未画子页图标");
+        assert!(body.contains("(18.0, 18.0)"), "父项图标不是 18");
+        assert!(body.contains("(14.0, 14.0)"), "子项图标不是 14");
+        assert!(body.contains("mono_icon(d, p, chev,"), "展开箭头不是装饰，不能删");
+        assert!(body.contains("mono_icon(d, p, MonoIcon::Search"),
+                "搜索框图标不是装饰，不能删");
+    }
+
+    /// 图标缩进：文字左缘回到图标右侧，父项 38，子项 28。
+    #[test]
+    fn rail_text_origins_clear_icons() {
+        let body = page_body();
+        assert!(body.contains("RAIL_TEXT_PAD: f32 = 38.0"), "父项文字内距不是 38");
+        assert!(body.contains("RAIL_CHILD_TEXT_PAD: f32 = 28.0"), "子项文字内距不是 28");
+        assert!(!body.contains("rr.left() + 38.0"), "父项文字起点未走常量");
+        assert!(!body.contains("cr.left() + 28.0"), "子项文字起点未走常量");
+    }
+
+    /// 图标不改变节距：父项 48，子项 32。
+    #[test]
+    fn rail_row_pitch_is_unchanged() {
+        let body = page_body();
+        assert!(body.contains("RAIL_PITCH: f32 = 48.0"), "父项节距不是 48");
+        assert!(body.contains("RAIL_CHILD_PITCH: f32 = 32.0"), "子项节距不是 32");
+        assert!(body.contains("ry += RAIL_PITCH"), "父项推进未走常量");
+        assert!(body.contains("children.len() as f32 * RAIL_CHILD_PITCH * open"),
+                "子项总高未走常量");
+        assert!(body.contains("ci as f32 * RAIL_CHILD_PITCH"), "子项行距未走常量");
+        assert!(!body.contains("ry += 48.0"), "父项又写死 48");
+        assert!(!body.contains("* 32.0 * open"), "子项又写死 32");
     }
 }
 

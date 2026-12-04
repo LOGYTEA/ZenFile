@@ -93,19 +93,29 @@ pub fn spawn(p: Arc<Progress>, o: Options, done: SharedInstallResult) {
         .ok();
 }
 
+fn write_shortcut(
+    dir: Option<PathBuf>, exe: &std::path::Path, target: &std::path::Path,
+    p: &Progress, warning: &str, ensure_dir: bool,
+) {
+    let Some(dir) = dir else { return };
+    if ensure_dir { let _ = std::fs::create_dir_all(&dir); }
+    if !crate::win::make_shortcut(
+        &dir.join(crate::identity::SHORTCUT), exe, target, &target.join("zenfile.ico")) {
+        p.warn(warning.into());
+    }
+}
+
 fn run(p: &Arc<Progress>, o: &Options) -> InstallResult {
     let files = selected_files(o);
     let total: u64 = files.iter().map(|f| f.raw_len).sum();
 
-    // 0) A running ZenFile locks its DLLs; tell the user instead of failing
-    // halfway through a copy.
+    // 运行中的 ZenFile 会锁定 DLL，先给出明确错误。
     let exe = o.target.join("ZenFile.exe");
     if exe.exists()
         && std::fs::OpenOptions::new().write(true).open(&exe).is_err() {
             return Err(format!("{} 正在运行，请先退出后重试安装。", crate::identity::PRODUCT).into());
         }
 
-    // 1) Program files.
     p.stage(0, "复制程序文件");
     std::fs::create_dir_all(&o.target)
         .map_err(|e| format!("无法创建安装目录：{e}"))?;
@@ -128,39 +138,23 @@ fn run(p: &Arc<Progress>, o: &Options) -> InstallResult {
     }
     p.bytes_done.store(total, Ordering::Relaxed);
 
-    // 2) Shortcuts (only if the component is on).
     p.stage(1, "创建快捷方式");
     if enabled(o, "shortcuts") {
         if o.start_shortcut {
-            if let Some(dir) = start_menu_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                if !crate::win::make_shortcut(
-                    &dir.join(crate::identity::SHORTCUT), &exe, &o.target,
-                    &o.target.join("zenfile.ico")) {
-                    p.warn("开始菜单快捷方式创建失败".into());
-                }
-            }
+            write_shortcut(start_menu_dir(), &exe, &o.target, p,
+                           "开始菜单快捷方式创建失败", true);
         }
         if o.desktop_shortcut {
-            if let Some(dir) = desktop_dir() {
-                if !crate::win::make_shortcut(
-                    &dir.join(crate::identity::SHORTCUT), &exe, &o.target,
-                    &o.target.join("zenfile.ico")) {
-                    p.warn("桌面快捷方式创建失败".into());
-                }
-            }
+            write_shortcut(desktop_dir(), &exe, &o.target, p,
+                           "桌面快捷方式创建失败", false);
         }
     }
 
-    // 3) Uninstall registration (always: an installed product must be
-    //    removable from Windows "Apps & features").
     p.stage(2, "登记卸载信息");
     if let Err(e) = crate::win::register_uninstall(&o.target, total) {
         p.warn(format!("卸载登记失败：{e}"));
     }
 
-    // 4) Shell takeover - reuse the very same DLL/ABI as ZenFile's own
-    //    Settings > System Integration page, including its backup/restore.
     p.stage(3, if crate::identity::WITH_PLUGINS { "应用系统集成" } else { "完成注册" });
     if crate::identity::WITH_PLUGINS && (o.mask != 0 || o.assoc_groups != 0) {
         match crate::win::apply_shell_takeover(&o.target, o.mask, o.assoc_groups) {
@@ -194,13 +188,8 @@ fn desktop_dir() -> Option<PathBuf> {
             .map(|p| p.join("Desktop")))
 }
 
-/// Default per-user install location: no UAC needed, matches the existing
-/// Inno Setup script (`{localappdata}\Programs\ZenFile`).
-/// 默认装到 `%LOCALAPPDATA%\Programs\ZenFile`——Windows 上用户级程序的
-/// 标准落点（VS Code / Discord 同位置），免管理员权限。
-///
-/// 注意：不能再往上一层写成 `%LOCALAPPDATA%\ZenFile`，那是本仓库 cargo
-/// 缓存目录（`cargo-target`）的父目录，卸载时递归删目录会把编译产物一起删掉。
+/// 默认安装到 `%LOCALAPPDATA%\Programs\ZenFile`，无需管理员权限。
+/// 不要上移到 `%LOCALAPPDATA%\ZenFile`：那是 cargo 缓存目录的父目录。
 pub fn default_target() -> PathBuf {
     std::env::var("LOCALAPPDATA")
         .map(|s| PathBuf::from(s).join("Programs").join(crate::identity::FOLDER))

@@ -17,8 +17,6 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, PartialEq)]
 pub enum ShellAlias {
     Known(&'static str),
-    /// 自家虚拟页（此电脑 / 网络 / 设置 / 回收站）。
-    Virtual(PathBuf),
     /// 直通 CLSID（`::{GUID}`）。
     Clsid(String),
 }
@@ -126,7 +124,6 @@ pub fn parse_input(
         }
         match shell_alias(alias)? {
             ShellAlias::Known(name) => return resolve_known(name),
-            ShellAlias::Virtual(p) => return Some(p),
             ShellAlias::Clsid(c) => return resolve_clsid(&c),
         }
     }
@@ -334,7 +331,6 @@ pub fn suggest(
             let alias = name[6..].to_owned();
             let path = match shell_alias(&alias) {
                 Some(ShellAlias::Known(k)) => resolve_known(k),
-                Some(ShellAlias::Virtual(p)) => Some(p),
                 _ => None,
             };
             if let Some(p) = path {

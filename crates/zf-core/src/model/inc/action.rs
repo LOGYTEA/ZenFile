@@ -46,6 +46,8 @@ pub enum Action {
     ResetColumns,
     /// 列布局生效范围：0 = 当前目录，1 = 全局。
     SetColumnScope(u8),
+    /// 任务栏中键结束范围：0 = 当前窗口，1 = 该进程，2 = 整棵进程树。
+    SetCloseScope(u8),
     SetViewMode(ViewMode),
     SetZoom(f32),
     SetFilter { leaf: u64, text: String },
@@ -360,6 +362,8 @@ pub enum Action {
     ShellHost(bool),
     /// 设置自绘任务栏的显示密度（仅 max）。
     SetTaskbarDensity(bool),
+    /// 设置自绘任务栏图标间距（仅 max；`true` = 紧档）。
+    SetTaskbarIconSpacing(bool),
     /// 调整后台文件操作的最大并发路数。
     SetMaxConcurrency(usize),
     /// 用遮罩层预览某个条目。

@@ -17,8 +17,6 @@ pub struct Holder {
     pub name: String,
     /// Protected / critical system process: must never be terminated.
     pub critical: bool,
-    /// Restart Manager says the application can be restarted.
-    pub restartable: bool,
     /// A single "终止" action is allowed: either an ordinary process, or a
     /// shell component Windows respawns automatically. Hard-protected
     /// processes (csrss/lsass/...) are false and their button is disabled.
@@ -177,7 +175,6 @@ mod win {
                     let critical = is_critical(pid, &exe, info.ApplicationType);
                     out.push(Holder {
                         pid, name, critical,
-                        restartable: info.bRestartable != 0,
                         safe_to_end: !critical || restartable_system(pid),
                     });
                 }
@@ -202,8 +199,6 @@ mod win {
         let hs = rm_holders(path);
         (!hs.is_empty(), hs)
     }
-
-    pub(super) fn locked(path: &Path) -> bool { probe(path).0 }
 
     fn terminate(pid: u32) -> bool {
         unsafe {
@@ -303,11 +298,6 @@ mod win {
     }
 }
 
-pub fn is_locked(path: &Path) -> bool {
-    #[cfg(windows)] { win::locked(path) }
-    #[cfg(not(windows))] { let _ = path; false }
-}
-
 pub fn holders(path: &Path) -> Vec<Holder> {
     #[cfg(windows)] { win::rm_holders(path) }
     #[cfg(not(windows))] { let _ = path; Vec::new() }
@@ -349,7 +339,9 @@ mod tests {
     fn missing_path_is_never_locked() {
         let p = std::env::temp_dir().join("zf_no_such_lock_target_9f3a.bin");
         let _ = std::fs::remove_file(&p);
-        assert!(!is_locked(&p));
+        let (locked, hs) = probe(&p);
+        assert!(!locked);
+        assert!(hs.is_empty());
         assert!(holders(&p).is_empty());
         assert_eq!(describe(&p), "未检测到占用进程");
     }
@@ -358,10 +350,9 @@ mod tests {
     fn plain_temp_file_has_no_holders() {
         let p = std::env::temp_dir().join(format!("zf_lock_probe_{}.txt", std::process::id()));
         std::fs::write(&p, b"probe").expect("write probe");
-        assert!(!is_locked(&p));
-        assert!(holders(&p).is_empty());
         let (locked, hs) = probe(&p);
         assert!(!locked && hs.is_empty());
+        assert!(holders(&p).is_empty());
         let _ = std::fs::remove_file(&p);
     }
 

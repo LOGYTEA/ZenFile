@@ -1,9 +1,9 @@
 //! 标题栏、步骤条、圆角渐变条、图标与磁盘信息。
 
 use egui::{Color32, CornerRadius, FontFamily, Id, Painter, Pos2, Rect, Sense,
-           Stroke, StrokeKind, Ui, ViewportCommand};
+           Stroke, Ui, ViewportCommand};
 
-use super::{dim, mix, smooth, txt, STEP_TITLES};
+use super::{mix, smooth, txt, STEP_TITLES};
 use crate::theme::Pal;
 use crate::Setup;
 
@@ -184,11 +184,4 @@ pub(super) fn short_path(path: &str) -> String {
         return format!("~{}", &path[home.len()..]);
     }
     path.to_owned()
-}
-
-/// 收尾用：把 `dim`/`StrokeKind` 保留给后续页面，避免未使用告警。
-#[allow(dead_code)]
-pub(super) fn dashed(p: &Painter, r: Rect, col: Color32) {
-    p.rect_stroke(r, CornerRadius::same(6),
-                  Stroke::new(1.0_f32, dim(col, 0.5)), StrokeKind::Inside);
 }

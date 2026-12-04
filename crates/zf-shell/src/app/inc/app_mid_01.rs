@@ -231,6 +231,7 @@ impl StateWriter {
         Self { sender }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn enqueue(&self, body: Persisted, generation: u64) -> Result<StateSaveTicket, String> {
         self.enqueue_with_options(body, generation, None, false)
     }
@@ -261,6 +262,7 @@ impl StateWriter {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn complete_before_deadline<T>(
     deadline: Instant,
     compute: impl FnOnce() -> Option<T>,
@@ -438,6 +440,7 @@ fn acquire_state_file_mutex() -> Result<Option<NamedMutexGuard>, String> {
 /// Atomically write one snapshot. Ordinary saves write+rename only; the final
 /// exit save additionally syncs the temporary file before rename. The process
 /// mutex and Windows named mutex serialize both threads and other processes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_state_file_at(path: &Path, body: &str) -> Result<(), String> {
     write_state_file_at_controlled(path, body, None, false, &StateWriteControl::new())
 }

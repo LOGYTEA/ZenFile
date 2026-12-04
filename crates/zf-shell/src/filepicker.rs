@@ -54,7 +54,6 @@ pub fn kind_allows(kind: usize, is_dir: bool, ext: &str) -> bool {
     list.is_empty() || list.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-// ---------------------------------------------------------------------------
 // 「文件名 / 路径」输入框里的绝对路径
 //
 // 真机缺陷：文件夹模式下把 `C:\...\dist` 打进「文件名」框再点「选择」，回传的
@@ -68,7 +67,6 @@ pub fn kind_allows(kind: usize, is_dir: bool, ext: &str) -> bool {
 //   类别不符 / 不存在 / 读不到 → 页内提示，留在原地
 //
 // 判定与归一化都是纯函数，真实文件系统只通过 `PathProbe` 注入，便于单测。
-// ---------------------------------------------------------------------------
 
 /// 一次路径输入被探测到的真实情况（不碰文件系统，方便单测注入）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -312,52 +310,7 @@ pub fn parse_args(args: &[String]) -> PickerConfig {
     cfg.normalized()
 }
 
-/// **阻塞**版选择器 —— 只有不在 UI 线程上的调用者才可以用它。
-///
-/// 机制（为什么它绝不能跑在 UI 线程上，见 `pick_async`）：
-///   * 起一个**独立进程**（`ZenFile.exe --pick …`）画选择器窗口；
-///   * 父进程在这个循环里每 40 ms 轮询一次结果文件 `--pick-out`（子进程在
-///     「选择 / 取消」时一次性写入 `OK\n<paths>` 或 `CANCEL\n`）；
-///   * 600 s 兜底，超时或子进程自己退出就 kill 掉。
-///
-/// 也就是说选择器与父进程唯一的数据通道是那个临时文件，**不依赖父窗口的
-/// 消息循环**。所以把它挪到工作线程是完全安全的：父窗口照常 pump 消息，
-/// 子进程照常读写自己那份文件。
-pub fn pick_sync(start: Option<&Path>, exts: &[&str], title: &str,
-                 folder_mode: bool) -> Option<Vec<PathBuf>> {
-    let exe = std::env::current_exe().ok()?;
-    let out = pick_result_path();
-    let _ = std::fs::remove_file(&out);
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--pick").arg("--pick-out").arg(&out).arg("--pick-title").arg(title);
-    if let Some(p) = start { cmd.arg("--pick-start").arg(p.as_os_str()); }
-    if !exts.is_empty() { cmd.arg("--pick-filter").arg(exts.join(",")); }
-    if folder_mode { cmd.arg("--pick-folder"); }
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + PICK_TIMEOUT;
-    while Instant::now() < deadline {
-        if let Ok(text) = std::fs::read_to_string(&out) {
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&out);
-            let mut lines = text.lines();
-            return match lines.next() {
-                Some("OK") => {
-                    let v: Vec<PathBuf> = lines.filter(|s| !s.is_empty())
-                        .map(PathBuf::from).collect();
-                    if v.is_empty() { None } else { Some(v) }
-                }
-                _ => None,
-            };
-        }
-        if let Ok(Some(_)) = child.try_wait() { break; }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let _ = child.kill();
-    let _ = std::fs::remove_file(&out);
-    None
-}
-
-/// 选择器结果文件的唯一化路径（同一毫秒并发两次也不会撞）。
+/// **阻塞**版选择器的结果文件唯一化路径（同一毫秒并发两次也不会撞）。
 fn pick_result_path() -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -367,14 +320,14 @@ fn pick_result_path() -> PathBuf {
         "zenfile-pick-{}-{}-{}.txt", std::process::id(), stamp, n))
 }
 
-/// 选择器最长等待时间（与 `pick_sync` 的 600 s 兜底一致）。
+/// 选择器最长等待时间（非阻塞选择器工作线程的兜底上限）。
 const PICK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 一次**非阻塞**选择请求：UI 线程只发起、不等待。
 ///
 /// ## 为什么必须这样（缺陷 B 的根因）
 ///
-/// `pick_sync` 是一个 `while … sleep(40ms)` 的轮询循环。以前索引页的
+/// 旧实现是一个 `while … sleep(40ms)` 的同步轮询循环。以前索引页的
 /// 「添加文件夹 / 添加文件」直接在 `App::update` 里调用它，于是 UI 线程
 /// 停在 `update` 里最长 600 s：winit 的消息循环不再 pump，主窗口变成
 /// 「(未响应)」；而选择器是独立进程、自己 pump，看起来是活的，但它是被
@@ -477,6 +430,7 @@ impl PickJob {
     }
 
     /// 是否已经出过结果（调用方据此把会话状态清回 idle）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn finished(&self) -> bool { self.done }
 }
 
@@ -532,9 +486,7 @@ pub fn run(args: &[String]) -> eframe::Result<()> {
     }))
 }
 
-// ---------------------------------------------------------------------------
 // State
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View { List, Grid }
@@ -589,8 +541,6 @@ pub struct PickerApp {
     crumb_targets: Vec<PathBuf>,
     icons: ColorIconCache,
     mono: MonoIconCache,
-    app_icon: Option<TextureHandle>,
-    started: Instant,
     path_gen: u64,
     finished: bool,
     new_folder: bool,
@@ -638,7 +588,7 @@ impl PickerApp {
             recent: load_paths("picker_recent.json"),
             nav_targets: Vec::new(), crumb_targets: Vec::new(),
             icons: ColorIconCache::default(), mono: MonoIconCache::default(),
-            app_icon: None, started: Instant::now(), path_gen: 0,
+            path_gen: 0,
             finished: false, new_folder: false, new_name: String::new(),
             preview_tex: None, preview_key: None,
         };
@@ -830,9 +780,7 @@ impl PickerApp {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Shared primitives — same flat, hairline-bordered controls as the main shell
-// ---------------------------------------------------------------------------
 fn text(p: &Painter, at: Pos2, s: &str, size: f32, c: Color32) {
     p.text(at, Align2::LEFT_CENTER, s, FontId::new(size, egui::FontFamily::Proportional), c);
 }
@@ -908,55 +856,67 @@ impl eframe::App for PickerApp {
         let sr = ctx.screen_rect();
         let mut cmds: Vec<Cmd> = Vec::new();
 
-        // --- keyboard ------------------------------------------------------
-        if !ctx.wants_keyboard_input() {
-            let ctrl = ctx.input(|i| i.modifiers.ctrl);
-            let shift = ctx.input(|i| i.modifiers.shift);
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.address_edit || self.new_folder {
-                    self.address_edit = false; self.new_folder = false;
-                } else { cmds.push(Cmd::Cancel); }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                if self.address_edit {
-                    self.address_edit = false;
-                    self.pending_nav = Some(PathBuf::from(self.address.trim()));
-                } else if self.new_folder { cmds.push(Cmd::NewFolder); }
-                else { cmds.push(Cmd::Confirm); }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) && !self.address_edit {
-                cmds.push(Cmd::Up);
-            }
-            if ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
-                cmds.push(Cmd::FocusAddress);
-            }
-            if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-                cmds.push(Cmd::FocusSearch);
-            }
-            if ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) && !self.address_edit {
-                self.sel.clear();
-                for &i in &self.shown {
-                    let it = &self.items[i];
-                    if !it.is_dir || self.cfg.folder_mode { self.sel.insert(it.path.clone()); }
-                }
-            }
-            let (down, up) = (ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)),
-                              ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)));
-            if down || up {
-                let n = self.shown.len();
-                if n > 0 {
-                    let cur = self.cursor.unwrap_or(0);
-                    let next = if down { (cur + 1).min(n - 1) } else { cur.saturating_sub(1) };
-                    self.cursor = Some(next);
-                    if !ctrl { self.sel.clear(); }
-                    let it = &self.items[self.shown[next]];
-                    self.sel.insert(it.path.clone());
-                    if !it.is_dir { self.name = it.name.clone(); }
-                }
-            }
-            let _ = shift;
-        }
+        self.handle_keys(ctx, &mut cmds);
 
+        self.draw_ui(ctx, sr, &mut cmds, a, now);
+
+        if let Some(p) = self.pending_nav.take() { self.navigate(p, true); }
+        self.apply_commands(ctx, cmds);
+        if a < 0.999 || now < 1.0 { ctx.request_repaint_after(Duration::from_millis(16)); }
+    }
+}
+
+impl PickerApp {
+    fn handle_keys(&mut self, ctx: &Context, cmds: &mut Vec<Cmd>) {
+        if ctx.wants_keyboard_input() { return; }
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.address_edit || self.new_folder {
+                self.address_edit = false; self.new_folder = false;
+            } else { cmds.push(Cmd::Cancel); }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if self.address_edit {
+                self.address_edit = false;
+                self.pending_nav = Some(PathBuf::from(self.address.trim()));
+            } else if self.new_folder { cmds.push(Cmd::NewFolder); }
+            else { cmds.push(Cmd::Confirm); }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) && !self.address_edit {
+            cmds.push(Cmd::Up);
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            cmds.push(Cmd::FocusAddress);
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            cmds.push(Cmd::FocusSearch);
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) && !self.address_edit {
+            self.sel.clear();
+            for &i in &self.shown {
+                let it = &self.items[i];
+                if !it.is_dir || self.cfg.folder_mode { self.sel.insert(it.path.clone()); }
+            }
+        }
+        let (down, up) = (ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)),
+                          ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)));
+        if down || up {
+            let n = self.shown.len();
+            if n > 0 {
+                let cur = self.cursor.unwrap_or(0);
+                let next = if down { (cur + 1).min(n - 1) } else { cur.saturating_sub(1) };
+                self.cursor = Some(next);
+                if !ctrl { self.sel.clear(); }
+                let it = &self.items[self.shown[next]];
+                self.sel.insert(it.path.clone());
+                if !it.is_dir { self.name = it.name.clone(); }
+            }
+        }
+        let _ = shift;
+    }
+
+    fn draw_ui(&mut self, ctx: &Context, sr: Rect, cmds: &mut Vec<Cmd>, a: f32, now: f64) {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let p = ui.painter().clone();
             let p = &p;
@@ -978,15 +938,14 @@ impl eframe::App for PickerApp {
                 egui::pos2(sr.left(), cmd_r.bottom()),
                 egui::pos2(sr.right(), foot_r.top()));
 
-            self.draw_titlebar(ui, p, ctx, title_r, &mut cmds, a);
-            self.draw_address_bar(ui, p, ctx, addr_r, &mut cmds, a);
-            self.draw_command_bar(ui, p, ctx, cmd_r, &mut cmds, a);
-            self.draw_body(ui, p, ctx, body_r, &mut cmds, a, now);
-            self.draw_footer_band(ui, p, ctx, foot_r, &mut cmds, a);
+            self.draw_titlebar(ui, p, ctx, title_r, cmds, a);
+            self.draw_address_bar(ui, p, ctx, addr_r, cmds, a);
+            self.draw_command_bar(ui, p, ctx, cmd_r, cmds, a);
+            self.draw_body(ui, p, ctx, body_r, cmds, a, now);
+            self.draw_footer_band(ui, p, ctx, foot_r, cmds, a);
             self.draw_status(p, status_r, a, now);
             if let Some(e) = self.error.clone() { self.error_last = e; }
-            // 页内提示淡入淡出：`error` 被清掉（换目录 / 重新选择）时用它自己的
-            // 0→1 过渡把最后一条文案画完，提示不会「硬消失」。
+            // 页内提示淡入淡出：`error` 被清掉时继续画完最后一条文案。
             let err_a = anim::fade(ctx, "zfp-error-fade", self.error.is_some(), anim::SLOW);
             if err_a > 0.004 && !self.error_last.is_empty() {
                 let er = Rect::from_min_size(
@@ -999,8 +958,9 @@ impl eframe::App for PickerApp {
                      anim::dim(self.t.danger, err_a));
             }
         });
+    }
 
-        if let Some(p) = self.pending_nav.take() { self.navigate(p, true); }
+    fn apply_commands(&mut self, ctx: &Context, cmds: Vec<Cmd>) {
         for c in cmds {
             match c {
                 Cmd::Navigate(i) => if let Some(p) = self.nav_targets.get(i).cloned() {
@@ -1100,11 +1060,8 @@ impl eframe::App for PickerApp {
                 Cmd::Cancel => self.cancel(ctx),
             }
         }
-        if a < 0.999 || now < 1.0 { ctx.request_repaint_after(Duration::from_millis(16)); }
     }
-}
 
-impl PickerApp {
     fn draw_titlebar(&mut self, ui: &mut Ui, p: &Painter, ctx: &Context,
                      r: Rect, cmds: &mut Vec<Cmd>, a: f32) {
         let t = self.t;

@@ -17,12 +17,8 @@ use std::time::{Duration, Instant};
 
 /// 抽屉宽度（逻辑点）。
 pub const PANEL_W: f32 = 404.0;
-/// 抽屉与内容区之间的分隔条宽度。
-pub const PANEL_GAP: f32 = 1.0;
 
-// ---------------------------------------------------------------------------
 // 数据模型
-// ---------------------------------------------------------------------------
 
 /// 一条对话消息。
 #[derive(Clone, Debug)]
@@ -210,9 +206,7 @@ fn next_id(providers: &[Provider]) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 运行状态
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
 pub struct ReplySlot {
@@ -225,8 +219,6 @@ pub struct ReplySlot {
 #[derive(Clone, Debug)]
 pub struct Attachment {
     pub path: std::path::PathBuf,
-    pub size: u64,
-    pub is_dir: bool,
 }
 
 /// 语音录制的运行时状态。
@@ -234,8 +226,6 @@ pub struct Attachment {
 pub struct Voice {
     pub recording: bool,
     pub started: Option<Instant>,
-    /// 最近若干帧的电平（0..1），用来画波形。
-    pub levels: Vec<f32>,
     /// 录音结果（若配置了转写端点）。
     pub last_text: Option<String>,
     pub error: Option<String>,
@@ -289,12 +279,8 @@ pub struct AiState {
     pub fetch: Option<Arc<Mutex<FetchSlot>>>,
     /// 上次拉取的提示：成功条数或失败原因，显示在模型区头下面。
     pub fetch_note: Option<String>,
-    /// 编辑器里当前正在编辑的模型 id。
-    pub edit_model: Option<String>,
     /// 模型编辑行是否展开。
     pub model_row_open: Option<String>,
-    /// 下拉里的模型搜索串。
-    pub model_query: String,
     /// 预设列表的滚动偏移。
     pub preset_scroll: f32,
     /// 宿主每帧写入的当前目录快照。发送时直接用它，UI 不必知道树结构。
@@ -345,9 +331,7 @@ impl Default for AiState {
             preset_kind: None,
             fetch: None,
             fetch_note: None,
-            edit_model: None,
             model_row_open: None,
-            model_query: String::new(),
             preset_scroll: 0.0,
             dir_ctx: DirContext::default(),
             out_ops: Vec::new(),
@@ -457,9 +441,7 @@ impl AiState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 网络
-// ---------------------------------------------------------------------------
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -531,32 +513,6 @@ fn body_json(p: &Provider, history: &[(u8, String)], dir: &DirContext, allow_ops
     let model = cur.map(|m| m.id.clone()).unwrap_or_else(|| p.model.clone());
     format!("{{\"model\":\"{}\",\"messages\":[{}]{temp}{effort_field}}}",
             json_escape(&model), msgs.join(","))
-}
-
-fn json_string_field(text: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = text.find(&pat)? + pat.len();
-    let mut out = String::new();
-    let mut chars = text[start..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'), Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'), Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'), Some('/') => out.push('/'),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(v) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(v) { out.push(ch); }
-                    }
-                }
-                Some(x) => out.push(x), None => break,
-            },
-            c => out.push(c),
-        }
-    }
-    Some(out)
 }
 
 fn parse_reply(text: &str) -> Result<String, String> {
@@ -797,117 +753,7 @@ fn get_last_error() -> u32 {
     unsafe { GetLastError() }
 }
 
-// ---------------------------------------------------------------------------
-// 录音（winmm waveIn）
-// ---------------------------------------------------------------------------
-
-/// 录音会话句柄。Drop 时自动停止并释放设备。
-#[cfg(windows)]
-pub struct Recorder {
-    inner: Arc<Mutex<RecState>>,
-}
-
-#[cfg(windows)]
-struct RecState {
-    hwi: isize,
-    headers: Vec<Box<[u8]>>,
-    level: f32,
-    stop: bool,
-    total: u64,
-}
-
-#[cfg(windows)]
-unsafe impl Send for RecState {}
-
-#[cfg(windows)]
-impl Recorder {
-    /// 以 16kHz / 单声道 / 16bit 打开默认录音设备。
-    pub fn start() -> Result<Self, String> {
-        use windows_sys::Win32::Media::Audio::*;
-        unsafe {
-            let mut fmt: WAVEFORMATEX = std::mem::zeroed();
-            fmt.wFormatTag = WAVE_FORMAT_PCM as u16;
-            fmt.nChannels = 1;
-            fmt.nSamplesPerSec = 16_000;
-            fmt.wBitsPerSample = 16;
-            fmt.nBlockAlign = (fmt.nChannels * fmt.wBitsPerSample / 8) as u16;
-            fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign as u32;
-            fmt.cbSize = 0;
-            let mut hwi: HWAVEIN = std::ptr::null_mut();
-            let rc = waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
-            if rc != 0 || hwi.is_null() {
-                return Err(format!("无法打开麦克风（winmm {rc}）"));
-            }
-            let mut headers: Vec<Box<[u8]>> = Vec::new();
-            // 4 个 100ms 缓冲轮转。
-            for _ in 0..4 {
-                let mut chunk = vec![0u8; 3200].into_boxed_slice();
-                let mut hdr: WAVEHDR = std::mem::zeroed();
-                hdr.lpData = chunk.as_mut_ptr();
-                hdr.dwBufferLength = chunk.len() as u32;
-                if waveInPrepareHeader(hwi, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) != 0 {
-                    waveInClose(hwi);
-                    return Err("准备录音缓冲失败".into());
-                }
-                let _ = waveInAddBuffer(hwi, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
-                headers.push(chunk);
-            }
-            if waveInStart(hwi) != 0 {
-                waveInClose(hwi);
-                return Err("启动录音失败".into());
-            }
-            let inner = Arc::new(Mutex::new(RecState {
-                hwi: hwi as isize, headers, level: 0.0, stop: false, total: 0,
-            }));
-            Ok(Self { inner })
-        }
-    }
-
-    /// 采样当前电平（0..1），喂给波形动画。
-    pub fn level(&self) -> f32 {
-        self.inner.lock().map(|g| g.level).unwrap_or(0.0)
-    }
-
-    pub fn elapsed(&self) -> f32 {
-        self.inner.lock().map(|g| g.total as f32 / 32_000.0).unwrap_or(0.0)
-    }
-
-    pub fn stop(&mut self) {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Media::Audio::*;
-            if let Ok(mut g) = self.inner.lock() {
-                if g.hwi != 0 {
-                    unsafe {
-                        waveInStop(g.hwi as HWAVEIN);
-                        waveInReset(g.hwi as HWAVEIN);
-                        waveInClose(g.hwi as HWAVEIN);
-                    }
-                    g.hwi = 0;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Recorder {
-    fn drop(&mut self) { self.stop(); }
-}
-
-#[cfg(not(windows))]
-pub struct Recorder;
-#[cfg(not(windows))]
-impl Recorder {
-    pub fn start() -> Result<Self, String> { Err("当前平台不支持录音".into()) }
-    pub fn level(&self) -> f32 { 0.0 }
-    pub fn elapsed(&self) -> f32 { 0.0 }
-    pub fn stop(&mut self) {}
-}
-
-// ---------------------------------------------------------------------------
 // 动画进度
-// ---------------------------------------------------------------------------
 
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -945,9 +791,7 @@ pub fn page(state: &AiState) -> u8 {
     if state.ready() { 0 } else { 1 }
 }
 
-// ---------------------------------------------------------------------------
 // 界面用的小数据：下拉选项、录音电平
-// ---------------------------------------------------------------------------
 
 impl AiState {
     /// 打开/收起某个下拉（None 关闭）。
@@ -1114,9 +958,7 @@ impl AiState {
 
     pub fn attach(&mut self, path: std::path::PathBuf) {
         if self.attachments.iter().any(|a| a.path == path) { return; }
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let is_dir = path.is_dir();
-        self.attachments.push(Attachment { path, size, is_dir });
+        self.attachments.push(Attachment { path });
     }
 
     pub fn start_voice(&mut self) {
@@ -1124,7 +966,6 @@ impl AiState {
         self.voice.started = Some(Instant::now());
         self.voice.last_text = None;
         self.voice.error = None;
-        self.voice.levels.clear();
     }
 
     pub fn stop_voice(&mut self) {
@@ -1134,9 +975,7 @@ impl AiState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 目录上下文 + 结构化文件操作
-// ---------------------------------------------------------------------------
 
 /// 一次请求的目录上下文：当前目录、里面的条目、以及当前选中的项。
 ///

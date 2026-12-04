@@ -37,11 +37,13 @@ impl Edition {
     }
 
     /// 「安装器里不带插件」时为 true。发版脚本据此决定随包 DLL 清单。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_plugins(self) -> bool {
         matches!(self, Edition::Plus | Edition::Max)
     }
 
     /// 「带外壳层」时为 true。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn with_shell(self) -> bool {
         matches!(self, Edition::Max)
     }
@@ -123,13 +125,6 @@ pub const IPC_DIR: &str = match EDITION {
     Edition::Max => "zenfile-ipc",
 };
 
-/// 常驻菜单视口窗口标题（隐藏时不进入任何窗口枚举）。
-pub const MENU_TITLE: &str = match EDITION {
-    Edition::Mini => "ZenFile Mini 菜单",
-    Edition::Plus => "ZenFile Plus 菜单",
-    Edition::Max => "ZenFile 菜单",
-};
-
 /// 根弹出菜单窗口标题。
 pub const POPUP_ROOT_TITLE: &str = match EDITION {
     Edition::Mini => "ZenFile Mini 弹出菜单",
@@ -151,12 +146,8 @@ pub const NEW_ITEM_TITLE: &str = match EDITION {
     Edition::Max => "ZenFile 新建",
 };
 
-// ---------------------------------------------------------------------------
 // 外壳层窗口身份（仅 max）。宿主 / 任务栏 / 桌面是三个独立进程，各自单实例。
-// ---------------------------------------------------------------------------
 
-/// 外壳宿主窗口标题（宿主本身无可见窗口，此标题用于进程间定位）。
-pub const SHELL_HOST_TITLE: &str = "ZenFile 外壳";
 /// 外壳宿主单实例槽位。
 pub const SHELL_HOST_MUTEX: &str = "ZenFileShellHost_SingleInstance";
 /// 任务栏窗口标题；多显示器时追加 `#<n>`。
@@ -164,6 +155,7 @@ pub const TASKBAR_TITLE: &str = "ZenFile 任务栏";
 /// 任务栏单实例槽位。
 pub const TASKBAR_MUTEX: &str = "ZenFileTaskbar_SingleInstance";
 /// 桌面窗口标题；多显示器时追加 `#<n>`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DESKTOP_TITLE: &str = "ZenFile 桌面";
 /// 桌面单实例槽位。
 pub const DESKTOP_MUTEX: &str = "ZenFileDesktop_SingleInstance";

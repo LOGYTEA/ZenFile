@@ -11,7 +11,6 @@ const Y_STATUS: (f32, f32) = (812.0, 840.0);
 const X_NAV: (f32, f32) = (0.0, 224.0);
 const X_CONTENT: (f32, f32) = (224.0, 1320.0);
 const X_PREVIEW: (f32, f32) = (1032.0, 1320.0);
-const X_ADDR_TAIL: f32 = 136.0;
 
 /// Flat chrome colour sampled from the capture at (700, 20): (37,37,37).
 fn ref_chrome() -> Color32 { Color32::from_rgb(37, 37, 37) }
@@ -83,13 +82,11 @@ const CMD_SLOTS: &[(f32, f32)] = &[
     (1046.0, 1124.0), (1126.0, 1204.0), (1206.0, 1240.0),
 ];
 
-/// 参考截图，PNG（93 KB）。`window.rgb` 是同一张图的未压缩副本（3.3 MB），
-/// 曾经被打进 DLL 又随安装包发一遍：解码成本一次几十毫秒，换 3.2 MB 体积。
+/// 参考图 PNG（93 KB）；window.rgb 是同图未压缩副本。
 static REF_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"), "/../../assets/layout-preview/window.png"));
 
-/// 解码参考截图为 `ColorImage`；尺寸不足或数据损坏时返回 None（预览退化为
-/// 结构化绘制）。
+/// 解码参考图为 `ColorImage`；尺寸不足或数据损坏时返回 None。
 fn decode_ref() -> Option<ColorImage> {
     let img = image::load_from_memory_with_format(REF_PNG, image::ImageFormat::Png)
         .ok()?.to_rgb8();
@@ -109,7 +106,6 @@ fn ref_uv(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
 /// per session instead of once per frame.
 /// Legacy captured-window texture. The blueprint is now drawn
 /// structurally so a live drop can be rendered; kept for the icon atlas path.
-#[allow(dead_code)]
 fn ref_texture(ctx: &Context) -> Option<TextureHandle> {
     let id = Id::new("zf-layout-window-ref-v3");
     if let Some(t) = ctx.data(|m| m.get_temp::<TextureHandle>(id)) { return Some(t); }
@@ -147,13 +143,11 @@ fn fit_into(sw: f32, sh: f32, dst: Rect) -> Rect {
     )
 }
 
-// ---------------------------------------------------------------------------
 // Palette icon atlas: fifteen 32x36 tiles cut at FULL resolution straight out
 // of `window.png`, one per button in LAYOUT_PALETTE (same order). The window
 // texture is half resolution, which is perfect for the miniature but too soft
 // for a small toolbox icon; these tiles keep every glyph pixel real and crisp.
 // No glyph in this atlas is drawn from primitives.
-// ---------------------------------------------------------------------------
 const ICON_TILE_W: usize = 32;
 const ICON_TILE_H: usize = 36;
 const ICON_TILES: usize = 15;
@@ -224,7 +218,7 @@ const LAYOUT_PALETTE: &[LayoutKind] = &[
 
 pub(super) fn kind_icon(k: LayoutKind) -> MonoIcon {
     match k {
-        LayoutKind::TitleBar => MonoIcon::AppsList,
+        LayoutKind::TitleBar => MonoIcon::Maximize,
         LayoutKind::AddressBar => MonoIcon::Navigation,
         LayoutKind::DirectoryBar => MonoIcon::FolderOpen,
         LayoutKind::CommandBar => MonoIcon::AppsListDetail,
@@ -233,7 +227,7 @@ pub(super) fn kind_icon(k: LayoutKind) -> MonoIcon {
         LayoutKind::Content => MonoIcon::Grid,
         LayoutKind::StatusBar => MonoIcon::NumberRow,
         LayoutKind::BlankBar => MonoIcon::Square,
-        LayoutKind::Spacer => MonoIcon::ArrowLeft,
+        LayoutKind::Spacer => MonoIcon::More,
         LayoutKind::Separator => MonoIcon::Subtract,
         LayoutKind::Button(LayoutButton::NewFolder) => MonoIcon::FolderAdd,
         LayoutKind::Button(LayoutButton::Refresh) => MonoIcon::Refresh,
@@ -254,9 +248,7 @@ pub(super) fn kind_icon(k: LayoutKind) -> MonoIcon {
     }
 }
 
-// ---------------------------------------------------------------------------
 // miniature geometry: a scaled-down copy of the real shell frame
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct ChipGeom { id: u8, btn: LayoutButton, rect: Rect }
@@ -271,7 +263,6 @@ struct BrickGeom {
     chips: Vec<ChipGeom>,
     chip_band: Rect,
     chip_gaps: Vec<f32>,
-    chip_cw: f32,
     context_x: f32,
     /// Some((pane brick id, edge)) for a strip parked INSIDE a pane by region
     /// snapping. These are real bricks (draggable / removable) but they do not
@@ -291,8 +282,6 @@ struct BrickGeom {
 struct DockGeom {
     dock: LayoutDock,
     outer: Rect,
-    inner: Rect,
-    gaps: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,7 +332,7 @@ fn side_brick_w(kind: LayoutKind, sx: f32, cfg: &LayoutConfig) -> f32 {
 }
 
 /// The y row of the real capture that this kind of brick is painted from.
-/// 窗格的真实截图像素段：导航 / 内容 / 预览各占一条固定的竖带与正文高度。
+/// 窗格的参考图像素段：导航 / 内容 / 预览各占固定竖带与正文高度。
 /// 用固定段而不是按 rect 反算，缩放时不会串行到相邻区域。
 fn pane_uv(kind: LayoutKind) -> Option<Rect> {
     match kind {
@@ -524,20 +513,12 @@ fn build_geometry(cfg: &LayoutConfig, window: Rect) -> Geom {
                 stack_blocks(&cfg.blocks(LayoutDock::Center), center_r, scale).0,
                 cfg.blocks(LayoutDock::Center)),
         };
-        // Gap positions are the y boundaries of this dock's bricks. With an
-        // inset command row the bands sit at different y offsets, so sorting
-        // the boundaries keeps the insertion indicator in the right place.
-        let mut gaps: Vec<f32> = rects.iter().flat_map(|q| [q.top(), q.bottom()]).collect();
-        gaps.sort_by(f32::total_cmp);
-        gaps.dedup_by(|a, b| (*a - *b).abs() < 0.6);
-        if gaps.is_empty() { gaps.push(outer.top()); }
-        docks.push(DockGeom { dock, outer, inner: outer, gaps });
+        docks.push(DockGeom { dock, outer });
 
         for (i, blk) in blocks.iter().enumerate() {
             let r = rects.get(i).copied().unwrap_or(outer);
             let mut chips = Vec::new();
             let mut chip_gaps = Vec::new();
-            let mut chip_cw = 0.0;
             // A bar with no chips yet (blank bar, title bar, status bar, or a
             // stock bar emptied by the user) accepts a dropped function button
             // ANYWHERE along its length, not just in a narrow invented band.
@@ -589,7 +570,6 @@ fn build_geometry(cfg: &LayoutConfig, window: Rect) -> Geom {
                 } else {
                     chip_gaps = vec![chip_band.left(), chip_band.right()];
                 }
-                chip_cw = cells.first().map(|q| q.width()).unwrap_or(0.0);
                 if !cells.is_empty() {
                     chip_band = Rect::from_min_max(
                         egui::pos2(cells[0].left(), r.top()),
@@ -605,7 +585,7 @@ fn build_geometry(cfg: &LayoutConfig, window: Rect) -> Geom {
             } else { 0 };
             bricks.push(BrickGeom {
                 id: blk.id, dock, index: i, kind: blk.kind, rect: r,
-                chips, chip_band, chip_gaps, chip_cw, context_x, inner: None,
+                chips, chip_band, chip_gaps, context_x, inner: None,
                 title_role,
             });
         }
@@ -669,7 +649,7 @@ fn build_geometry(cfg: &LayoutConfig, window: Rect) -> Geom {
                 }
                 inner_bricks.push(BrickGeom {
                     id: it.id, dock: pb.dock, index: 0, kind: it.kind, rect: sr,
-                    chips, chip_band: sr, chip_gaps, chip_cw: cw,
+                    chips, chip_band: sr, chip_gaps,
                     context_x: sr.left() + 8.0,
                     inner: Some((pane, edge)), title_role: 0,
                 });
@@ -739,32 +719,6 @@ fn drag_is_pane(dr: &LayoutEditDrag, cfg: &LayoutConfig) -> bool {
     }
 }
 
-/// Region snapping: which pane edge, if any, owns this pointer. Only a NARROW
-/// band along the edge qualifies - dropping in the middle of a pane still
-/// targets the outer dock. This is what makes "add a bar at the TOP INSIDE
-/// the content area" possible.
-#[allow(dead_code)]
-fn nearest_pane_edge(g: &Geom, pos: Pos2) -> Option<(u8, u8)> {
-    let mut best: Option<(f32, u8, u8)> = None;
-    for b in &g.bricks {
-        if b.inner.is_some() || !b.kind.is_pane() { continue; }
-        let r = b.rect;
-        if !r.expand(3.0).contains(pos) { continue; }
-        let snap = (r.height().min(r.width()) * 0.17).clamp(9.0, 17.0);
-        let edges = [
-            (0u8, (pos.y - r.top()).abs()),
-            (1u8, (r.right() - pos.x).abs()),
-            (2u8, (r.bottom() - pos.y).abs()),
-            (3u8, (pos.x - r.left()).abs()),
-        ];
-        let (e, d) = edges.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-        if d <= snap && best.is_none_or(|(bd, _, _)| d < bd) {
-            best = Some((d, b.id, e));
-        }
-    }
-    best.map(|(_, id, e)| (id, e))
-}
-
 /// Smart snapping. The seam between the full-width top row(s) and the twin
 /// panes is deliberately ambiguous: users drag a bar "between the two" and
 /// then nudge it. Position is the primary signal and the smoothed vertical
@@ -774,7 +728,7 @@ fn nearest_pane_edge(g: &Geom, pos: Pos2) -> Option<(u8, u8)> {
 ///     so a bar dropped over the main content column never
 ///     steals space from the navigation pane.
 ///   * LEFT / RIGHT edges of a pane keep the side-snap behaviour.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn smart_seam_target(g: &Geom, pos: Pos2, dr: &LayoutEditDrag) -> Option<LayoutDropTarget> {
     let band = (g.scale * 30.0).clamp(11.0, 26.0);
     if (pos.y - g.seam).abs() > band { return None; }
@@ -793,14 +747,12 @@ fn smart_seam_target(g: &Geom, pos: Pos2, dr: &LayoutEditDrag) -> Option<LayoutD
 }
 
 
-// ---------------------------------------------------------------------------
 // Blank-region model
 //
 // The preview is a set of RECTANGULAR FRAMES. A frame filled by a brick is a
 // strip; a frame with nothing in it is a blank region (the "big black box").
 // Drops are resolved against these regions, never against a flat list of
 // brick edges.
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionOwner {
@@ -1163,9 +1115,7 @@ fn pick_target(
     }
 }
 
-// ---------------------------------------------------------------------------
 // realistic miniature painting
-// ---------------------------------------------------------------------------
 
 fn fs(r: Rect) -> f32 { (r.height() * 0.30).clamp(6.5, 9.5) }
 
