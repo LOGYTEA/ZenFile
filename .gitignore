@@ -66,3 +66,6 @@ probe_resize.py
 
 # 草稿区：测试脚本、截图、过程素材，只在磁盘保留，不进版本库。
 /.draft/
+# 旧基线切换残留：不属于当前源码树，不再入库。
+/tools/
+/crates/zf-shell/src/winresize.rs
