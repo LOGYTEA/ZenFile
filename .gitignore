@@ -28,6 +28,14 @@
 /dist/ZenFile/7za.exe
 /dist/ZenFile/7z.exe
 
+# Source-only repository: documentation, site, installer tree and screenshots
+# stay on disk, they are not part of the published source.
+/docs/
+/site/
+/installer/
+/deploy_site.sh
+/*.png
+
 # Local working data / editor state (kept on disk, never published).
 /.workbuddy/
 .vscode/
@@ -51,7 +59,10 @@ probe_resize.py
 *.obj
 
 # Keep: .cargo/config.toml, assets/**/*.svg, assets/themes/*.json,
-#       assets/fluent-color/LICENSE.txt, assets/**/SOURCES.txt, tools/, docs/,
+#       assets/fluent-color/LICENSE.txt, assets/**/SOURCES.txt,
 #       crates/, Cargo.toml, Cargo.lock, AGENTS.md, LICENSE, README*.md
 .openbitfun/
 /.openbitfun/search/flashgrep-index/
+
+# 草稿区：测试脚本、截图、过程素材，只在磁盘保留，不进版本库。
+/.draft/
